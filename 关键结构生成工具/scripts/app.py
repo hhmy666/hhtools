@@ -97,6 +97,7 @@ from services.calibration_config_write_service import (  # noqa: E402
     write_calibration_config,
 )
 from services.desktop_service import open_directory  # noqa: E402
+from services.player_consumption_estimate import DEFAULT_PLAYER_TRIALS  # noqa: E402
 from services.profile_service import Profile, ProfileService  # noqa: E402
 from services.selection_service import (  # noqa: E402
     CandidateChoice,
@@ -3950,6 +3951,7 @@ class AppState:
             optimize_all_duplicate_seeds=payload.get(
                 "optimize_all_duplicate_seeds", False
             ),
+            player_trials=payload.get("player_trials", DEFAULT_PLAYER_TRIALS),
             template_name_prefix=payload.get("template_name_prefix", ""),
             template_name_suffix=payload.get("template_name_suffix", ""),
             template_name_prefixes=payload.get("template_name_prefixes"),

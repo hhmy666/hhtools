@@ -72,7 +72,10 @@ test("automatic first duplicate cap defaults off and is forwarded for full and f
   const checkbox=html.match(/<input\b[^>]*id="consumption-auto-first-max"[^>]*>/)?.[0];
   assert.ok(checkbox);
   assert.doesNotMatch(checkbox,/\bchecked\b/);
-  const fields={"#consumption-auto-first-max":{checked:false}};
+  const fields={
+    "#consumption-auto-first-max": {checked: false},
+    "#consumption-player-trials": {value: "100", valueAsNumber: 100, checkValidity: () => true},
+  };
   const begin=source.indexOf("  async function consumptionCalibrationRequestBody(");
   const finish=source.indexOf("  function calibrationProgressModel(",begin);
   const body=Function("state","$","$$","fileToBase64Payload","selectedConsumptionStrategy",`${affixHelper}${source.slice(begin,finish)}return consumptionCalibrationRequestBody;`)(
@@ -81,9 +84,13 @@ test("automatic first duplicate cap defaults off and is forwarded for full and f
   );
   assert.equal((await body()).auto_first_duplicate_max,false);
   assert.equal((await body()).config_set_id,undefined);
+  assert.equal((await body()).player_trials, 100);
+  fields["#consumption-player-trials"].value = "1000";
+  fields["#consumption-player-trials"].valueAsNumber = 1000;
   fields["#consumption-template-prefix"] = {value:"aipuzzlenoT， aipuzzlelessT、aipuzzlenoT"};
   fields["#consumption-template-suffix"] = {value:"s5,v2s5"};
   const focused = await body({focus_output_template_id:"one"});
+  assert.equal(focused.player_trials, 1000);
   assert.deepEqual(focused.template_name_prefixes, ["aipuzzlenoT", "aipuzzlelessT"]);
   assert.deepEqual(focused.template_name_suffixes, ["s5", "v2s5"]);
   fields["#consumption-auto-first-max"].checked=true;

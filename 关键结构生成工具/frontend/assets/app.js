@@ -6936,10 +6936,10 @@
     announce(
       "#consumption-seed-note",
       seedPolicy === "joint"
-        ? `${strategyCopy}；联合搜索每档 A/B 与 Seed 0–31，Lucky 保留。`
+        ? `${strategyCopy}。优先按 A/B 上限，从 Seed 0–31 中筛出最多 3 个实跑，保留 Lucky。`
         : seedPolicy === "observed"
-          ? `${strategyCopy}；在历史已观测 Seed 与原 Seed 中搜索主推荐，Lucky 保留。`
-          : `${strategyCopy}；保留原 Seed 与 Lucky，作为快速基线。`,
+          ? `${strategyCopy}。优先按 A/B 上限，从已观测 Seed 与原 Seed 中筛出最多 3 个实跑，保留 Lucky。`
+          : `${strategyCopy}。优先按 A/B 上限实跑，保留原 Seed 和 Lucky。`,
     );
   }
   function consumptionCalibrationContext() {
@@ -6966,6 +6966,7 @@
       targetMode: $("#consumption-target-mode")?.value || "source",
       targetOverrides,
       seedPolicy: $("#consumption-seed-policy")?.value || "preserve",
+      playerTrials: $("#consumption-player-trials")?.value || "",
       autoFirstDuplicateMax: Boolean($("#consumption-auto-first-max")?.checked),
       firstDuplicateDeduction: calibrationFirstDuplicateDeduction(),
       strategyGroupId: selectedConsumptionStrategy().id,
@@ -7062,7 +7063,7 @@
       : "";
     const assumptionCopy = assumedAnchor ? `加工源原参数消耗暂按${manualTarget ? "本次目标" : "原线上目标"}计算。` : "";
     const rollout = duplicates.find(item => item.expected_consumption?.player_rollout)?.expected_consumption.player_rollout;
-    const rolloutCopy = rollout ? `原盘和入选盘各模拟 ${formatCalibrationNumber(rollout.trials_per_board, 0)} 局，按仿真消耗比例调整原副本的线上实测值。结果需复核。` : "";
+    const rolloutCopy = rollout ? `原盘和入选盘各模拟 ${formatCalibrationNumber(rollout.trials_per_board, 0)} 局，按仿真消耗比例换算原副本线上实测值。结果需复核。` : "";
     if (transferred) return `${historyCopy}使用第 ${scope.level_index_min ?? 200}–${scope.level_index_max ?? 300} 关训练模型进行跨关段预估。${assumptionCopy}${rolloutCopy}结果待后续实测校验。${unestimated.length ? "部分结果缺少必要数据，暂未预估。" : ""}`;
     if (!unestimated.length) return `${assumptionCopy}${rolloutCopy}${simplified ? "部分结果使用简化模拟，请核对本地配置后重算，或人工确认后再采用。" : ""}`;
     const reasons = new Set(unestimated.flatMap(item => item.expected_consumption?.structure_correction?.reasons || []));
@@ -7321,7 +7322,13 @@
       ? await fileToBase64Payload(state.consumptionConfigLevelFile, { suffix: ".csv", maxBytes: 24 * 1024 * 1024, label: "config_level" })
       : null;
     const strategy = selectedConsumptionStrategy();
+    const trialInput = $("#consumption-player-trials");
+    if (!trialInput.value || !trialInput.checkValidity()) {
+      trialInput.reportValidity();
+      throw new Error("每组参数的模拟局数必须是 100–20,000 的整数。");
+    }
     return {
+      player_trials: trialInput.valueAsNumber,
       selection_id: state.calibrationSelectionId,
       parameter_strategy: "fidelity",
       history_file: await fileToBase64Payload(state.consumptionHistoryFile, { suffix: ".csv", maxBytes: 24 * 1024 * 1024, label: "历史副本数据" }),
@@ -8307,6 +8314,7 @@
     });
     $("#consumption-target-mode").addEventListener("change", () => { invalidateConsumptionCalibration(); syncConsumptionTargetMode(); });
     $("#consumption-seed-policy").addEventListener("change", () => { invalidateConsumptionCalibration(); syncConsumptionSeedPolicy(); });
+    $("#consumption-player-trials").addEventListener("change", invalidateConsumptionCalibration);
     const actualCapOption = $("#consumption-auto-first-max");
     const fixedCapOption = $("#consumption-fixed-first-max");
     const fixedCapCount = $("#consumption-first-max-deduction-count");

@@ -107,7 +107,7 @@ test("player rollout displays a consumption value even outside the old structure
 test("calibration result and recalculate controls remain aligned and scrollable", () => {
   assert.match(html, /class="calibration-upload-grid"[\s\S]*id="consumption-history-file"[\s\S]*id="consumption-config-level-file"/);
   assert.match(css, /\.calibration-upload-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-  assert.match(css, /\.calibration-controls\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(css, /\.calibration-controls\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/);
   assert.doesNotMatch(html, /class="calibration-strategy-choice"/);
   assert.doesNotMatch(css, /\.calibration-controls\s*\{[^}]*display:\s*contents/);
   assert.match(css, /\.calibration-recalculate\s*\{[^}]*grid-template-columns:\s*92px 112px/);

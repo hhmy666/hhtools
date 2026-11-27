@@ -1,30 +1,27 @@
-"""Consumption estimates from paired rollouts of learned player styles."""
+"""Compare a source board and several Seed candidates with paired player samples."""
 
 import hashlib
 import json
-import sys
 from dataclasses import dataclass
-from functools import lru_cache
-from importlib import import_module
 from math import isfinite
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
 from typing import Callable
 
+from player_engine.fuuu import enrich
+from player_engine.mature_cohorts import MIN_MATURE_LEVEL
+from player_engine.production_model import MODELS
+from player_engine.scenario_inputs import Entry, Parameters
+from player_engine.simulation import build_engine
 from puzzle_core.search import STRUCTURE_ID_TO_TYPE
 
 
-PLAYER_TOOL = Path(__file__).resolve().parents[3] / "通关数据模拟"
-PLAYER_TRIALS = 1000
-PLAYER_RUNTIME = "key_structure_player_runtime"
+DEFAULT_PLAYER_TRIALS = 100
+MAX_PLAYER_TRIALS = 20_000
 STRUCTURE_TYPES_TO_ID = {name: tile_id for tile_id, name in STRUCTURE_ID_TO_TYPE.items()}
-PLAY_METRICS = ("naked_win_rate", "assisted_win_rate", "mean_prop_uses", "mean_revives")
-
-
-@lru_cache(maxsize=8)
-def _read_model(path, version):
-    with path.open(encoding="utf-8") as stream:
-        return json.load(stream)
+PLAY_METRICS = (
+    "naked_win_rate", "assisted_win_rate", "mean_duration_seconds",
+    "mean_life_cost", "mean_tool_cost", "mean_revive_cost",
+)
 
 
 def _label_id(label):
@@ -38,103 +35,78 @@ def _label_id(label):
 @dataclass
 class PlayerConsumptionEstimator:
     rollout: Callable
-    estimate_cost: Callable
-    cost_model: dict
-    entry_type: Callable
     resolve_fuuu: Callable
     config_directory: Path
 
-    def predict(
-        self, source_board, candidate_board, source_labels, candidate_labels,
-        original, candidate, *, level_index, level_id, duplicate, observed_cost,
+    def compare(
+        self, source_board, candidate_board, source_labels, original, candidates,
+        *, level_index, level_id, duplicate, observed_cost, trials, progress=None,
     ):
-        level_min, level_max = self.cost_model["level_range"]
-        if level_index is None:
-            return None
-        if observed_cost is None or not isfinite(observed_cost) or observed_cost <= 0:
-            return None
+        if (level_index is None or level_index < MIN_MATURE_LEVEL
+                or observed_cost is None or not isfinite(observed_cost) or observed_cost <= 0):
+            return [None] * len(candidates)
+
         entropy_key = f"{level_id or source_board.template_id}:{level_index}:{duplicate}"
         entropy = int.from_bytes(hashlib.sha256(entropy_key.encode()).digest()[:8], "big")
-        entry = self.entry_type(
-            template_id=source_board.template_id, duplicate=duplicate, parameters=None,
-            level_index=level_index, level_id=level_id,
+        entry, _ = self.resolve_fuuu(
+            Entry(source_board.template_id, duplicate, None, level_id=level_id, level_index=level_index),
+            self.config_directory,
         )
-        entry, _ = self.resolve_fuuu(entry, self.config_directory)
-        modeled_costs = []
-        outcomes = {}
-        for role, board, labels, parameter in (
-            ("source", source_board, source_labels, original),
-            ("candidate", candidate_board, candidate_labels, candidate),
-        ):
-            metrics = self.rollout(
-                board, entry, SimpleNamespace(seed=int(parameter.seed), luck=int(parameter.luck)),
-                PLAYER_TRIALS, entropy, materialized_labels=tuple(map(_label_id, labels)),
+
+        def simulate(board, labels, parameter, seed_label):
+            params = Parameters(parameter.a, int(parameter.seed), int(parameter.luck), parameter.b)
+            return self.rollout(
+                board, entry, params, trials, entropy,
+                materialized_labels=tuple(map(_label_id, labels)),
+                progress=(lambda done, total: progress(seed_label, done, total)) if progress else None,
             )
-            if metrics["player_styles"] < PLAYER_TRIALS:
-                return None
-            modeled_cost = self.estimate_cost(metrics, self.cost_model)
-            if modeled_cost is None or not isfinite(modeled_cost) or modeled_cost < 0:
-                return None
-            modeled_costs.append(modeled_cost)
-            outcomes[role] = {key: metrics[key] for key in PLAY_METRICS if key in metrics}
-        source_cost, candidate_cost = modeled_costs
-        if source_cost == 0:
-            return None
-        estimate = observed_cost * (candidate_cost / source_cost)
-        if not isfinite(estimate):
-            return None
-        return {
-            "value": round(estimate, 4),
-            "source": "player_behavior_rollout",
-            "estimate_mode": "player_rollout",
-            "model_id": self.cost_model.get("version"),
-            "training_scope": {"level_index_min": level_min, "level_index_max": level_max},
-            "range": [None, None],
-            "interval_kind": "unavailable",
-            "claim_limit": "基于玩家仿真的原盘与候选盘消耗比例，按原副本线上实测值换算，需实测复核。",
-            "player_rollout": {
-                "trials_per_board": PLAYER_TRIALS,
-                "player_styles": PLAYER_TRIALS,
-                "original_modeled_cost": round(source_cost, 4),
-                "candidate_modeled_cost": round(candidate_cost, 4),
-                "original_observed_cost": observed_cost,
-                "outside_training_range": not level_min <= level_index <= level_max,
-                "fuuu": getattr(entry, "fuuu", None),
-                "outcomes": outcomes,
-            },
-        }
+
+        source = simulate(source_board, source_labels, original, "原盘")
+        source_cost = source["mean_cost"]
+        if not isfinite(source_cost) or source_cost <= 0:
+            return [None] * len(candidates)
+
+        results = []
+        for parameter, labels in candidates:
+            try:
+                outcome = simulate(candidate_board, labels, parameter, f"Seed {parameter.seed}")
+            except ValueError:
+                results.append(None)
+                continue
+            candidate_cost = outcome["mean_cost"]
+            estimate = observed_cost * (candidate_cost / source_cost)
+            if not isfinite(estimate) or estimate < 0:
+                results.append(None)
+                continue
+            results.append({
+                "value": round(estimate, 4),
+                "source": "player_behavior_rollout",
+                "estimate_mode": "player_rollout",
+                "model_id": outcome.get("production_model"),
+                "range": [None, None],
+                "interval_kind": "unavailable",
+                "claim_limit": "按原盘与候选盘的仿真消耗比例换算原副本线上实测值，需实测复核。",
+                "player_rollout": {
+                    "trials_per_board": trials,
+                    "player_styles": outcome["player_styles"],
+                    "original_modeled_cost": round(source_cost, 4),
+                    "candidate_modeled_cost": round(candidate_cost, 4),
+                    "original_observed_cost": observed_cost,
+                    "fuuu": entry.fuuu,
+                    "calibration_mode": outcome.get("calibration_mode"),
+                    "outcomes": {
+                        role: {key: metrics[key] for key in PLAY_METRICS if key in metrics}
+                        for role, metrics in (("source", source), ("candidate", outcome))
+                    },
+                },
+            })
+        return results
 
 
 def load_player_consumption_estimator(config_directory: Path) -> PlayerConsumptionEstimator:
-    # Isolate the sibling tool's scripts from top-level service modules.
-    runtime = ModuleType(PLAYER_RUNTIME)
-    runtime.__path__ = [str(PLAYER_TOOL / "scripts")]
-    sys.modules.setdefault(PLAYER_RUNTIME, runtime)
-    simulation = import_module(f"{PLAYER_RUNTIME}.simulation")
-    cost = import_module(f"{PLAYER_RUNTIME}.cost_model")
-    fuuu = import_module(f"{PLAYER_RUNTIME}.fuuu")
-    scenario = import_module(f"{PLAYER_RUNTIME}.scenario_inputs")
-
-    data = PLAYER_TOOL / "resources" / "models"
-    model_paths = {
-        key: data / f"{name}.json"
-        for key, name in (
-            ("policy", "online-player-model"),
-            ("behavior", "replay-behavior-model"),
-            ("tower_choices", "tower-choice-model"),
-            ("cost", "online-cost-model"),
-        )
-    }
-    models = {
-        key: _read_model(path, path.stat().st_mtime_ns)
-        for key, path in model_paths.items()
-    }
-    if len(models["policy"]["player_policies"]) < PLAYER_TRIALS:
-        raise ValueError("玩家仿真至少需要 1,000 种已学习的玩家风格")
-    payload = {
-        **models["policy"], "behavior": models["behavior"], "tower_choices": models["tower_choices"],
-    }
+    payload = json.loads((MODELS / "online-player-model.json").read_text(encoding="utf-8"))
+    if not payload.get("production_model"):
+        raise ValueError("内置玩家模型版本不可用")
     return PlayerConsumptionEstimator(
-        simulation.build_engine(payload, config_directory=config_directory),
-        cost.estimate, models["cost"], scenario.Entry, fuuu.enrich, config_directory,
+        build_engine(payload, config_directory=config_directory), enrich, config_directory,
     )

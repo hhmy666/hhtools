@@ -5,8 +5,8 @@ The service intentionally separates three evidence layers:
 * source-template online aggregates supply the primary per-duplicate anchor;
 * a versioned, bounded s5 empirical structure correction can be
   explicitly labeled as an unvalidated transfer estimate outside that band;
-* paired player rollouts estimate consumption for the selected draft when
-  both boards and the corresponding online consumption can be reproduced;
+* paired player rollouts rank a bounded Seed shortlist when the source board
+  and the corresponding online consumption can be reproduced;
 * same-duplicate/same-strategy-group neighbours remain contextual evidence,
   never the primary forecast or a causal Seed effect;
 * the deterministic whole-board simulator uses current local legacy-Seed
@@ -31,6 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Sequence
 
+from player_engine.mature_cohorts import MIN_MATURE_LEVEL
 from puzzle_core.difficulty import (
     DuplicateParameter,
     compare_duplicate_difficulty_pair,
@@ -58,7 +59,11 @@ from .parameter_recommendation_service import (
     source_tile_counts,
 )
 from .path_service import is_within
-from .player_consumption_estimate import load_player_consumption_estimator
+from .player_consumption_estimate import (
+    DEFAULT_PLAYER_TRIALS,
+    MAX_PLAYER_TRIALS,
+    load_player_consumption_estimator,
+)
 from .profile_service import Profile
 
 
@@ -2013,6 +2018,20 @@ def _monotonic_baseline_anchor_pairs(
     return list(reversed(reversed_pairs))
 
 
+def _monotonic_ceiling_pairs(
+    originals: Sequence[DupParam], *, first_cap: int | None,
+) -> list[tuple[int, int]]:
+    """Use the largest legal A/B pair before considering different Seeds."""
+    a, b = originals[0].a, originals[0].b
+    if first_cap is not None:
+        a, b = min(a, first_cap), min(b, first_cap)
+    pairs = []
+    for original in originals:
+        a, b = min(a, original.a), min(b, original.b)
+        pairs.append((a, b))
+    return pairs
+
+
 def _association_loss(estimate: object, target: object) -> float:
     if not isinstance(estimate, (int, float)) or not isinstance(
         target, (int, float)
@@ -2431,7 +2450,12 @@ def _candidate_ranking_cost(
     prediction = candidate.get("consumption_prediction") or {}
     point = _finite_number(prediction.get("value"))
     target = _finite_number(prediction.get("target"))
-    estimated = bool(prediction.get("structure_correction", {}).get("applied")) and point is not None and target is not None and point >= 0 and target >= 0
+    player_estimate = prediction.get("estimate_mode") == "player_rollout"
+    use_estimate = player_estimate or (
+        not candidate.get("player_rollout_available")
+        and bool(prediction.get("structure_correction", {}).get("applied"))
+    )
+    estimated = use_estimate and point is not None and target is not None and point >= 0 and target >= 0
     # Legacy helper callers only supply node_score. Runtime candidates carry
     # the independent simulation score so target error cannot be offset by it.
     main = candidate.get("simulation_score", candidate.get("node_score"))
@@ -2738,6 +2762,7 @@ def calibrate_consumption_parameters(
     simulate_first_duplicate_seeds: bool = False,
     consider_structure_strategy: bool = True,
     optimize_all_duplicate_seeds: bool = False,
+    player_trials: int = DEFAULT_PLAYER_TRIALS,
     template_name_prefix: str = "",
     template_name_suffix: str = "",
     template_name_prefixes: list[str] | None = None,
@@ -2758,6 +2783,8 @@ def calibrate_consumption_parameters(
         raise InputValidationError("consider_structure_strategy 必须是布尔值")
     if not isinstance(optimize_all_duplicate_seeds, bool):
         raise InputValidationError("optimize_all_duplicate_seeds 必须是布尔值")
+    if type(player_trials) is not int or not DEFAULT_PLAYER_TRIALS <= player_trials <= MAX_PLAYER_TRIALS:
+        raise InputValidationError(f"每组参数的模拟局数必须是 {DEFAULT_PLAYER_TRIALS}–{MAX_PLAYER_TRIALS:,} 的整数")
     if not isinstance(auto_first_duplicate_max, bool):
         raise InputValidationError("auto_first_duplicate_max 必须是布尔值")
     specified_deduction = first_duplicate_structure_deduction_count
@@ -3330,6 +3357,9 @@ def calibrate_consumption_parameters(
                 "automatic_bounds": automatic_bounds,
             }
 
+        rollout_ab_pairs = _monotonic_ceiling_pairs(
+            search_originals, first_cap=first_duplicate_max if focus_output_id else None,
+        )
         candidates_by_duplicate: list[list[dict[str, Any]]] = []
         search_evidence_by_duplicate: list[dict[str, Any]] = []
         targets: list[dict[str, Any]] = []
@@ -3453,14 +3483,26 @@ def calibrate_consumption_parameters(
                         "node_score": node_score,
                     }
                 )
+            rollout_ab = rollout_ab_pairs[duplicate_index - 1]
+            rollout_possible = (
+                online_source_level is not None
+                and seed_config_context is not None
+                and selected_level_index is not None
+                and selected_level_index >= MIN_MATURE_LEVEL
+                and random_seed_group_reason is None
+                and (not consider_structure_strategy or configured_strategy["status"] == "available")
+                and (target["source_observed_value"] or 0) > 0
+            )
+            required_anchors = tuple(
+                pair for pair in (monotonic_anchor, rollout_ab if rollout_possible else None)
+                if pair is not None
+            )
             raw_candidates.sort(key=_candidate_sort_key)
             prefilter_candidates, search_evidence = _prefilter_ab_candidates(
                 raw_candidates,
                 original=ranking_reference,
                 baseline=search_base,
-                required_anchors=(monotonic_anchor,)
-                if monotonic_anchor is not None
-                else (),
+                required_anchors=required_anchors,
             )
             search_evidence["monotonic_bounds_feasible"] = (
                 monotonic_bounds_feasible
@@ -3477,6 +3519,7 @@ def calibrate_consumption_parameters(
                 list(monotonic_anchor) if monotonic_anchor is not None else None
             )
             source_materialized: tuple[tuple[str, ...], dict[str, Any]] | None = None
+            online_source_labels: tuple[str, ...] | None = None
             source_geometry_evidence: dict[str, Any] | None = None
             source_materialization_reason: str | None = online_source_load_reason
             if online_source_level is None:
@@ -3513,6 +3556,8 @@ def calibrate_consumption_parameters(
                         strategy_rule_raw=configured_strategy["rules"][duplicate_index - 1],
                         duplicate_index=duplicate_index,
                     )
+                    if ranking_reference == original:
+                        online_source_labels = source_materialized[0]
                     aligned_labels, source_geometry_evidence = (
                         _align_source_labels_if_geometry_compatible(
                             online_source_level,
@@ -3717,6 +3762,78 @@ def calibrate_consumption_parameters(
                     simulation_evidence_reasons
                 )
                 report_progress(candidate_completed=candidate_index)
+            # The light shortlist already limits each pair to two Seeds plus
+            # the original Seed when the requested policy includes it.
+            player_candidates = [
+                choice for choice in simulation_candidates
+                if rollout_possible
+                and (choice["parameter"].a, choice["parameter"].b) == rollout_ab
+                and choice["_candidate_labels"] is not None
+            ]
+            simulated_seeds: list[str] = []
+            if player_candidates:
+                try:
+                    if not player_estimator_attempted:
+                        player_estimator_attempted = True
+                        player_estimator = load_player_consumption_estimator(
+                            seed_config_context["config_directory"]
+                        )
+                    if player_estimator is not None:
+                        if online_source_labels is None:
+                            online_source_labels, _ = _whole_board_labels(
+                                online_source_level, (), original,
+                                level_index=selected_level_index,
+                                config_context=seed_config_context,
+                                random_seed_group_id=random_seed_group_id,
+                                candidate=False,
+                                apply_structure_strategy=consider_structure_strategy,
+                                strategy_group_id=group_id,
+                                strategy_rule_raw=configured_strategy["rules"][duplicate_index - 1],
+                                duplicate_index=duplicate_index,
+                            )
+
+                        def rollout_progress(board_label: str, completed: int, total: int) -> None:
+                            report_progress(
+                                phase="player_rollout",
+                                message=f"正在模拟 {board_label} · 每组 {player_trials:,} 局 · {completed * 100 // total}%",
+                            )
+
+                        predictions = player_estimator.compare(
+                            online_source_level, loaded.level, online_source_labels, original,
+                            [(choice["parameter"], choice["_candidate_labels"]) for choice in player_candidates],
+                            level_index=selected_level_index,
+                            level_id=history_level_id or None,
+                            duplicate=duplicate_index,
+                            observed_cost=target["source_observed_value"],
+                            trials=player_trials,
+                            progress=rollout_progress,
+                        )
+                        for choice, rollout in zip(player_candidates, predictions, strict=True):
+                            if rollout is None:
+                                continue
+                            choice["consumption_prediction"] = {
+                                **rollout,
+                                "target": target["value"],
+                                "level_index": selected_level_index,
+                                "coverage_validated_for_current_scope": False,
+                                "structure_correction": {"applied": False, "reasons": []},
+                            }
+                            choice["node_score"] = choice["simulation_score"] + (
+                                objective_weight * _association_loss(rollout["value"], target["value"])
+                            )
+                            simulated_seeds.append(choice["parameter"].seed)
+                except (ImportError, OSError, ValueError, TypeError, KeyError, ArithmeticError):
+                    pass
+                if len(simulated_seeds) < len(player_candidates):
+                    warning = "部分候选无法完成玩家仿真，审阅表会标记实际使用的估算方式。"
+                    if warning not in warnings:
+                        warnings.append(warning)
+                if simulated_seeds:
+                    for choice in simulation_candidates:
+                        choice["player_rollout_available"] = True
+            search_evidence["player_trial_count"] = player_trials
+            search_evidence["player_simulated_ab"] = list(rollout_ab) if simulated_seeds else None
+            search_evidence["player_simulated_seeds"] = sorted(simulated_seeds, key=_seed_sort_key)
             simulation_candidates.sort(key=_candidate_sort_key)
             shortlist = list(
                 simulation_candidates[:DP_SHORTLIST_LIMIT_PER_DUPLICATE]
@@ -3826,69 +3943,6 @@ def calibrate_consumption_parameters(
             zip(candidates_by_duplicate, selected_indices, targets), start=1
         ):
             selected = choices[selected_index]
-            prediction = selected["consumption_prediction"]
-            observed_cost = target["source_observed_value"]
-            if (
-                seed_config_context is not None
-                and online_source_level is not None
-                and selected_level_index is not None
-                and random_seed_group_reason is None
-                and (not consider_structure_strategy or configured_strategy["status"] == "available")
-                and observed_cost is not None and observed_cost > 0
-            ):
-                try:
-                    if not player_estimator_attempted:
-                        player_estimator_attempted = True
-                        player_estimator = load_player_consumption_estimator(
-                            seed_config_context["config_directory"]
-                        )
-                    if player_estimator is not None:
-                        report_progress(
-                            phase="player_rollout",
-                            duplicate_index=duplicate_index,
-                            message=f"正在模拟玩家实跑并估算副本 {duplicate_index} 的消耗",
-                        )
-                        board_options = {
-                            "level_index": selected_level_index,
-                            "config_context": seed_config_context,
-                            "random_seed_group_id": random_seed_group_id,
-                            "apply_structure_strategy": consider_structure_strategy,
-                            "strategy_group_id": group_id,
-                            "strategy_rule_raw": configured_strategy["rules"][duplicate_index - 1],
-                            "duplicate_index": duplicate_index,
-                        }
-                        source_labels, _ = _whole_board_labels(
-                            online_source_level, (), selected["original"],
-                            candidate=False, **board_options,
-                        )
-                        candidate_labels = selected.get("_candidate_labels")
-                        if candidate_labels is None:
-                            candidate_labels, _ = _whole_board_labels(
-                                loaded.level, replacements, selected["parameter"],
-                                candidate=True, **board_options,
-                            )
-                        rollout = player_estimator.predict(
-                            online_source_level, loaded.level, source_labels, candidate_labels,
-                            selected["original"], selected["parameter"],
-                            level_index=selected_level_index,
-                            level_id=history_level_id or None,
-                            duplicate=duplicate_index, observed_cost=observed_cost,
-                        )
-                        if rollout is not None:
-                            selected["consumption_prediction"] = {
-                                **rollout,
-                                "level_index": selected_level_index,
-                                "coverage_validated_for_current_scope": False,
-                                "structure_correction": {
-                                    "applied": False,
-                                    "model_id": prediction["structure_correction"].get("model_id"),
-                                    "reasons": prediction["structure_correction"].get("reasons", []),
-                                },
-                            }
-                except (ImportError, OSError, ValueError, TypeError, KeyError, ArithmeticError):
-                    warning = "部分副本的玩家仿真数据、配置或牌面不可用。"
-                    if warning not in warnings:
-                        warnings.append(warning)
             if used_infeasible_bounds_fallback:
                 selected["simulation_evidence_ready"] = False
                 selected["simulation_evidence_reasons"] = sorted(
@@ -4260,6 +4314,7 @@ def calibrate_consumption_parameters(
     return {
         "schema_version": 1,
         "mode": "target_consumption_calibration",
+        "player_trials": player_trials,
         "auto_first_duplicate_max": auto_first_duplicate_max,
         "first_duplicate_structure_deduction_count": specified_deduction,
         "history_file": history_filename,
