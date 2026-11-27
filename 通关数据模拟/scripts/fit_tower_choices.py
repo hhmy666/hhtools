@@ -164,7 +164,7 @@ def _metadata():
 
 def collect(replay_paths, repository, reference):
     metadata = _metadata()
-    default_factors, fuuu, ranges, catalog, tower_enabled, hidden_type, stages = _local_config()
+    default_factors, fuuu, ranges, catalog, tower_enabled, hidden_type, stages, _ = _local_config()
     loaded = []
     stats = Counter()
     seen = set()

@@ -79,9 +79,9 @@ class ConfigDiscoveryTests(unittest.TestCase):
     def test_missing_ambiguous_and_explicit_config(self):
         from config_paths import REQUIRED, discover_config, require_config
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
-            with patch('config_paths.Path.home', return_value=Path(tmp)):
+            with patch('config_paths.Path.home', return_value=Path(tmp)), patch('config_paths.SETTINGS', Path(tmp) / 'prefs.json'):
                 self.assertIsNone(discover_config())
-                with self.assertRaisesRegex(ValueError, 'TILE_SIM_CONFIG'):
+                with self.assertRaisesRegex(ValueError, '设置'):
                     require_config()
                 one = Path(tmp) / 'repos' / 'ulinkconfig-one' / 'csv'
                 two = Path(tmp) / 'Projects' / 'ulinkconfig-two' / 'csv'

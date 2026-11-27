@@ -13,6 +13,7 @@ const state = {
   configurationFile: null,
   templateFiles: new Map(),
   repository: "",
+  configDirectory: "",
   busy: false,
   jobId: null,
   hasJob: false,
@@ -73,9 +74,8 @@ function serviceStatus(online) {
 async function loadSettings() {
   try {
     const settings = await request("/api/settings");
-    let savedRepository = "";
-    try { savedRepository = localStorage.getItem(storageKey) || ""; } catch {}
-    displayRepository(savedRepository || settings.repository || "");
+    displayRepository(settings.repository || "");
+    state.configDirectory = settings.config_directory || "";
     serviceStatus(true);
     if (typeof settings.cost_holdout_warning === "string") state.costHoldoutWarning = settings.cost_holdout_warning;
     const status = byId("model-status");
@@ -99,6 +99,7 @@ async function loadSettings() {
 
 function openRepository() {
   repositoryField.value = state.repository;
+  byId("config-directory").value = state.configDirectory;
   note("repository-error", "");
   repoDialog.showModal();
 }
@@ -107,6 +108,8 @@ function updateRepositoryMode() {
   const manual = repoDialog.querySelector('input[name="repo-mode"]:checked').value === "manual";
   repositoryField.readOnly = !manual;
   byId("choose-directory").hidden = manual;
+  byId("config-directory").readOnly = !manual;
+  byId("choose-config-directory").hidden = manual;
   note("repository-error", "");
 }
 
@@ -130,12 +133,34 @@ byId("choose-directory").addEventListener("click", async event => {
   }
 });
 
-byId("repository-form").addEventListener("submit", event => {
+byId("choose-config-directory").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  note("repository-error", "");
+  try {
+    const response = await request("/api/choose-directory", { kind: "config" });
+    if (!response.cancelled && response.repository) byId("config-directory").value = response.repository;
+  } catch (error) {
+    note("repository-error", error.message + " 可切换到「手动输入路径」。");
+  } finally { button.disabled = false; }
+});
+
+byId("repository-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const path = repositoryField.value.trim();
-  displayRepository(path);
-  try { localStorage.setItem(storageKey, path); } catch {}
-  repoDialog.close();
+  const button = event.currentTarget.querySelector('[type="submit"]');
+  if (button.disabled) return;
+  button.disabled = true;
+  note("repository-error", "");
+  try {
+    const settings = await request("/api/settings", {
+      repository: repositoryField.value.trim(),
+      config_directory: byId("config-directory").value.trim(),
+    });
+    displayRepository(settings.repository || "");
+    state.configDirectory = settings.config_directory || "";
+    repoDialog.close();
+  } catch (error) { note("repository-error", error.message); }
+  finally { button.disabled = false; }
 });
 
 function renderFiles() {
@@ -321,6 +346,17 @@ function readTemplateFile(file) {
   });
 }
 
+function readLevelRange() {
+  const start = byId("level-start");
+  const end = byId("level-end");
+  if (!start.value && !end.value) return null;
+  if (start.value && end.value && start.valueAsNumber > end.valueAsNumber) {
+    end.focus();
+    throw new Error("起始关卡不能大于结束关卡。");
+  }
+  return { start: start.value || null, end: end.value || null };
+}
+
 function setBusy(busy) {
   state.busy = busy;
   runButton.disabled = busy;
@@ -333,13 +369,18 @@ function formatMetric(value, formatter = number) {
 
 const minutes = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+for (const id of ["level-start", "level-end"]) {
+  byId(id).addEventListener("input", () => note("form-error", ""));
+}
+
 function renderResults(rows) {
   const body = document.querySelector("#results-table tbody");
   const fragment = document.createDocumentFragment();
   function resultRow(row, rank) {
     const tr = element("tr");
-    const template = element("th", row.template_id || "—");
-    template.scope = "row";
+    const level = element("th", row.level_id || "—");
+    level.scope = "row";
+    const template = element("td", row.template_id || "—");
     if (Number.isInteger(row.fuuu_profile)) {
       const profile = element("small", "FUUU 档位 " + number.format(row.fuuu_profile));
       profile.className = "fuuu-profile";
@@ -360,16 +401,16 @@ function renderResults(rows) {
         parameters.append(detail);
       }
     }
-    tr.append(template, element("td", row.duplicate ?? "—"), parameters);
+    tr.append(level, template, element("td", row.duplicate ?? "—"), parameters);
 
     const metrics = [
-      [formatMetric(row.mean_cost)],
+      [formatMetric(row.mean_cost, minutes)],
       [formatMetric(row.naked_win_rate, percentage), "metric-win"],
       [formatMetric(row.mean_duration_seconds == null ? null : row.mean_duration_seconds / 60, minutes)],
       [formatMetric(row.failure_fuuu, percentage)],
-      [formatMetric(row.failure_dead_end_progress, percentage)],
+      [formatMetric(row.failure_dead_end_progress_percent ?? (row.failure_dead_end_progress == null ? null : row.failure_dead_end_progress * 100), minutes)],
       [formatMetric(row.win_fuuu, percentage)],
-      [formatMetric(row.high_pressure_count)],
+      [formatMetric(row.high_pressure_count, minutes)],
       [formatMetric(row.trials)],
     ];
     for (const [value, className] of metrics) {
@@ -525,9 +566,10 @@ form.addEventListener("submit", async event => {
     return;
   }
   note("form-error", "");
-  let ranges;
+  let ranges, levelRange;
   try {
     ranges = readRanges();
+    levelRange = readLevelRange();
   } catch (error) {
     note("form-error", error.message);
     return;
@@ -539,6 +581,7 @@ form.addEventListener("submit", async event => {
     target_metric: metric.value,
     target_value: metric.value ? target.valueAsNumber : null,
     ranges,
+    level_range: levelRange,
   };
   setBusy(true);
   try {

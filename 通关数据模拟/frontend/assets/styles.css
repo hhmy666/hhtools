@@ -177,6 +177,8 @@ fieldset { min-width: 0; padding: 0; border: 0; }
 legend { padding: 0; }
 .target-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
 .target-grid:has(.unit-field:not([hidden])) { grid-template-columns: minmax(0, 1fr) minmax(0, .82fr); }
+.level-range-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.level-range-grid .form-field { margin-bottom: 0; }
 .advanced { border-top: 1px solid var(--line); margin-top: 16px; }
 .advanced summary { min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 615; padding-block: 6px; list-style-type: none; }
 .advanced summary::-webkit-details-marker { display: none; }
@@ -295,3 +297,5 @@ dialog::backdrop { background: rgb(20 35 55 / .34); }
 
 .step-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
 .alternative-toggle { display: block; }
+
+#repository-form > label { display: block; margin: 16px 0 6px; font-weight: 600; }

@@ -26,10 +26,13 @@ from urllib.parse import urlsplit
 from cost_model import estimate as estimate_cost
 from fuuu import enrich
 from parameters import int_field, options
-from scenario_inputs import parse_entries
+from scenario_inputs import parse_entries, resolve_level_ids
+from config_paths import discover_config, require_config
+from sim_core.online_player_simulation import FEATURE_VERSION
 from sources import (
     ROOT, DATA, MODELS, default_repository, model_path, read_template,
-    remember_repository, repository_directory, upload_templates,
+    remember_repository, remember_settings, repository_directory, upload_templates,
+    verify_model_release,
 )
 
 MAX_BYTES = 40 * 1024 * 1024
@@ -49,6 +52,7 @@ def _model(path, mtime):
 
 
 def player_model():
+    verify_model_release()
     path = model_path()
     if not path.is_file():
         return {}
@@ -56,16 +60,33 @@ def player_model():
     behavior = MODELS / "replay-behavior-model.json"
     cost = MODELS / "online-cost-model.json"
     tower_model = MODELS / "tower-choice-model.json"
+    first_attempt = MODELS / "first-attempt-calibration.json"
+    first_aid = MODELS / "first-aid-context.json"
+    unlimited_space = MODELS / "unlimited-space.json"
+    visible_routes = MODELS / "visible-routes.json"
     if behavior.is_file():
         payload = {**payload, "behavior": _model(behavior, behavior.stat().st_mtime_ns)}
     if cost.is_file():
         payload = {**payload, "cost_calibration": _model(cost, cost.stat().st_mtime_ns)}
     if tower_model.is_file():
         payload = {**payload, "tower_choices": _model(tower_model, tower_model.stat().st_mtime_ns)}
+    if first_attempt.is_file():
+        payload = {**payload, "first_attempt_calibration": _model(first_attempt, first_attempt.stat().st_mtime_ns)}
+    if first_aid.is_file():
+        payload = {**payload, "first_aid_context": _model(first_aid, first_aid.stat().st_mtime_ns)["training"]}
+    if unlimited_space.is_file():
+        payload = {**payload, "unlimited_space": _model(unlimited_space, unlimited_space.stat().st_mtime_ns)}
+    if visible_routes.is_file():
+        payload = {**payload, "visible_routes": _model(visible_routes, visible_routes.stat().st_mtime_ns)}
     return payload
 
 
 def _calibration_warning(model):
+    if model.get('production_model') == 'mature-robust-20261127':
+        return '正式模型使用冻结局内策略与稳健融合校准；成熟期验收覆盖 578 组，跨批次与新模板仍存在预测误差。'
+    first_attempt = model.get("first_attempt_calibration", {})
+    if first_attempt.get("version") == 1:
+        return f"时长与消耗参考安卓线上首局校准，覆盖 {first_attempt['groups']} 组历史副本。"
     calibration = model.get("cost_calibration")
     if not calibration:
         return "当前没有适用的线上消耗校准样本。"
@@ -78,12 +99,21 @@ def _calibration_warning(model):
 
 
 def player_settings():
-    model = player_model()
+    error = None
+    try:
+        model = player_model()
+    except (ValueError, OSError) as exc:
+        model = {}
+        error = str(exc)
     return {
         "repository": default_repository(),
-        "model_available": len(model.get("player_policies", [])) >= 1000,
+        "config_directory": str(discover_config() or ""),
+        "model_available": (model.get("feature_version") == FEATURE_VERSION
+                            and len(model.get("player_policies", [])) >= 1000),
         "profile_count": len(model.get("player_policies", [])),
         "model_version": model.get("feature_version"),
+        "production_model": model.get("production_model"),
+        "model_error": error,
         "verified_replays": model.get("train_replays"),
         "behavior_replays": model.get("behavior", {}).get("audit", {}).get("used_rows"),
         "behavior_level_range": model.get("behavior", {}).get("levels"),
@@ -120,12 +150,30 @@ def _merge_input(paste, config, uploads):
     return config_rows + requested
 
 
+def parse_level_range(raw_range):
+    if raw_range is None:
+        return None
+    if not isinstance(raw_range, dict):
+        raise ValueError("关卡区间格式有误。")
+    start, end = raw_range.get("start"), raw_range.get("end")
+    if start in (None, "") and end in (None, ""):
+        return None
+    bounds = (int_field(start, "起始关卡", 1, 1000000, 1),
+              int_field(end, "结束关卡", 1, 1000000, 1000000))
+    if bounds[0] > bounds[1]:
+        raise ValueError("起始关卡不能大于结束关卡。")
+    return bounds
+
+
 def prepare(payload):
+    level_range = parse_level_range(payload.get("level_range"))
     upload = payload.get("template_files", [])
     if not isinstance(upload, list):
         raise ValueError("模板文件列表格式有误。")
     uploaded = upload_templates(upload)
+    config_directory = require_config()
     scenarios = _merge_input(_text(payload, "paste"), _text(payload, "file_text"), uploaded)
+    scenarios = resolve_level_ids(scenarios, (config_directory / "config_level.csv").read_text(encoding="utf-8-sig"))
     if len(scenarios) > MAX_SCENARIOS:
         raise ValueError(f"已识别 {len(scenarios):,} 个副本。一次最多模拟 {MAX_SCENARIOS:,} 个；请粘贴本次需要的模板 ID 或关卡 ID，筛选上传配置。")
     trials = int_field(payload.get("trials"), "模拟局数", 1000, 20000, 1000)
@@ -151,9 +199,12 @@ def prepare(payload):
         baseline = int_field(baseline, "DDA 帮助值", -500, 500)
     else:
         baseline = None
-    model = player_model()
-    if len(model.get("player_policies", [])) < 1000:
+    model = {**player_model(), "_config_directory": str(config_directory)}
+    profile_count = len(model.get("player_policies", []))
+    if profile_count < 1000:
         raise ValueError("当前真实点击模型不足 1,000 种玩家风格，无法开始模拟。")
+    if model.get("feature_version") != FEATURE_VERSION:
+        raise ValueError("玩家点击模型与当前模拟特征版本不一致，请使用与工具同一发布包中的模型。")
     raw_repository = _text(payload, "repository") or default_repository()
     needs_repository = any(entry.template_id not in uploaded for entry in scenarios)
     path = repository_directory(raw_repository) if raw_repository and needs_repository else None
@@ -170,9 +221,11 @@ def prepare(payload):
     if path is not None:
         remember_repository(path)
     warnings = ["裸胜率由回放行为模型估算；目前上线校准仍有限，新模板和塔牌的预测误差可能较大。"]
+    if trials > profile_count:
+        warnings.append(f"每组 {trials:,} 局使用 {profile_count:,} 个独立玩家画像，其余局数会再次抽样。")
     resolved = []
     for entry in scenarios:
-        entry, warning = enrich(entry)
+        entry, warning = enrich(entry, config_directory, level_range=level_range)
         resolved.append(entry)
         if warning and warning not in warnings:
             warnings.append(warning)
@@ -190,7 +243,7 @@ def _update(job_id, **fields):
 
 def _estimate(engine, board, entry, params, trials, entropy, baseline, cost_model, progress):
     result = engine(board, entry, params, trials, entropy, baseline, progress=progress)
-    if cost_model:
+    if result.get("mean_cost") is None and cost_model:
         value = estimate_cost(result, cost_model)
         if value is not None:
             result["mean_cost"] = value
@@ -203,7 +256,7 @@ def execute(job_id, prepared):
         from simulation import build_engine
 
         scenarios, boards, plans, trials, metric, target, model, entropy, baseline, warnings = prepared
-        engine = build_engine(model)
+        engine = build_engine(model, config_directory=Path(model["_config_directory"]))
         total_units = sum(1 if plan is None else len(plan) + min(5, len(plan)) for plan in plans)
         completed = 0
         rows = []
@@ -265,7 +318,7 @@ def execute(job_id, prepared):
                     ],
                 }
             return {**result, **extra, "template_id": entry.template_id, "duplicate": entry.duplicate,
-                    "fuuu_profile": entry.fuuu, "level_id": entry.level_id, "parameters": str(params),
+                    "fuuu_profile": entry.fuuu, "level_id": entry.level_id, "level_index": entry.level_index, "parameters": str(params),
                     "trials": trials, "recommended": plan is not None}
 
         errors = 0
@@ -278,6 +331,7 @@ def execute(job_id, prepared):
                 detail = f"{entry.template_id} · 副本 {entry.duplicate}：{exc}"
                 warnings.append(detail)
                 row = {"template_id": entry.template_id, "duplicate": entry.duplicate, "level_id": entry.level_id,
+                       "level_index": entry.level_index,
                        "fuuu_profile": entry.fuuu, "parameters": str(entry.parameters) if entry.parameters else "—",
                        "notes": [detail]}
                 completed = start + (1 if plan is None else len(plan) + min(5, len(plan)))
@@ -295,10 +349,11 @@ def execute(job_id, prepared):
         _update(job_id, status="error", message="模拟中断。终端已记录错误；本任务已完成的副本仍可查看。")
 
 
-def choose_directory():
+def choose_directory(kind="repository"):
     if sys.platform != "darwin":
         raise ValueError("当前系统不支持目录选择窗口，请手动输入路径。")
-    script = 'POSIX path of (choose folder with prompt "请选择模板仓库目录")'
+    prompt = "请选择 ulinkconfig 配置目录" if kind == "config" else "请选择模板目录"
+    script = f'POSIX path of (choose folder with prompt "{prompt}")'
     try:
         result = subprocess.run(
             ["/usr/bin/osascript", "-e", script],
@@ -308,10 +363,9 @@ def choose_directory():
         raise ValueError("没能打开目录选择窗口，请手动输入路径。") from exc
     if result.returncode:
         if "-128" in result.stderr:
-            return {"cancelled": True, "repository": default_repository()}
+            return {"cancelled": True}
         raise ValueError("系统没有打开目录选择窗口，请手动输入路径。")
-    path = repository_directory(result.stdout.strip())
-    remember_repository(path)
+    path = require_config(result.stdout.strip()) if kind == "config" else repository_directory(result.stdout.strip())
     return {"repository": str(path)}
 
 
@@ -384,7 +438,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("请求格式有误。")
             route = urlsplit(self.path).path
             if route == "/api/choose-directory":
-                return self._json(200, choose_directory())
+                return self._json(200, choose_directory(payload.get("kind")))
+            if route == "/api/settings":
+                values = {}
+                repository = _text(payload, "repository")
+                config = _text(payload, "config_directory")
+                if repository:
+                    values["repository"] = str(repository_directory(repository))
+                if config:
+                    values["config_directory"] = str(require_config(config))
+                if not values:
+                    raise ValueError("请填写模板目录或配置目录。")
+                remember_settings(values)
+                return self._json(200, player_settings())
             if route != "/api/simulate":
                 return self._json(404, {"error": "找不到操作。"})
             with LOCK:

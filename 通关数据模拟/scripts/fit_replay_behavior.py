@@ -14,11 +14,16 @@ from statistics import median
 from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+if __package__:
+    from .mature_cohorts import mature_level_range
+else:
+    from mature_cohorts import mature_level_range
 
 STEP = re.compile(r"(\d+)#(\d+)(?::\d+(?:-\d+)*)?\Z")
 # UserActionRecorder writes runtime asset IDs, not the bot's enum.
 PROPS = frozenset({502, 503, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515, 516, 517})
 AUTOMATIC_SPACE = frozenset({601, 708, 801})
+REVIVAL_ACTIONS = frozenset({507, 509, 510, 511, 512, 513, 514})
 QUANTILES = (.10, .25, .50, .75, .90, .95, .99)
 
 
@@ -45,13 +50,48 @@ def timing_quantiles(histogram):
     return output
 
 
+def collect_foreground_timing(buckets, actions, seconds, won):
+    # The recorder runs in background while the reported level clock pauses.
+    # Use only traces whose intervals can fit within the foreground total.
+    if not seconds or not actions or actions[0][1] != 1 or not actions[0][0]:
+        return
+    recorded = sum(interval for interval, _ in actions)
+    remaining = seconds * 1000 - recorded
+    if remaining < -999 or any(interval >= 120_000 for interval, _ in actions):
+        return
+    buckets["first_click"][actions[0][0]] += 1
+    buckets["end_win" if won else "end_fail"][max(0, remaining)] += 1
+    for interval, asset in actions[1:]:
+        if interval and asset in PROPS:
+            buckets["revive" if asset in REVIVAL_ACTIONS else "tool"][interval] += 1
+
+
+def collect_first_attempt_timing(timing, actions, bag, surface):
+    click_index = -1
+    previous_action = None
+    for interval, action in actions:
+        if action == 1 and previous_action == 1 and 0 < interval < 120_000:
+            previous_bag = int(bag[click_index])
+            change = int(bag[click_index + 1]) - previous_bag
+            if change in (-2, 1):
+                key = previous_bag, -1, change == -2
+                timing[key][interval] += 1
+                if surface:
+                    timing[(previous_bag, surface_bin(surface[click_index]), change == -2)][interval] += 1
+        click_index += action == 1
+        previous_action = action
+
+
 def fit(paths, level_min=300, level_max=1500):
+    level_min, level_max = mature_level_range(level_min, level_max)
     buckets = defaultdict(Counter)
     prop = defaultdict(Counter)
     revive = defaultdict(Counter)
     audit = Counter()
     dates, products, levels = set(), set(), set()
     duration_ratios = []
+    foreground = defaultdict(Counter)
+    first_attempt_timing = defaultdict(Counter)
     seen = set()
     for path in paths:
         with path.open(encoding="utf-8-sig", newline="") as file:
@@ -102,6 +142,16 @@ def fit(paths, level_min=300, level_max=1500):
                 attempt = count(row, "level_play_count")
                 retry = 0 if attempt <= 1 else 1 if attempt <= 3 else 2
                 status = (row.get("level_status") or "").lower()
+                if row.get("product") == "tile01g" and attempt == 1 and row.get("level_value_test") == "0":
+                    foreground_matches = bool(
+                        seconds and actions[0][1] == 1 and sum(t for t, _ in actions) <= seconds * 1000 + 999
+                        and all(t < 120_000 for t, _ in actions)
+                    )
+                    if foreground_matches:
+                        collect_first_attempt_timing(first_attempt_timing, actions, bag, surface)
+                        audit["android_first_attempt_timed_replays"] += 1
+                if row.get("product") == "tile01g" and status in {"pass", "success", "win", "fail", "lose", "failed"}:
+                    collect_foreground_timing(foreground, actions, seconds, status in {"pass", "success", "win"})
                 if status in ("fail", "lose", "failed") or any(
                     count(row, key) for key in ("level_revive_count","level_space_revive_count","level_time_revive_count")
                 ):
@@ -145,6 +195,10 @@ def fit(paths, level_min=300, level_max=1500):
         "levels": [min(levels, default=None), max(levels, default=None)],
         "foreground_time_ratio": median(duration_ratios) if duration_ratios else 1.0,
         "foreground_time_samples": len(duration_ratios),
+        "foreground_overhead_ms": [
+            {"phase": phase, "quantiles": timing_quantiles(hist), "samples": sum(hist.values())}
+            for phase, hist in sorted(foreground.items()) if sum(hist.values()) >= 30
+        ],
         "click_intervals_ms": [
             {"bag": b, "surface": surface, "quantiles": timing_quantiles(stats), "clicks": sum(stats.values())}
             for (b, surface), stats in sorted(buckets.items()) if sum(stats.values()) >= 30
@@ -155,6 +209,11 @@ def fit(paths, level_min=300, level_max=1500):
         ],
         "revive_accept": [
             {"retry": retry, **stats, "uses": stats["uses"]} for retry, stats in sorted(revive.items())
+        ],
+        "first_attempt_timing_ms": [
+            {"bag": b, "surface": s, "finishes": finishes, "quantiles": timing_quantiles(hist),
+             "clicks": sum(hist.values())}
+            for (b, s, finishes), hist in sorted(first_attempt_timing.items()) if sum(hist.values()) >= 100
         ],
     }
 

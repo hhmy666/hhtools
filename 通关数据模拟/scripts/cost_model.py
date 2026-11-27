@@ -14,8 +14,10 @@ from tempfile import NamedTemporaryFile
 
 if __package__:
     from .fit_replay_behavior import AUTOMATIC_SPACE, count, PROPS, STEP
+    from .mature_cohorts import mature_level_range
 else:
     from fit_replay_behavior import AUTOMATIC_SPACE, count, PROPS, STEP
+    from mature_cohorts import mature_level_range
 
 FEATURES = ("naked_win_rate", "assisted_win_rate", "mean_prop_uses", "mean_revives")
 WINS = {"pass", "success", "win"}
@@ -34,6 +36,7 @@ def fold(template):
 
 
 def load_labels(paths, level_min, level_max, min_users):
+    level_min, level_max = mature_level_range(level_min, level_max)
     labels = {}
     for path in paths:
         with path.open(encoding="utf-8-sig", newline="") as file:

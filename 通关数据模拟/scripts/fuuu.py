@@ -59,7 +59,7 @@ def _lookups(config, versions):
     return levels, templates, fuuu
 
 
-def enrich(entry, config=None):
+def enrich(entry, config=None, level_range=None):
     config = normalize_config(config) if config is not None else require_config()
     versions = []
     for name in ("config_client_level_fuuu_dup.csv", "config_level_list.csv", "config_level.csv"):
@@ -73,6 +73,8 @@ def enrich(entry, config=None):
     matches = levels.get(entry.level_id, ()) if entry.level_id else templates.get(entry.template_id, ())
     if entry.level_index is not None:
         matches = {match for match in matches if match[0] == entry.level_index}
+    if level_range is not None:
+        matches = {match for match in matches if level_range[0] <= match[0] <= level_range[1]}
     report_values = {value for _, value in matches}
     if len(report_values) != 1:
         first = profiles.get(1, next(iter(profiles.values())))

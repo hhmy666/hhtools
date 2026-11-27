@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,126}\Z")
@@ -148,3 +148,41 @@ def parse_entries(text: str, upload_ids: Iterable[str] = ()) -> list[Entry]:
         counts[token] += 1
         out.append(Entry(token, counts[token], value))
     return out
+
+
+def resolve_level_ids(entries: list[Entry], config_text: str) -> list[Entry]:
+    """Resolve exact LevelId first; template-only inputs keep recommendation semantics."""
+    requested = {entry.template_id for entry in entries if not entry.level_id}
+    records = list(csv.reader(config_text.splitlines()))
+    header_index = next((i for i, row in enumerate(records)
+                         if 'levelid' in [_normalize_header(c) for c in row]
+                         and 'templateid' in [_normalize_header(c) for c in row]), None)
+    if header_index is None:
+        raise ValueError('config_level.csv 缺少 LevelId 或 TemplateId 列，请检查设置中的配置目录。')
+    header = records[header_index]
+    level_column = [_normalize_header(c) for c in header].index('levelid')
+    selected = [row for row in records[header_index + 1:]
+                if len(row) > level_column and row[level_column].strip() in requested]
+    if not selected:
+        return entries
+    import io
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerows([header, *selected])
+    configured = _config_entries(output.getvalue())
+    by_level = {}
+    for entry in configured:
+        by_level.setdefault(entry.level_id, []).append(entry)
+    result = []
+    for entry in entries:
+        matches = by_level.get(entry.template_id) if not entry.level_id else None
+        if not matches:
+            result.append(entry)
+        elif entry.parameters is None:
+            if any(row.parameters is None for row in matches):
+                raise ValueError(f'{entry.template_id} 在 config_level 中没有有效副本参数，请检查配置。')
+            result.extend(matches)
+        else:
+            reference = next((row for row in matches if row.duplicate == entry.duplicate), matches[0])
+            result.append(replace(reference, duplicate=entry.duplicate, parameters=entry.parameters))
+    return result
