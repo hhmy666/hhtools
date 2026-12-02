@@ -180,3 +180,13 @@ test('empty preview distinguishes pending and failed boards and retains previous
   assert.match(increase.previewBoardMarkup(null,'output',{error:'网络不可用'},renderer),/未能生成新模板预览/);
   assert.equal(increase.previewBoardMarkup({template_id:'old'},'output',{pending:true,stale:true},renderer),'real-old');
 });
+
+test('count mode submits a usable hidden ratio and permits zero-growth adjustments', () => {
+  const draft = {...increase.defaults(), target_mode:'count', added_tiles:0, min_ratio:.8, max_ratio:.5};
+  assert.equal(increase.validate(draft), '');
+  const sent = increase.normalizeOptions(draft);
+  assert.equal(sent.added_tiles, 0);
+  assert.equal(sent.min_ratio, increase.defaults().min_ratio);
+  assert.equal(draft.min_ratio, .8);
+  assert.equal(increase.invalidField({...draft, translate_x:2**31}), 'translate_x');
+});

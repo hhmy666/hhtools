@@ -54,7 +54,7 @@ test('old import completion and finally cannot overwrite a newer workspace after
   const oldController=f.state.importController;
   // The restart invalidation sequence is the same shipped production code.
   const restart=code('restartWorkspace');
-  const prefix=restart.slice(restart.indexOf('{')+1,restart.indexOf('  cancelBatchRegeneration();'));
+  const prefix=restart.slice(restart.indexOf('{')+1,restart.indexOf('  cancelPolling();'));
   vm.runInContext('(function(){'+prefix+'})()',f.context);
   assert.equal(oldController.signal.aborted,true);
   f.state.importId='new-import'; f.state.importBusy=true;

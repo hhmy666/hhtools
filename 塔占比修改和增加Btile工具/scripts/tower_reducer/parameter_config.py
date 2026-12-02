@@ -199,19 +199,19 @@ def _counts(value, label):
     return result
 
 
-def _kind_check(kinds, counts, label, unchanged=()):
-    for side, value in zip(('A', 'B'), kinds):
-        if side in unchanged:
-            continue
-        if value < 0:
-            raise ValueError(f'{label} {side} 种类数为负数')
-        if counts[side] > 0 and value == 0:
-            raise ValueError(f'{label} 非空 {side} 侧种类数不能为0')
-        if value > counts[side] // 3:
-            raise ValueError(f'{label} {side} 种类数超过侧组容量 {counts[side] // 3}')
+_KIND_MINIMUMS = {'A': 4, 'B': 3}
 
 
-def _parameters(original, source, result, operation='reduce', *, ordinary_add=False):
+def _require_current_kind_minimums(row):
+    source, result = row['source_tile_counts'], row['result_tile_counts']
+    for parameter in row['new_parameters']:
+        pieces = parameter.split('|')
+        for side, index in (('A', 0), ('B', 3)):
+            if source[side] != result[side] and result[side] > 0 and int(pieces[index]) < _KIND_MINIMUMS[side]:
+                raise ValueError(f"{row['original_level_id']} 的旧计算结果低于 {side} 参数下限，请重新计算和预览")
+
+
+def _parameters(original, source, result, operation='reduce'):
     source = _counts(source, '原')
     result = _counts(result, '新')
     if operation not in ('reduce', 'increase', 'manual'):
@@ -221,12 +221,16 @@ def _parameters(original, source, result, operation='reduce', *, ordinary_add=Fa
             raise ValueError('增加模式只允许追加 A/B Tile，且新总数应大于原总数')
     elif operation == 'reduce' and sum(source.values()) != sum(result.values()):
         raise ValueError('原、新 Tile 总数不守恒')
+    unchanged = {side for side in ('A', 'B') if source[side] == result[side]}
     parsed = []
     for index, value in enumerate(original, 1):
         pieces = value.split('|')
         if len(pieces) != 4 or any(not _INTEGER.fullmatch(piece) for piece in pieces):
             raise ValueError(f'DupPara{index} 应含四个以 | 分隔的整数')
         kinds = (int(pieces[0]), int(pieces[3]))
+        for side, count in zip(('A', 'B'), kinds):
+            if side not in unchanged and count < 0:
+                raise ValueError(f'原 DupPara{index} {side} 种类数为负数')
         parsed.append((kinds, pieces))
     if source == result:
         # Existing configs may retain kinds for an inactive side or repeated
@@ -234,44 +238,47 @@ def _parameters(original, source, result, operation='reduce', *, ordinary_add=Fa
         return list(original), {'A': 0, 'B': 0}
     first = parsed[0][0]
     adjusted = []
-    unchanged = {side for side in ('A', 'B') if source[side] == result[side]}
     for side, kinds in zip(('A', 'B'), first):
         if side in unchanged:
             adjusted.append(kinds)
-        elif source[side] == 0:
-            if result[side] > 0:
-                if side == 'B':
-                    if result['A'] <= 0 or adjusted[0] <= 0:
-                        raise ValueError('新A缺少有效的每种图案组数基准，无法计算新增B种类数')
-                    if result['B'] < 9:
-                        raise ValueError('新增B牌数不足：B参数最低为3，至少需要9张B牌')
-                    # gA = (new A / 3) / new A kinds. Calculate
-                    # ceil((new B / 3) / gA) - 1 exactly, with floor 3.
-                    numerator = result['B'] * adjusted[0]
-                    adjusted.append(max(3, (numerator + result['A'] - 1) // result['A'] - 1))
-                    continue
-                raise ValueError(f'原 {side} 侧 Tile 数为0，新侧非空，无法按比例计算种类数')
+            continue
+        if result[side] == 0:
             adjusted.append(0)
+            continue
+        if source[side] == 0 and side == 'A':
+            raise ValueError('原 A 侧 Tile 数为0，新侧非空，无法按比例计算种类数')
+        minimum = _KIND_MINIMUMS[side]
+        if result[side] // 3 < minimum:
+            raise ValueError(f'{side} 参数最低为{minimum}，至少需要{minimum * 3}张{side}牌')
+        if source[side] == 0:
+            # gA = (new A / 3) / new A kinds. Use the actual first A parameter.
+            a_kinds = adjusted[0] if 'A' in unchanged else max(_KIND_MINIMUMS['A'], adjusted[0])
+            if result['A'] <= 0 or a_kinds <= 0:
+                raise ValueError('新A缺少有效的每种图案组数基准，无法计算新增B种类数')
+            numerator = result['B'] * a_kinds
+            adjusted.append(max(minimum, (numerator + result['A'] - 1) // result['A'] - 1))
         else:
             # Exact rational half-up: floor(n/d + 1/2), no binary floating point.
             adjusted.append((2 * kinds * result[side] + source[side]) // (2 * source[side]))
-    delta = {'A': adjusted[0] - first[0], 'B': adjusted[1] - first[1]}
-    third_b = parsed[min(2, len(parsed) - 1)][0][1] + delta['B']
-    if source['B'] == 0 and result['B'] > 0:
-        third_b = max(3, third_b)
+    shifts = {side: new - old for side, new, old in zip(('A', 'B'), adjusted, first)}
+    third_b = max(_KIND_MINIMUMS['B'], parsed[min(2, len(parsed) - 1)][0][1] + shifts['B'])
     output = []
     for index, (kinds, pieces) in enumerate(parsed, 1):
-        new_kinds = (kinds[0] + delta['A'], kinds[1] + delta['B'])
-        if source['B'] == 0 and result['B'] > 0:
-            new_kinds = (new_kinds[0], max(3, new_kinds[1]))
-        if 'B' not in unchanged and result['B'] > 0 and index >= 4:
-            # Starting with duplicate 4, each pair reduces the duplicate-3
-            # baseline once. Never raise an already lower computed B value.
-            ceiling = max(3, third_b - (index - 2) // 2)
-            new_kinds = (new_kinds[0], min(new_kinds[1], ceiling))
-        _kind_check(new_kinds, result, f'新 DupPara{index}', unchanged)
-        output.append('|'.join((pieces[0] if delta['A'] == 0 else str(new_kinds[0]),
-            pieces[1], pieces[2], pieces[3] if new_kinds[1] == kinds[1] else str(new_kinds[1]))))
+        for side, kind, position in zip(('A', 'B'), kinds, (0, 3)):
+            if side in unchanged:
+                continue
+            minimum = _KIND_MINIMUMS[side]
+            value = max(minimum, kind + shifts[side]) if result[side] > 0 else 0
+            if side == 'B' and result[side] > 0 and index >= 4:
+                value = min(value, max(minimum, third_b - (index - 2) // 2))
+            capacity = result[side] // 3
+            if value > capacity:
+                raise ValueError(f'新 DupPara{index} {side} 种类数超过侧组容量 {capacity}')
+            if value != kind:
+                pieces[position] = str(value)
+        output.append('|'.join(pieces))
+    first_output = output[0].split('|')
+    delta = {'A': int(first_output[0]) - first[0], 'B': int(first_output[3]) - first[1]}
     return output, delta
 
 
@@ -444,8 +451,7 @@ class ParameterConfigService:
                         raise ValueError(item.get('message') or '模板转换未通过验收')
                     else:
                         row['new_parameters'], row['delta'] = _parameters(row['original_parameters'],
-                            row['source_tile_counts'], row['result_tile_counts'], row['operation'],
-                            ordinary_add=row.get('template_mode') == 'ordinary_add')
+                            row['source_tile_counts'], row['result_tile_counts'], row['operation'])
                         row['original_total'] = sum(row['source_tile_counts'][side] for side in ('A', 'B'))
                         row['final_total'] = sum(row['result_tile_counts'][side] for side in ('A', 'B'))
                         row['added_tiles'] = row['final_total'] - row['original_total']
@@ -460,7 +466,7 @@ class ParameterConfigService:
                             row['parameter_basis'] = {'B':'new_A_groups_per_pattern_ceiling_minus_one_min_three'}
                             row['message'] += '；原B为空，按新A每种图案组数计算新增B首副本种类数：向上取整后减1，最低3'
                         if row['source_tile_counts']['B'] != row['result_tile_counts']['B'] and row['result_tile_counts']['B'] > 0:
-                            row['message'] += '；B从第4副本起每两个副本减1，最低3，已低于3的不抬高'
+                            row['message'] += '；B从第4副本起每两个副本减1，最低3'
                 except ValueError as exc:
                     row['status'], row['message'], row['new_parameters'] = 'failed', str(exc), []
                 rows.append(row)
@@ -510,6 +516,7 @@ class ParameterConfigService:
                 row['message'] = '未选择写入：' + row['message']
                 rows.append(row)
                 continue
+            _require_current_kind_minimums(row)
             try:
                 row['new_level_id'] = _new_level_id(row, level_id_rule, preserve_level_prefix, occupied)
                 source = list(calculation['sources'][row['row_id']])
@@ -597,6 +604,9 @@ class ParameterConfigService:
                     return deepcopy(committed)
                 _check_binding(current, plan['binding'])
                 if plan['additions']:
+                    for row in result['rows']:
+                        if row['status'] == 'append':
+                            _require_current_kind_minimums(row)
                     if not current['mode'] & 0o222:
                         raise ValueError('config_level.csv 没有写入权限')
                     backup_path = self._backup(plan_id, current['raw'])
@@ -654,6 +664,8 @@ class ParameterConfigService:
                     'A种类变化', 'B种类变化', '状态', '说明', '备注',
                     'RandomType', 'StrategyGroupId', 'randomSeed_groupID', *DUP_COLUMNS]]
         for row in result['rows']:
+            if row['status'] in ('ready', 'unchanged'):
+                _require_current_kind_minimums(row)
             source, target = row.get('source_tile_counts') or {}, row.get('result_tile_counts') or {}
             mapping.append(['|'.join(map(str, row['level_indexes'])), row['original_level_id'],
                 row['new_level_id'], row['original_template_id'], row['new_template_id'],

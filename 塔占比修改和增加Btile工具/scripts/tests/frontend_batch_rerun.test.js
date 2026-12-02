@@ -4,17 +4,39 @@ function load(context,name){const start=source.search(new RegExp(`(?:async )?fun
 test('bulk rerun sends every selected row while preserving each naming rule and advanced tower counts',async()=>{
  const rows=[{key:'a',parameters:{naming_rule:'one{原模板ID}',new_id:'customA',retained_counts:[1,2]}},{key:'b',outputId:'exportedBv2',parameters:{naming_rule:'two{原模板ID}',retained_counts:null}},{key:'c',parameters:{}}];
  const calls=[],feedback=[];let closed=false;
- const state={currentJobId:'job',rerunKey:'a',rerunKeys:['a','b'],currentJob:{templates:rows},resultSelection:['a','b'],requestGeneration:1};
+ const state={currentJobId:'job',rerunKey:'a',rerunKeys:['a','b'],currentJob:{id:'job',templates:rows},resultSelection:['a','b'],requestGeneration:1};
  const context={state,encodeURIComponent,asText:(v,f)=>v||f,asArray:v=>v||[],byId:()=>({}),rerunDefaults:()=>({ratio:0,strategy:'top_first',retained_counts:[99],naming_rule:'wrong'}),
   setDialogPending(){},invalidatePlans(){},apiRequest:async(url,options)=>{calls.push({url,defaults:options.json.defaults});return {status:'queued'};},closeDialog(){closed=true;},schedulePoll(){},showToast(){},showFeedback:(...args)=>feedback.push(args)};
- load(context,'submitRerun');await context.submitRerun({preventDefault(){},currentTarget:{}});
+ load(context,'renderRerunProgress');load(context,'submitRerun');await context.submitRerun({preventDefault(){},currentTarget:{}});
  assert.equal(calls.length,2);assert.match(calls[1].url,/\/rerun\/b$/);assert.equal(calls[0].defaults.naming_rule,'one{原模板ID}');assert.deepEqual(calls[0].defaults.retained_counts,[1,2]);assert.equal(calls[1].defaults.retained_counts,null);assert.equal(rows[2].parameters.naming_rule,undefined);assert.equal(closed,true);
  assert.equal(calls[0].defaults.new_id,'customA');assert.equal(calls[1].defaults.new_id,'exportedBv2');
 });
 test('partial batch rejection preserves delivery selection and retries only rejected submissions',async()=>{
- const state={currentJobId:'job',rerunKey:'a',rerunKeys:['a','b'],currentJob:{templates:[{key:'a',parameters:{}},{key:'b',parameters:{}}]},resultSelection:['a','b'],requestGeneration:1};
+ const state={currentJobId:'job',rerunKey:'a',rerunKeys:['a','b'],currentJob:{id:'job',templates:[{key:'a',parameters:{}},{key:'b',parameters:{}}]},resultSelection:['a','b'],requestGeneration:1};
  const messages=[];
  const context={state,encodeURIComponent,asText:(v,f)=>v||f,asArray:v=>v||[],byId:()=>({}),rerunDefaults:()=>({ratio:0}),setDialogPending(){},invalidatePlans(){},apiRequest:async url=>{if(url.endsWith('/b'))throw Error('该模板已在队列中');return {};},closeDialog(){},schedulePoll(){},showToast(){},showFeedback:(_id,message)=>messages.push(message)};
- load(context,'submitRerun');await context.submitRerun({preventDefault(){},currentTarget:{}});
+ load(context,'renderRerunProgress');load(context,'submitRerun');await context.submitRerun({preventDefault(){},currentTarget:{}});
  assert.deepEqual(Array.from(state.resultSelection),['a','b']);assert.deepEqual(Array.from(state.rerunKeys),['b']);assert.match(messages.join(' '),/1.*已提交|已提交.*1/);assert.match(messages.join(' '),/该模板已在队列中/);
+});
+
+test('rerun progress counts only accepted attempt IDs and preserves disclosure state', () => {
+  const elements = new Map();
+  const byId = id => {
+    if (!elements.has(id)) elements.set(id, {open:false});
+    return elements.get(id);
+  };
+  const state = {rerunProgress:{jobId:'job', targets:new Map([
+    ['a', {attempt:2}], ['b', {attempt:4}],
+  ])}};
+  const context = {state, byId, TERMINAL_TEMPLATE_STATES:new Set(['verified', 'failed'])};
+  load(context, 'renderRerunProgress');
+  const unrelated = Array.from({length:50}, (_, i) => ({key:String(i), attemptId:1, status:'verified'}));
+  const rows = [...unrelated, {key:'a', attemptId:1, status:'verified'}, {key:'b', attemptId:4, status:'verified'}];
+  assert.equal(context.renderRerunProgress({id:'job', templates:rows}), true);
+  assert.equal(byId('rerun-progress-count').textContent, '1 / 2');
+  assert.equal(byId('rerun-progress-panel').open, false);
+  rows[50] = {key:'a', attemptId:2, status:'failed'};
+  assert.equal(context.renderRerunProgress({id:'job', templates:rows}), false);
+  assert.equal(byId('rerun-progress-count').textContent, '2 / 2');
+  assert.match(byId('rerun-progress-note').textContent, /1 个未成功/);
 });

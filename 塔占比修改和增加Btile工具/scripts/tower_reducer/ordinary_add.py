@@ -64,10 +64,6 @@ def normalize_ordinary_add_options(value):
     return result
 
 
-# Match the British spelling used by the older increase engine as well.
-normalise_ordinary_add_options = normalize_ordinary_add_options
-
-
 @dataclass(frozen=True)
 class OrdinaryAddition:
     x: int

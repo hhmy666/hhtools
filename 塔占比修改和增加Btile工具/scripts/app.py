@@ -10,6 +10,7 @@ from email.policy import default as EMAIL_POLICY
 import http.client
 import hashlib
 import json
+import logging
 import mimetypes
 from pathlib import Path
 import re
@@ -42,7 +43,7 @@ def choose_local_directory():
 TOOL_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_ROOT = TOOL_ROOT / "frontend"
 SERVICE_ID = "tile-family.tower-ratio-reducer-tool"
-APP_VERSION = "0.9.4"
+APP_VERSION = "0.9.5"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 LAST_PORT = 8775
@@ -116,12 +117,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                 raise ApiError(405, "method_not_allowed", "该路径不支持此请求方法")
             self._serve_static(path)
         except ApiError as error:
+            logging.warning("请求 %s %s 返回 %s (%s)", request_id, method, error.status, error.code)
             payload = {"error": {"protocol": PROTOCOL_VERSION, "code": error.code,
                                  "message": error.message, "request_id": request_id}}
             if error.details is not None:
                 payload["error"]["details"] = error.details
             self._json(error.status, payload)
         except Exception:
+            logging.getLogger(__name__).exception("本地请求处理失败（%s %s）", method, request_id)
             payload = {"error": {"protocol": PROTOCOL_VERSION, "code": "internal_error",
                                  "message": "本地服务处理失败，请重试", "request_id": request_id}}
             self._json(500, payload)
@@ -387,13 +390,19 @@ class RequestHandler(BaseHTTPRequestHandler):
         pass
 
 
-def is_same_service(port: int) -> bool:
+def is_same_service(port: int, *, reject_stale=False) -> bool:
     connection = http.client.HTTPConnection(HOST, port, timeout=0.3)
     try:
         connection.request("GET", "/api/health")
         response = connection.getresponse()
         if response.status != 200: return False
         payload = json.loads(response.read())
+        if not isinstance(payload, dict):
+            return False
+        if (reject_stale and payload.get("service_id") == SERVICE_ID
+                and payload.get("instance_id") == TOOL_INSTANCE_ID
+                and (payload.get("version"), payload.get("protocol")) != (APP_VERSION, PROTOCOL_VERSION)):
+            raise RuntimeError(f"端口 {port} 正在运行此工具的旧版本。请关闭原启动器窗口后重新打开。")
         return (
             payload.get("service_id") == SERVICE_ID
             and payload.get("version") == APP_VERSION
@@ -410,14 +419,14 @@ def is_same_service(port: int) -> bool:
 
 def select_server(start_port=DEFAULT_PORT, end_port=LAST_PORT) -> Tuple[int, Optional[LocalServer], bool]:
     for candidate in range(start_port, end_port + 1):
-        if candidate > 0 and is_same_service(candidate): return candidate, None, True
+        if candidate > 0 and is_same_service(candidate, reject_stale=True): return candidate, None, True
     for candidate in range(start_port, end_port + 1):
         try:
             server = LocalServer((HOST, candidate), RequestHandler)
             return server.server_port, server, False
         except OSError as error:
             if error.errno != errno.EADDRINUSE: raise
-            if is_same_service(candidate): return candidate, None, True
+            if is_same_service(candidate, reject_stale=True): return candidate, None, True
     raise RuntimeError("8766–8775 端口均不可用，未启动本地服务。")
 
 

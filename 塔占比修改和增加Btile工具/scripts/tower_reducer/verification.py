@@ -359,6 +359,7 @@ def verify_output(source_bytes: bytes, output_bytes: bytes, combined_plan, expec
         if (popt.strategy not in ('top_first','bottom_first','balanced','seeded_random')
                 or type(popt.max_tiles_per_layer) is not int or popt.max_tiles_per_layer < 1
                 or type(popt.max_added_layers) is not int or popt.max_added_layers < 0
+                or type(popt.min_added_layers) is not int or not 0 <= popt.min_added_layers <= popt.max_added_layers
                 or type(popt.seed) is not int):
             raise ValueError('invalid placement options')
         if placement.strategy != popt.strategy or placement.seed != popt.seed:
@@ -639,6 +640,8 @@ def verify_output(source_bytes: bytes, output_bytes: bytes, combined_plan, expec
             error('non_tower_z_gap', '新增非塔层与下层不连续',z,tuple(sorted(output_layers)))
     if len(new_layers)>popt.max_added_layers:
         error('added_layers', '实际新增层数超过参数',len(new_layers),popt.max_added_layers)
+    if len(new_layers)<popt.min_added_layers:
+        error('added_layers', '实际新增层数低于参数',len(new_layers),popt.min_added_layers)
     if type(placement.added_layers) is not int or placement.added_layers != len(new_layers):
         error('added_layers_metadata', '计划新增层数与输出不一致',placement.added_layers,len(new_layers))
     affected_layers={output.tiles[i].z for i in moved}

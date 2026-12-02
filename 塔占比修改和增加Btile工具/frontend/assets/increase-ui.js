@@ -8,6 +8,17 @@
   function normalizeOptions(options) {
     const normalized=clone(options);
     if(normalized.stack_count===0)normalized.stack_count=null;
+    const fallback = defaults();
+    if (normalized.target_mode !== 'ratio' && !(Number.isFinite(normalized.min_ratio)
+        && Number.isFinite(normalized.max_ratio) && normalized.min_ratio >= 0
+        && normalized.min_ratio < normalized.max_ratio && normalized.max_ratio <= 1)) {
+      normalized.min_ratio = fallback.min_ratio;
+      normalized.max_ratio = fallback.max_ratio;
+    }
+    if (normalized.target_mode !== 'count' && !(Number.isFinite(normalized.added_tiles) && normalized.added_tiles >= 0))
+      normalized.added_tiles = fallback.added_tiles;
+    if (normalized.target_mode !== 'multiplier' && !(Number.isFinite(normalized.total_multiplier) && normalized.total_multiplier >= 1))
+      normalized.total_multiplier = fallback.total_multiplier;
     return normalized;
   }
   const esc=value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#039;');
@@ -16,15 +27,15 @@
     translate_x:0,translate_y:0,auto_translate:true,height_mode:'difference',tower_counts:[],tower_positions:[],tower_directions:[],locked_towers:[]}; }
   function validate(o) {
     if(!['ratio','count','multiplier','manual'].includes(o.target_mode)) return '请选择数量目标。';
-    if(o.target_mode==='count' && (!Number.isFinite(o.added_tiles)||o.added_tiles<=0)) return '新增张数应为正数，实际合法张数由验收确定。';
-    if(o.target_mode==='multiplier' && (!Number.isFinite(o.total_multiplier)||o.total_multiplier<=1)) return '最终总量倍数应大于 1。';
+    if(o.target_mode==='count' && (!Number.isFinite(o.added_tiles)||o.added_tiles<0)) return '新增张数不能小于 0，实际合法张数由验收确定。';
+    if(o.target_mode==='multiplier' && (!Number.isFinite(o.total_multiplier)||o.total_multiplier<1)) return '最终总量倍数不能小于 1。';
     if(o.target_mode==='ratio' && (!Number.isFinite(o.min_ratio)||!Number.isFinite(o.max_ratio)||o.min_ratio<0||o.max_ratio>1||o.min_ratio>=o.max_ratio)) return '增加模式塔占比应为 0–100%，下限小于上限。';
     if(!['new','existing','both'].includes(o.operation)) return '请选择新建塔、原塔加层或混合。';
     if(o.stack_count!==null && (!Number.isInteger(o.stack_count)||o.stack_count<0)) return '堆数填 0 自动推荐，或填写正整数。';
-    if(!o.regions?.length) return '至少选择一个摆放区域。';
+    if(!o.regions?.length || o.regions.some(region=>!['auto','top','bottom','left','right','center'].includes(region))) return '至少选择一个摆放区域。';
     if(o.target_mode==='manual' && !o.tower_counts?.length) return '逐塔目标需要填写每一堆最终张数。';
     if(o.tower_counts.some(value=>!Number.isInteger(value)||value<1)) return '逐塔最终张数应为正整数。';
-    for(const key of ['spacing','formation_gap','translate_x','translate_y']) if(!Number.isInteger(o[key])||(['spacing','formation_gap'].includes(key)&&o[key]<0)) return '间距和平移使用整数网格；间距不能小于 0。';
+    for(const key of ['spacing','formation_gap','translate_x','translate_y']) if(!Number.isInteger(o[key])||Math.abs(o[key])>=2**31||(['spacing','formation_gap'].includes(key)&&o[key]<0)) return '间距和平移使用整数网格；间距不能小于 0。';
     return '';
   }
   function summary(o) {
@@ -33,14 +44,15 @@
   }
   function invalidField(o) {
     if(!['ratio','count','multiplier','manual'].includes(o.target_mode)) return 'target_mode';
-    if(o.target_mode==='count'&&(!Number.isFinite(o.added_tiles)||o.added_tiles<=0))return 'added_tiles';
-    if(o.target_mode==='multiplier'&&(!Number.isFinite(o.total_multiplier)||o.total_multiplier<=1))return 'total_multiplier';
+    if(o.target_mode==='count'&&(!Number.isFinite(o.added_tiles)||o.added_tiles<0))return 'added_tiles';
+    if(o.target_mode==='multiplier'&&(!Number.isFinite(o.total_multiplier)||o.total_multiplier<1))return 'total_multiplier';
     if(o.target_mode==='ratio'&&(!Number.isFinite(o.min_ratio)||o.min_ratio<0||o.min_ratio>=o.max_ratio))return 'min_ratio';
     if(o.target_mode==='ratio'&&(!Number.isFinite(o.max_ratio)||o.max_ratio>1))return 'max_ratio';
     if(!['new','existing','both'].includes(o.operation))return 'operation';
     if(o.stack_count!==null&&(!Number.isInteger(o.stack_count)||o.stack_count<0))return 'stack_count';
+    if(!o.regions?.length || o.regions.some(region=>!['auto','top','bottom','left','right','center'].includes(region)))return 'regions';
     if(o.tower_counts.some(v=>!Number.isInteger(v)||v<1)||(o.target_mode==='manual'&&!o.tower_counts.length))return 'tower_counts';
-    return ['spacing','formation_gap','translate_x','translate_y'].find(key=>!Number.isInteger(o[key])||(['spacing','formation_gap'].includes(key)&&o[key]<0))||'target_mode';
+    return ['spacing','formation_gap','translate_x','translate_y'].find(key=>!Number.isInteger(o[key])||Math.abs(o[key])>=2**31||(['spacing','formation_gap'].includes(key)&&o[key]<0))||'target_mode';
   }
   function editTower(options,towers,index,patch,bindMirror=true) {
     const next=clone(options), tower=towers.find(t=>t.index===index);
@@ -104,8 +116,8 @@
     const number=(key,label,value=o[key],extra='')=>`<div class="field"><label for="${prefix}-${key}">${label}</label><input id="${prefix}-${key}" type="number" data-increase-field="${key}" value="${esc(value??'')}" ${extra}></div>`;
     return `<div class="form-grid increase-fields">
       ${select('target_mode','数量目标',[['ratio','最终塔占比'],['count','新增张数'],['multiplier','最终总量倍数'],['manual','逐塔最终张数']])}
-      <div class="span-two" data-increase-target="count">${number('added_tiles','期望新增张数',o.added_tiles,'min="1" step="1"')}</div>
-      <div class="span-two" data-increase-target="multiplier">${number('total_multiplier','最终总量 / 原总量',o.total_multiplier,'min="1.01" step="0.1"')}</div>
+      <div class="span-two" data-increase-target="count">${number('added_tiles','期望新增张数',o.added_tiles,'min="0" step="1"')}</div>
+      <div class="span-two" data-increase-target="multiplier">${number('total_multiplier','最终总量 / 原总量',o.total_multiplier,'min="1" step="0.1"')}</div>
       <div data-increase-target="ratio">${number('min_ratio','塔占比下限（%）',o.min_ratio*100,'min="0" max="100" step="0.1"')}</div>
       <div data-increase-target="ratio">${number('max_ratio','塔占比上限（%）',o.max_ratio*100,'min="0" max="100" step="0.1"')}</div>
       <div class="field span-two" data-increase-target="manual"><label for="${prefix}-tower_counts">逐塔最终张数</label><input id="${prefix}-tower_counts" data-increase-field="tower_counts" value="${esc(o.tower_counts.join(', '))}" inputmode="numeric" aria-describedby="${prefix}-counts-help"><p id="${prefix}-counts-help">先原塔、再新塔，逗号分隔；单塔不要求 3 的倍数。</p></div>

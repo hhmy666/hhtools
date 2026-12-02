@@ -16,6 +16,7 @@ from decimal import Decimal
 from hashlib import sha256
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -94,7 +95,8 @@ DEFAULT_OPTIONS = {
     "strategy": "top_first",
     "max_tiles_per_layer": 20,
     "max_added_layers": 2,
-    "seed": 0,
+    "min_added_layers": 0,
+    "seed": 1,
     "naming_rule": "lessT{原模板ID}",
 }
 OPTION_FIELDS = frozenset(DEFAULT_OPTIONS) | {"new_id"}
@@ -127,7 +129,7 @@ _PUBLIC_FAILURES = {
     "invalid_ratio": ("distribution", "塔占比参数不合法", "请将塔占比设置在0%到100%之间，且上限不高于原模板塔占比"),
     "invalid_ratio_range": ("distribution", "塔占比范围不合法", "下限需小于上限；下限和上限都为0时表示清空塔"),
     "reduce_ratio_above_source": ("distribution", "塔占比上限高于当前原模板塔占比", "降低该模板上限或单独设置参数；批次中各模板按自己的原塔占比校验"),
-    "invalid_replenish_type": ("distribution", "非塔补牌类型不合法", "请选择自动、A或B"),
+    "invalid_replenish_type": ("distribution", "非塔补牌类型不合法", "请选择自动、全部补 A、全部补 B、以 A 为主、以 B 为主或保留原类型"),
     "tower_ratio_below_minimum": ("distribution", "保留塔牌数量低于下限", "请增加逐堆保留数量，或调整塔占比下限"),
     "tower_ratio_range_unattainable": ("distribution", "当前塔占比范围无法满足", "请按原塔牌数量及三消约束调整范围；工具不会增加塔内牌或自动降低下限"),
     "invalid_target_length": ("distribution", "逐堆保留数量与塔堆数不一致", "请核对逐堆参数"),
@@ -361,8 +363,13 @@ def _public_sync_recovery(rows):
 
 
 def _strict_object(value, allowed, required=()):
-    if type(value) is not dict or set(value) - set(allowed) or not set(required).issubset(value):
-        raise ApiError(400, "invalid_request", "请求字段不符合接口规则")
+    if type(value) is not dict:
+        raise ApiError(400, "invalid_request", "请以对象形式提交参数")
+    missing = sorted(set(required) - value.keys())
+    if missing:
+        raise ApiError(400, "invalid_request", "缺少必填参数：" + "、".join(missing))
+    if value.keys() - set(allowed):
+        raise ApiError(400, "invalid_request", "提交中包含此操作不支持的参数，请检查当前工具版本和参数")
     return value
 
 
@@ -380,7 +387,7 @@ def _draft_transform(payload):
     return value,q
 
 
-def _validate_naming_rule(value, *, require_placeholder=False):
+def _validate_naming_rule(value):
     """Validate user-editable rule syntax before saving or reserving a job."""
     token = "{原模板ID}"
     if type(value) is not str or not value or len(value.encode("utf-8")) > 300:
@@ -434,6 +441,11 @@ def _validate_ratio_range(options):
         raise ApiError(400, "invalid_request", "塔占比下限需小于上限；两者都为0时表示清空塔")
 
 
+def _validate_added_layer_range(options):
+    if options.get("mode", "reduce") == "reduce" and options.get("min_added_layers", 0) > options["max_added_layers"]:
+        raise ApiError(400, "invalid_request", "最少新增层数不能大于最多新增层数")
+
+
 def _validate_reduce_source_ratio(options, document, inspection):
     """Check each immutable source after merging its own effective parameters."""
     if options.get('mode', 'reduce') != 'reduce' or not inspection.needs_optimization:
@@ -480,7 +492,7 @@ def _validate_options(value, *, partial=True):
             result[name] = float(item)
         elif name == "replenish_type":
             if type(item) is not str or item not in ("auto", "A", "B", "majority_A", "majority_B", "preserve"):
-                raise ApiError(400, "invalid_request", "非塔补牌类型需为自动、A或B")
+                raise ApiError(400, "invalid_request", "请选择自动、全部补 A、全部补 B、以 A 为主、以 B 为主或保留原类型")
             result[name] = item
         elif name == "retained_counts":
             if item is not None and (type(item) is not list or any(type(n) is not int or n < 0 for n in item)):
@@ -490,9 +502,9 @@ def _validate_options(value, *, partial=True):
             if item not in ("top_first", "bottom_first", "balanced", "seeded_random"):
                 raise ApiError(400, "invalid_request", "补牌策略不受支持")
             result[name] = item
-        elif name in ("max_tiles_per_layer", "max_added_layers", "seed"):
+        elif name in ("max_tiles_per_layer", "max_added_layers", "min_added_layers", "seed"):
             if type(item) is not int or (name == "max_tiles_per_layer" and item < 1) or (
-                    name == "max_added_layers" and item < 0):
+                    name in ("max_added_layers", "min_added_layers") and item < 0):
                 raise ApiError(400, "invalid_request", "整数参数不合法")
             result[name] = item
         elif name == "naming_rule":
@@ -508,6 +520,7 @@ def _validate_options(value, *, partial=True):
         elif result["mode"] == "ordinary_add" and "naming_rule" not in value:
             result["naming_rule"] = "moreB{原模板ID}"
         _validate_ratio_range(result)
+        _validate_added_layer_range(result)
     return result
 
 
@@ -530,6 +543,7 @@ def _effective_options(defaults, overrides):
         except (ValueError, TypeError, OverflowError):
             raise ApiError(400, 'invalid_request', '普通牌补入范围配置不合法，请检查当前模板的实际参数')
     _validate_ratio_range(result)
+    _validate_added_layer_range(result)
     return result
 
 
@@ -708,6 +722,7 @@ class Application:
         self._worker_queues = {}
         self._worker_keys = {}
         self._worker_lock = threading.RLock()
+        self._creation_locks = [threading.Lock() for _ in range(16)]
         self._plan_lock = threading.Lock()
         self._export_plans = {}
         self._export_task_lock = threading.Lock()
@@ -746,11 +761,15 @@ class Application:
         self.sync_mutation_ready = not (
             sync_recovery_failed or sync_recovery_required or bool(sync_diagnostics)
         )
+        history_unavailable = False
         try:
             self.recent_jobs = list(self.repository.discover())
         except Exception:
+            logging.exception("无法读取历史任务目录")
+            history_unavailable = True
             self.recent_jobs = []
         self.recovery = {
+            "history_unavailable": history_unavailable,
             "sync": _public_sync_recovery(sync_recovery),
             "sync_locked": not self.sync_mutation_ready,
             "sync_diagnostic_count": len(sync_diagnostics),
@@ -845,16 +864,13 @@ class Application:
         recent = []
         for job in self.recent_jobs[:20]:
             try:
-                state = job.snapshot()
-                updated_ns = state.get("updated_at_ns")
+                item = job.history_summary()
+                updated_ns = item.pop("updated_at_ns")
                 updated_at = None
                 if type(updated_ns) is int and updated_ns >= 0:
                     updated_at = datetime.fromtimestamp(
                         updated_ns / 1_000_000_000, timezone.utc
                     ).isoformat().replace("+00:00", "Z")
-                item = {"job_id": job.job_id, "status": state["status"],
-                        "revision": state["revision"],
-                        "template_count": len(state.get("templates", {}))}
                 if updated_at is not None:
                     item["updated_at"] = updated_at
                 recent.append(item)
@@ -867,7 +883,7 @@ class Application:
             "csrf_token": self.csrf_token,
             "limits": asdict(self.limits),
             "capabilities": ["multi_file_import", "template_id_import", "bulk_import_merge", "background_jobs", "rerun_template",
-                             "two_phase_export", "safe_sync", "zip_download", "increase_towers", "increase_preview"],
+                             "two_phase_export", "safe_sync", "zip_download", "increase_towers", "increase_preview", "reduce_min_added_layers"],
             "resources": resources,
             "recent_jobs": recent,
             "recovery": self.recovery,
@@ -1173,8 +1189,26 @@ class Application:
     # ----- background jobs -----
 
     def create_job(self, payload):
-        _strict_object(payload, ("import_id", "defaults", "overrides"),
+        _strict_object(payload, ("import_id", "defaults", "overrides", "request_id"),
                        ("import_id", "defaults", "overrides"))
+        if "request_id" not in payload:
+            return self._create_job(payload)
+        token = payload["request_id"]
+        if type(token) is not str or not re.fullmatch(r"[a-zA-Z0-9_-]{8,128}", token):
+            raise ApiError(400, "invalid_request", "本次生成请求编号无效，请重新提交")
+        job_id = "job-" + sha256(token.encode()).hexdigest()[:32]
+        signature = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with self._creation_locks[int(job_id[-1], 16)]:
+            try:
+                existing = self.repository.get(job_id)
+            except KeyError:
+                return self._create_job(payload, job_id=job_id, signature=signature)
+            saved = existing.snapshot()
+            if saved.get("request_signature") != signature:
+                raise ApiError(409, "request_changed", "此请求已用于其他生成参数，请重新提交")
+            return {"job_id": job_id, "status": saved["status"]}
+
+    def _create_job(self, payload, *, job_id=None, signature=None):
         if type(payload["defaults"]) is not dict or type(payload["overrides"]) is not dict:
             raise ApiError(400, "invalid_request", "分析参数结构不合法")
         defaults = _validate_options(payload["defaults"], partial=False)
@@ -1189,9 +1223,6 @@ class Application:
         options_by_sha = {}
         requested_names = {}
         import_error_by_sha = {}
-        batch = sum(row.get("status") != "failed" and not row.get("duplicate_of")
-                    and (defaults['mode'] in ('increase', 'ordinary_add') or row.get("status") != 'no_tower')
-                    for row in manifest["files"]) > 1
         for row in manifest["files"]:
             file_id = row.get("file_id")
             raw = self._import_snapshot(folder, row)
@@ -1200,7 +1231,7 @@ class Application:
                 source_doc = decode_template(raw)
                 _validate_reduce_source_ratio(effective, source_doc, inspect_template(source_doc))
             if row.get("status") != "failed" and (effective['mode'] in ('increase', 'ordinary_add') or row.get('status') != 'no_tower'):
-                _validate_naming_rule(effective["naming_rule"], require_placeholder=batch)
+                _validate_naming_rule(effective["naming_rule"])
                 source_id = decode_template(raw).template_id
                 candidate = _validated_template_name(effective, source_id)
                 requested_names.setdefault(row['sha256'], {'key':row['sha256'], 'original_id':source_id,
@@ -1221,17 +1252,12 @@ class Application:
         job = None
         created_keys = ()
         try:
-            job = self.repository.create(inputs, parameters=defaults)
+            job = self.repository.create(inputs, parameters=defaults, job_id=job_id,
+                                         signature=signature, options_by_sha=options_by_sha,
+                                         errors_by_sha=import_error_by_sha)
             self.recent_jobs.insert(0, job)
             state = job.snapshot()
             created_keys = tuple(state["templates"])
-            for key, row in state["templates"].items():
-                updates = {"parameters": options_by_sha.get(row["source_sha256"], defaults)}
-                if row["source_sha256"] in import_error_by_sha:
-                    updates.update(status="failed", stage="import",
-                                   error=import_error_by_sha[row["source_sha256"]])
-                job.update_template(key, **updates)
-            self._set_progress(job, 0, len(state["templates"]))
             capacity_owned = False  # _start_worker now owns or releases it.
             self._start_worker(job, created_keys)
             return {"job_id": job.job_id, "status": "queued"}
@@ -1250,13 +1276,6 @@ class Application:
                 self._mark_job_failed(job, created_keys, "job_start_failed")
                 raise ApiError(409, "job_start_failed", "分析任务未能启动，请重试")
             raise ApiError(409, "job_create_failed", "无法创建分析任务，请重试")
-
-    def _set_progress(self, job, completed, total):
-        with job.lock:
-            state = job.snapshot()
-            state["progress"] = {"completed_templates": int(completed),
-                                 "total_templates": int(total)}
-            job._save(state)
 
     def _mark_job_failed(self, job, keys, code="processing_failed"):
         try:
@@ -1424,7 +1443,7 @@ class Application:
         job.update_template(key, status="running", stage="distribution")
         distribution = plan_tower_distribution(document, inspection, distribution_options)
         placement_options = PlacementOptions(options["strategy"], options["max_tiles_per_layer"],
-                                             options["max_added_layers"], options["seed"])
+                                             options["max_added_layers"], options["seed"], options["min_added_layers"])
         if not getattr(distribution, "ok", False):
             summary = _plan_summary(inspection, failure=distribution)
             self._add_parameter_advice(job, key, raw, distribution_options, placement_options, new_id, summary)
@@ -1887,9 +1906,12 @@ class Application:
             if row is None: raise ApiError(404,'template_not_found','未找到该模板')
             options=dict(DEFAULT_OPTIONS);options.update(row.get('parameters') or {})
             mode=(row.get('options') or {}).get('mode',options.get('mode','reduce'))
-            if (row.get('status') not in ('failed','interrupted') or row.get('output_artifacts')
-                    or mode!='reduce'):
-                raise ApiError(409,'recovery_unavailable','仅支持没有当前产物的失败减塔模板')
+            artifacts = row.get('output_artifacts') or []
+            existing = (row.get('status') in ('verified', 'succeeded', 'exported') and len(artifacts) == 1)
+            failed = row.get('status') in ('failed', 'interrupted') and not artifacts
+            if mode != 'reduce' or not (existing or failed):
+                raise ApiError(409,'recovery_unavailable','当前减塔模板尚不能移除全部塔')
+            previous_artifact = artifacts[0] if existing else None
             try:
                 source=job.read_source(key);document=decode_template(source)
                 if not document.stacks: raise ValueError('源模板没有可删除的塔')
@@ -1898,13 +1920,14 @@ class Application:
                     naming['new_id']=row['naming']['new_id']
                 new_id=_allocated_template_name(job,key,naming,document.template_id,reserve=False)
                 seed=TowerRemovalPlan(digest(source)); output=rewrite_template(source,seed,new_id)
-                evidence=[job_id,key,digest(source),row.get('attempt_id',0),new_id,row.get('parameters'),row.get('options')]
+                evidence=[job_id,key,digest(source),row.get('attempt_id',0),new_id,row.get('parameters'),
+                          row.get('options'),previous_artifact]
                 token=digest(json.dumps(evidence,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode())
                 if not committing:
                     data=comparison(source,output,output_origins=source_indices(source,seed,new_id))
                     _add_geometry_warnings(data,source,output,seed)
                     data.update(job_id=job_id,template_key=key,revision=before['revision'],manual_recovery=True,
-                                recovery_token=token,artifact_id=None,
+                                recovery_token=token,recovery_base_artifact_id=previous_artifact,artifact_id=None,
                                 translation={'dx':0,'dy':0,**translation_bounds(decode_template(output))})
                     return data
                 if not hmac.compare_digest(payload['recovery_token'],token):
@@ -1916,10 +1939,10 @@ class Application:
                 raise ApiError(409,'invalid_edit',str(exc))
             if not report.ok:
                 raise ApiError(409,'edit_verification_failed','；'.join(dict.fromkeys(i.message for i in report.errors))[:800])
-            artifact=job.register_output(key,output,plan,new_id)
+            artifact=job.register_output(key,output,plan,new_id,undo_previous=previous_artifact)
             if artifact is None:
                 job._save(before)
-                raise ApiError(409,'edit_save_failed','保存未完成，失败模板状态保持不变')
+                raise ApiError(409,'edit_save_failed','保存未完成，请检查草稿后重试')
             result=decode_template(output);inspection=inspect_template(result)
             summary=_plan_summary(inspect_template(document))
             seed_origins=source_indices(source,seed,new_id)
@@ -2246,8 +2269,8 @@ class Application:
                 result = validate_binding(getattr(settings, prefix + "_root"), suffix)
                 if not result.valid:
                     raise ApiError(400, "binding_invalid", "目录不是指定的关卡模板库")
-        _validate_naming_rule(settings.naming_rule, require_placeholder=True)
-        _validate_naming_rule(settings.increase_naming_rule, require_placeholder=True)
+        _validate_naming_rule(settings.naming_rule)
+        _validate_naming_rule(settings.increase_naming_rule)
         try:
             save_settings(settings, self.settings_path)
         except Exception:

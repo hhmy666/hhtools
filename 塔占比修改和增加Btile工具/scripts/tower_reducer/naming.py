@@ -15,7 +15,7 @@ def validate_template_id(value, original_id=None):
     return value
 
 
-def _rule(rule, batch=False):
+def _rule(rule):
     if not isinstance(rule, str) or not rule:
         raise ValueError('命名规则不能为空')
     count = rule.count(TOKEN)
@@ -62,7 +62,7 @@ def validate_batch_names(rows, rule=DEFAULT_RULE):
     results = []
     rule_error = None
     try:
-        _rule(rule, batch=len(rows) > 1)
+        _rule(rule)
     except ValueError as exc:
         rule_error = str(exc)
     for i, row in enumerate(rows):

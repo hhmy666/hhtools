@@ -21,6 +21,7 @@ class PlacementOptions:
     max_tiles_per_layer: int = 20
     max_added_layers: int = 2
     seed: int = 0
+    min_added_layers: int = 0
 
 
 @dataclass(frozen=True)
@@ -372,50 +373,6 @@ def _append(state, z, choice, destinations):
             state.added_points.setdefault(z, []).append((x,y))
 
 
-def _run(state, needed, bottom_target, options, budget):
-    budget.use()  # Bound empty/unsupported trials as well as packing states.
-    state = replace(state, layers={z: list(points) for z, points in state.layers.items()}, rejected={},
-                    added_points={z: list(points) for z, points in state.added_points.items()})
-    destinations, reports = [], []
-    low, top = min(state.layers), max(state.layers)
-    if bottom_target:
-        maximum = min(bottom_target, max(0, options.max_tiles_per_layer-len(state.layers[low])))
-        choice, report = _layer_choice(state, low, maximum, options, budget, bottom=True)
-        _append(state, low, choice, destinations)
-        reports.append(report)
-    # A level can only be created by placing at least one moved Tile. This caps
-    # large max_added_layers values at needed, without imposing a product limit.
-    added = 0
-    for offset in range(min(options.max_added_layers, needed)+1):
-        remaining = needed-len(destinations)
-        if not remaining:
-            break
-        z = top+offset
-        maximum = min(remaining, max(0, options.max_tiles_per_layer-len(state.layers.get(z, []))))
-        choice, report = _layer_choice(state, z, maximum, options, budget, new=offset>0, bottom=z==low)
-        reports.append(report)
-        if offset and not choice:
-            break
-        _append(state, z, choice, destinations)
-        added += bool(offset and choice)
-    return destinations, tuple(reports), added
-
-
-def _strategy_targets(state, needed, options):
-    if options.strategy == 'bottom_first':
-        return [needed]
-    if options.strategy not in ('balanced', 'seeded_random'):
-        return [0]
-    # Recompute this bound for every candidate parameter value: increasing the
-    # layer limit can introduce bottom targets absent from the original run.
-    bound = min(needed, 56, max(0, options.max_tiles_per_layer-len(state.layers[min(state.layers)])))
-    targets = list(range(bound+1))
-    targets.sort(key=lambda bottom: (abs(needed-2*bottom), bottom > needed//2, bottom))
-    if options.strategy == 'seeded_random':
-        targets.sort(key=lambda bottom: _random_key(options.seed, ('split',bottom)))
-    return targets
-
-
 def _search_strategy(state, needed, options, budget):
     """The same complete split search serves primary plans and advice trials."""
     return _search_directional(state,needed,options,budget)[0]
@@ -451,6 +408,9 @@ def _search_all_layers(state, needed, options, budget, *, levels=None, bottom_le
             return best
 
     def finish(current, destinations, reports):
+        added_layers = len(set(current.layers) - original)
+        if added_layers < options.min_added_layers:
+            return None
         if not _supported_layout(current, ()):
             return None
         if current.proximity_count and sum(_near_proximity((p.x,p.y,p.z), current.proximity_anchors)
@@ -463,11 +423,16 @@ def _search_all_layers(state, needed, options, budget, *, levels=None, bottom_le
             if not _allowed(current,p.z,profile):
                 return None
             final.append(replace(p,profile=profile,overlaps=tuple((q,overlap_area((p.x,p.y),q)) for q in adjacent if overlap_area((p.x,p.y),q))))
-        return final,tuple(reports),len(set(current.layers)-original)
+        return final,tuple(reports),added_layers
 
     def visit(index,current,destinations,reports,remaining):
         nonlocal best,limited
         budget.use()
+        if options.min_added_layers:
+            missing_layers = options.min_added_layers - len(set(current.layers) - original)
+            if missing_layers > 0 and (remaining < missing_layers
+                    or sum(level not in current.layers for level in levels[index:]) < missing_layers):
+                return None
         bottom_count=sum(p.z in bottom_levels for p in destinations)
         if bottom_target is not None and (bottom_count>bottom_target or
                 bottom_count+remaining<bottom_target):
@@ -731,8 +696,8 @@ def _search_directional(state, needed, options, budget, *, bands=None):
     splits=list(range(needed+1)) if options.strategy=='balanced' else [None]
     if options.strategy=='balanced':
         splits.sort(key=lambda n:(abs(needed-2*n),n>needed//2,n))
-    allocations=[(0,0)]
-    for total in range(1,min(needed,options.max_added_layers)+1):
+    allocations=[(0,0)] if options.min_added_layers == 0 else []
+    for total in range(max(1,options.min_added_layers),min(needed,options.max_added_layers)+1):
         if options.strategy=='top_first':
             allocations.append((0,total))
         elif options.strategy=='bottom_first':
@@ -942,6 +907,7 @@ def plan_placements(document, inspection, distribution, options=PlacementOptions
     if (options.strategy not in ('top_first','bottom_first','balanced','seeded_random')
             or type(options.max_tiles_per_layer) is not int or options.max_tiles_per_layer < 1
             or type(options.max_added_layers) is not int or options.max_added_layers < 0
+            or type(options.min_added_layers) is not int or not 0 <= options.min_added_layers <= options.max_added_layers
             or type(options.seed) is not int):
         return failure('invalid_options', '策略、单层上限、新增层数或seed非法',
                        recommendations=('单层上限使用正整数；新增层数使用非负整数；seed使用整数',))
@@ -958,6 +924,10 @@ def plan_placements(document, inspection, distribution, options=PlacementOptions
                      for index in stack.tile_indices[retained:])
     if sorted(moved) != sorted(expected):
         return failure('invalid_distribution', '搬移索引不是塔顶连续后缀')
+    if needed < options.min_added_layers:
+        return failure('minimum_added_layers_unreachable',
+                       f'只搬出 {needed} 张牌，无法新增至少 {options.min_added_layers} 个有牌的层',
+                       recommendations=('降低最少新增层数，或减少塔保留数量',))
     if not needed:
         return PlacementPlan((), options.strategy, options.seed)
     if any(i.severity == 'error' and i.code != 'ab_count_not_multiple_of_three' for i in inspection.issues):
@@ -1091,7 +1061,9 @@ def plan_placements(document, inspection, distribution, options=PlacementOptions
                              original_z_offset=offset)
     recommendations, checks, advice_status = (_parameter_advice(state, needed, options, SearchBudget(30000))
                                              if include_advice else ([], (), {'complete':False}))
-    return failure('capacity_exhausted', '当前分层方案的合法容量不足', len(best[0]), best[1], tuple(recommendations),
+    message = (f'未找到满足至少新增 {options.min_added_layers} 层的合法补牌方案'
+               if options.min_added_layers else '当前分层方案的合法容量不足')
+    return failure('capacity_exhausted', message, len(best[0]), best[1], tuple(recommendations),
                    (('max_added_layers',options.max_added_layers), ('attempted_added_layers',best[2]),
                     ('recommendation_checks',tuple(checks)),
                     ('recommendation_search',advice_status),

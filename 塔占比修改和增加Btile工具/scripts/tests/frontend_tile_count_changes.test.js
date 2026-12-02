@@ -39,11 +39,11 @@ function renderResults(template) {
   context.renderJobResults(vm.normalizeJob({job_id: "counts", status: "succeeded", templates: [template], artifacts: template.artifacts}));
   return node("result-table-body").innerHTML;
 }
-test('failed reduction places the aligned manual recovery action directly after rerun, never on verified rows',()=>{
+test('failed reduction places the aligned manual recovery action after rerun on failed rows and after download on verified rows',()=>{
  const failed={...templateWith(),status:'failed',stage:'placement',artifacts:[]};
  const html=renderResults(failed);
- assert.match(html,/单独调整并重新运行<\/button><button[^>]*data-manual-recovery="hr0127">删除所有塔并手动补牌/);
- assert.doesNotMatch(renderResults(templateWith()),/data-manual-recovery/);
+ assert.match(html,/单独调整并重新运行<\/button><button[^>]*data-manual-recovery="hr0127">移除全部塔自行补牌/);
+ assert.match(renderResults(templateWith()), /单文件下载<\/a><button[^>]*data-manual-recovery="hr0127">移除全部塔自行补牌/);
 });
 test('expanded search explains ongoing work instead of rendering a failed result',()=>{
  const html=renderResults({...templateWith(),status:'generating',stage:'placement_expanded',artifacts:[]});
@@ -100,7 +100,7 @@ test("historical results without count evidence keep their legacy display and do
   assert.equal(row.tileCountChanges, null);
   const html = renderResults(legacy);
   assert.match(html, />A 12 张<\//);
-  assert.doesNotMatch(html, /移除|补入|减少|增加|A\/B 总量/);
+  assert.doesNotMatch(html, /移除 A|补入 [AB]|减少 \d|增加 \d|A\/B 总量/);
 });
 
 test("preview coordinates show an actual source-to-result type conversion for a changed index", () => {

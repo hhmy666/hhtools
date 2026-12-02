@@ -199,9 +199,13 @@ class ParameterFlow:
                     'overall_progress': {'completed': 0, 'total': 10000},
                     'current_filename': None, 'result': None, 'selection': None, 'error': None,
                     'started_at': time.time(), 'updated_at': time.time()}
-            self.tasks[task_id] = {'task': task, 'signature': signature, 'payload': deepcopy(body)}
-            self._task_contexts(self.tasks[task_id], body)
-            atomic_write_json(self.task_root / (task_id + '.json'), self.tasks[task_id])
+            saved = {'task': task, 'signature': signature, 'payload': deepcopy(body)}
+            self._task_contexts(saved, body)
+            try:
+                atomic_write_json(self.task_root / (task_id + '.json'), saved)
+            except OSError as error:
+                raise _api_error('parameter_state_unavailable', '无法保存任务记录，请检查磁盘空间和运行数据目录权限后重试。', 503) from error
+            self.tasks[task_id] = saved
 
         self._launch_task(task_id, action, deepcopy(body))
         return self.task_status(task_id)
@@ -275,8 +279,8 @@ class ParameterFlow:
                     saved = deepcopy(self.tasks[task_id])
                 saved['task'].update(terminal, updated_at=time.time())
                 saved['task']['overall_progress'] = cumulative_progress(saved['task'])
-                self._task_contexts(saved, body)
                 try:
+                    self._task_contexts(saved, body)
                     # Status remains readable as running during durable IO. Only
                     # publish success once the restart recovery record is saved.
                     atomic_write_json(self.task_root / (task_id + '.json'), saved)

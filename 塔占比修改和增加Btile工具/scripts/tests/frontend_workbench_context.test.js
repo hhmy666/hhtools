@@ -201,3 +201,31 @@ test('switching workbenches preserves edited advanced retained counts in control
   assert.equal(node('tower-file-tower-1').value, '6');
   assert.deepEqual(plain(context.collectOverrides()['file-tower'].retained_counts), [3, 6]);
 });
+
+test('job creation sends the configured minimum even when it is zero', async () => {
+  for (const minimum of [0, 1]) {
+    let submitted;
+    const harness = setup(async (url, request) => {
+      assert.equal(url, '/api/jobs');
+      submitted = request.json;
+      return {job_id: 'accepted'};
+    });
+    seedTower(harness);
+    harness.node('min-new-layers').value = String(minimum);
+    await harness.context.createJob({preventDefault() {}, currentTarget: {}});
+    assert.equal(submitted.defaults.min_added_layers, minimum);
+    assert.equal(submitted.defaults.max_added_layers, 2);
+  }
+});
+
+test('opening a running history job resumes polling after disconnection', async () => {
+  const running = {...job('active', 'reduce'), status: 'running'};
+  const {context, state} = setup(async () => running);
+  let polls = 0;
+  context.schedulePoll = () => { polls++; };
+  context.setServiceStatus = () => {};
+  state.pollFailures = 6;
+  assert.equal(await context.loadJob('active'), true);
+  assert.equal(polls, 1);
+  assert.equal(state.pollFailures, 0);
+});

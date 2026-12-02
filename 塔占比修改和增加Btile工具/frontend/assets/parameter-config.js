@@ -97,7 +97,7 @@
   function createWorkflow({request, upload, onChange = () => {}, background = false, pollDelay = 400, storage = null} = {}) {
     const initial = () => ({mode: "ids", ids: "", source: "output", files: [], fileAssociations: "", jobId: "", context: null, selection: null, result: null,
       selected: new Set(), query: "", page: 1, comparisonPage: 1, size: 20, levelStart: "", levelEnd: "", rule: "lessT{原关卡ID}", rulePrefix: "lessT", ruleEdited: false,
-      unifyDescription: false, description: "", plan: null, committed: null, commitFailure: null, pending: "", error: "", progress: "",
+      unifyDescription: false, description: "", plan: null, committed: null, commitFailure: null, pending: "", error: "", errorAction: "", progress: "",
       pendingContext: null, contextChangePending: false, contextNotice: "", task: null, taskTicket: null,
       stripPrefix: '', stripSuffix: '', sourceChoices: {}, matchCandidates: [], preserveLevelPrefix: false, uploadProgress: null});
     const state = initial(); let epoch = 0, controller = null, contextEpoch = 0, contextController = null;
@@ -140,7 +140,10 @@
         if (token !== epoch || current.signal.aborted) return null;
         accept(result); return result;
       } catch (error) {
-        if (token === epoch) state.error = timedOut ? "本地服务响应超时。请重试；写入操作先核对配置结果。" : error.name === "AbortError" ? "已停止等待；后台处理记录保留，可恢复查看。" : error.message;
+        if (token === epoch) {
+          state.errorAction = name;
+          state.error = timedOut ? "本地服务响应超时。请重试；写入操作先核对配置结果。" : error.name === "AbortError" ? "已停止等待；后台处理记录保留，可恢复查看。" : error.message;
+        }
         return null;
       } finally {
         clearTimeout(timer);
@@ -243,7 +246,7 @@
         rows.filter(writable).forEach(row => checked ? state.selected.add(row.row_id) : state.selected.delete(row.row_id)); stop(); forgetTask(); invalidatePlan(); notify();
       },
       selectAll(checked) { api.selectPage(filterRows(state.result?.rows || [], state.query), checked); },
-      cancel() { if (writeLocked()) return; stop(); state.error = background ? '已停止等待，后台继续处理；可恢复查看。' : "操作已取消，可重新执行。"; notify(); },
+      cancel() { if (writeLocked()) return; state.errorAction = state.pending; stop(); state.error = background ? '已停止等待，后台继续处理；可恢复查看。' : "操作已取消，可重新执行。"; notify(); },
       reset() { if (writeLocked()) return; stop(); forgetTask(); contextEpoch++; contextController?.abort(); Object.assign(state, initial()); notify(); },
       writeLocked,
       async resume() {
@@ -283,7 +286,7 @@
           state.context = context;
           if (!state.jobId && preferredJob && (context.jobs || []).some(job => job.job_id === preferredJob)) state.jobId = preferredJob;
           notify();
-        } catch (error) { if (token === contextEpoch && error.name !== "AbortError") { state.error = `读取配置路径失败：${error.message}`; notify(); } }
+        } catch (error) { if (token === contextEpoch && error.name !== "AbortError") { state.errorAction = "context"; state.error = `读取配置路径失败：${error.message}`; notify(); } }
       },
       async resolve() {
         if (background) return operation('resolve', async signal => runTask('resolve', await sourcePayload(signal), signal), result => { state.selection = result; invalidateResult(); });
@@ -327,7 +330,7 @@
               ...(state.ruleEdited || state.selection?.selection_id ? {level_id_rule: state.rule} : {}), ...(state.preserveLevelPrefix ? {preserve_level_prefix: true} : {}), description: state.unifyDescription ? state.description : null}, signal);
           }, result => { state.result = result; state.selected = new Set((result.rows || []).filter(writable).map(row => row.row_id)); state.page = 1; state.comparisonPage = 1; invalidatePlan(); });
         }
-        if (!state.selection?.selection_id) { state.error = "请先确认新模板。"; notify(); return null; }
+        if (!state.selection?.selection_id) { state.errorAction = "calculate"; state.error = "请先确认新模板。"; notify(); return null; }
         return operation("calculate", signal => {
           const range = [state.levelStart, state.levelEnd].map(value => value === "" ? null : Number(value));
           if (range.some(value => value !== null && (!Number.isInteger(value) || value < 1)) || (range.every(value => value !== null) && range[0] > range[1])) throw new Error("关卡范围应为正整数，起始关卡不能大于结束关卡。");
@@ -350,14 +353,14 @@
       },
       async preview() {
         if (writeLocked()) return null;
-        if (!state.selection?.selection_id || !state.result?.calculation_id || !state.selected.size) { state.error = "请先确认模板、计算并选择可写入的关卡。"; notify(); return null; }
+        if (!state.selection?.selection_id || !state.result?.calculation_id || !state.selected.size) { state.errorAction = "preview"; state.error = "请先确认模板、计算并选择可写入的关卡。"; notify(); return null; }
         const payload = {calculation_id: state.result.calculation_id, selected_row_ids: [...state.selected], level_id_rule: state.rule, preserve_level_prefix: state.preserveLevelPrefix, description: state.unifyDescription ? state.description : null};
         if (background && state.taskTicket?.action !== 'preview') forgetTask();
         return operation("preview", signal => background ? runTask('preview', payload, signal) : request("/api/parameters/preview", {method: "POST", signal, json: payload}), result => { state.plan = result; });
       },
       async commit() {
-        if (!state.plan?.plan_id) { state.error = "预览已失效，请重新预览写入。"; notify(); return null; }
-        if (state.plan.status === "blocked" || state.plan.status === "error") { state.error = "预览存在冲突，修正后请重新预览。"; notify(); return null; }
+        if (!state.plan?.plan_id) { state.errorAction = "commit"; state.error = "预览已失效，请重新预览写入。"; notify(); return null; }
+        if (state.plan.status === "blocked" || state.plan.status === "error") { state.errorAction = "commit"; state.error = "预览存在冲突，修正后请重新预览。"; notify(); return null; }
         if (background && state.taskTicket?.action !== 'commit') forgetTask();
         return operation("commit", signal => background ? runTask('commit', {plan_id: state.plan.plan_id}, signal) : request("/api/parameters/commit", {method: "POST", json: {plan_id: state.plan.plan_id}, signal}), result => {
           if (result.status !== "committed") {
@@ -380,8 +383,19 @@
       if (uploadedFiles !== files) { uploadSession = batchImport.createSession({items: files, mode: "files", limits: {file_count: 20, request_bytes: 128 * 1024 * 1024, file_bytes: MAX_FILE_BYTES}}); uploadedFiles = files; }
       return batchImport.run(uploadSession, {request: (url, options) => request(url === '/api/import' ? '/api/parameters/upload' : url, options), signal, onProgress: progress => onProgress(progress.phase === "merging" ? "正在合并已上传模板…" : `上传模板 · ${progress.completed} / ${progress.total} 个`, progress)});
     }});
-    function feedback(message, error = false) {
-      const box = el("parameter-feedback"); box.hidden = !message; box.classList.toggle("is-error", error); box.querySelector("span").textContent = message || "";
+    function renderFeedback(id, message, error = false) {
+      const box = el(id); box.hidden = !message; box.classList.toggle("is-error", error); box.querySelector("span").textContent = message || "";
+    }
+    function renderProgress(container, stage, meter, visible, fallback) {
+      const box = el(container);
+      if (!box) return;
+      box.hidden = !visible;
+      if (!visible) return;
+      const s = workflow.state, overall = overallProgress(s);
+      el(stage).textContent = `${s.progress || fallback} · 总进度 ${Math.floor(overall * 100)}%`;
+      const progress = el(meter);
+      progress.max = s.task?.status === "succeeded" ? 1 : 10000;
+      progress.value = Math.floor(overall * progress.max);
     }
     function render() {
       const s = workflow.state, pending = Boolean(s.pending), writePending = workflow.writeLocked();
@@ -426,14 +440,12 @@
       el("parameter-cancel-button").textContent = '停止等待';
       el("parameter-cancel-button").hidden = !pending || s.pending === "commit";
       if (el('parameter-recover-button')) el('parameter-recover-button').hidden = pending || !s.taskTicket || s.task?.status === 'succeeded';
-      if (el('parameter-task-progress')) {
-        el('parameter-task-progress').hidden = !pending && !s.taskTicket;
-        const overall = overallProgress(s);
-        el('parameter-task-stage').textContent = `${s.progress || (s.task?.status === 'succeeded' ? '处理完成' : '处理记录已保留，可恢复查看。')} · 总进度 ${Math.floor(overall * 100)}%`;
-        const meter = el('parameter-task-meter');
-        if (s.task?.status === 'succeeded') { meter.max = 1; meter.value = 1; }
-        else { meter.max = 10000; meter.value = Math.floor(overall * 10000); }
-      }
+      const previewing = s.pending === "preview";
+      const showSourceProgress = pending ? !previewing : Boolean(s.taskTicket && s.taskTicket.action !== "preview");
+      renderProgress("parameter-task-progress", "parameter-task-stage", "parameter-task-meter", showSourceProgress,
+        s.task?.status === "succeeded" ? "处理完成" : "处理记录已保留，可恢复查看。");
+      renderProgress("parameter-delivery-progress", "parameter-delivery-progress-stage", "parameter-delivery-progress-meter",
+        previewing, "正在准备写入预览");
       const entries = s.selection?.entries || [];
       el("parameter-selection-summary").hidden = !s.selection;
       el("parameter-selection-summary").textContent = s.selection ? `已确认 ${entries.length} 个模板${entries.filter(entry => entry.status === "failed").length ? ` · ${entries.filter(entry => entry.status === "failed").length} 个读取失败` : ""}` : "";
@@ -456,7 +468,9 @@
         el('parameter-level-id-prefix').disabled = pending || writePending || s.preserveLevelPrefix;
       }
       if (s.mode === "files" && entries.some(entry => entry.status === "failed" && /关联|原ID|原模板/.test(entry.message || ""))) el("parameter-file-associations-details").open = true;
-      feedback(s.error || (s.pending ? '' : s.contextNotice), Boolean(s.error));
+      const previewError = Boolean(s.result && s.error && s.errorAction === "preview");
+      renderFeedback("parameter-feedback", (previewError ? "" : s.error) || (s.pending ? "" : s.contextNotice), Boolean(s.error && !previewError));
+      renderFeedback("parameter-delivery-feedback", previewError ? `未能打开写入预览。 ${s.error}` : "", previewError);
       el("parameter-results").hidden = !s.result;
       if (!s.result) return;
       const rows = s.result.rows || [], filtered = filterRows(rows, s.query), page = pageRows(filtered, s.page, s.size);

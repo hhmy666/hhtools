@@ -558,7 +558,7 @@ class FrontendContractTests(unittest.TestCase):
                 '"placement"',
                 '"register_output"',
                 "AbortController",
-                "batchController",
+                "pollController",
                 "abortableDelay",
                 "requestGeneration",
                 "invalidatePlans",

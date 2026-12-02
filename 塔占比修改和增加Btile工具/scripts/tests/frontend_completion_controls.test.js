@@ -33,7 +33,7 @@ function nodes() {
 }
 test('both export preview entries share artifact eligibility without blocking naming drafts',()=>{
   const node=nodes(); node('export-naming-rule').value='moreB{原模板ID}';
-  const state={currentJobId:'job',currentJob:{status:'succeeded',artifacts:[{}]},namingRegenerationActive:false};
+  const state={currentJobId:'job',currentJob:{status:'succeeded',artifacts:[{}]}};
   let rules=['moreB{原模板ID}'];
   const ctx={state,byId:node,currentJobNamingRules:()=>rules,TERMINAL_JOB_STATES:new Set(['succeeded']),setStatusPill:()=>{}};
   load(ctx,['updateNamingRegenerationControl']);
@@ -45,7 +45,7 @@ test('both export preview entries share artifact eligibility without blocking na
 });
 test('existing verified templates remain previewable when a different naming draft has not been applied',()=>{
   const node=nodes();node('export-naming-rule').value='new{原模板ID}';
-  const state={currentJobId:'job',currentJob:{status:'succeeded',artifacts:[{}]},namingRegenerationActive:false};
+  const state={currentJobId:'job',currentJob:{status:'succeeded',artifacts:[{}]}};
   const ctx={state,byId:node,currentJobNamingRules:()=>['old{原模板ID}'],TERMINAL_JOB_STATES:new Set(['succeeded']),setStatusPill:()=>{}};
   load(ctx,['updateNamingRegenerationControl']);ctx.updateNamingRegenerationControl();
   assert.equal(node('preview-export-button').disabled,false);

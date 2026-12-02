@@ -32,7 +32,7 @@ class ManualParameterTests(unittest.TestCase):
     def test_delete_three_recalculates_first_density_and_translates_remaining_nine(self):
         row = self.calculate()['rows'][0]
         self.assertEqual(row['status'],'ready',row)
-        self.assertEqual(row['new_parameters'],['5|001|+100|3','4|007|099|2']+['3|008|80|2']*8)
+        self.assertEqual(row['new_parameters'],['5|001|+100|3','4|007|099|2']+['4|008|80|2']*8)
         self.assertEqual(row['delta'],{'A':-1,'B':0})
         self.assertEqual((row['original_total'],row['final_total'],row['added_tiles']),(36,33,-3))
         self.assertEqual((self.config/'config_level.csv').read_bytes(),self.raw)
@@ -41,14 +41,14 @@ class ManualParameterTests(unittest.TestCase):
         self.write(['3|001|+100|3','2|007|099|2']+['2|008|80|2']*8)
         row = self.calculate(result=(15,21))['rows'][0]
         self.assertEqual(row['status'],'ready',row)
-        self.assertEqual(row['new_parameters'],['3|001|+100|4','2|007|099|3']+['2|008|80|3']*8)
-        self.assertEqual(row['delta'],{'A':0,'B':1})
+        self.assertEqual(row['new_parameters'],['4|001|+100|4','4|007|099|3']+['4|008|80|3']*8)
+        self.assertEqual(row['delta'],{'A':1,'B':1})
         self.assertEqual(row['added_tiles'],0)
 
     def test_manual_can_grow_while_one_type_decreases(self):
         row = self.calculate(result=(15,24))['rows'][0]
         self.assertEqual(row['status'],'ready',row)
-        self.assertEqual(row['new_parameters'],['5|001|+100|4','4|007|099|3']+['3|008|80|3']*8)
+        self.assertEqual(row['new_parameters'],['5|001|+100|4','4|007|099|3']+['4|008|80|3']*8)
         self.assertEqual(row['added_tiles'],3)
 
     def test_manual_new_b_uses_confirmed_new_a_rule_and_ordinary_name_priority(self):

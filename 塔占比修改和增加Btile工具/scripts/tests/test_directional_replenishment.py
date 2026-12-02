@@ -9,6 +9,17 @@ from scripts.tower_reducer import placement
 
 
 class DirectionalReplenishmentTests(unittest.TestCase):
+    def test_minimum_counts_only_occupied_new_layers(self):
+        fixture = sample([(4, 4, 0), (9, 4, 0), (12, 8, 0)], 2)
+        unrestricted = plan_placements(*fixture, PlacementOptions('top_first', 20, 2), include_advice=False)
+        self.assertTrue(unrestricted.ok, unrestricted)
+        self.assertLess(unrestricted.added_layers, 2)
+        forced = plan_placements(*fixture, PlacementOptions('top_first', 20, 2, min_added_layers=2), include_advice=False)
+        self.assertTrue(forced.ok, forced)
+        self.assertEqual({tile.z for tile in forced.placements}, {1, 2})
+        impossible = plan_placements(*fixture, PlacementOptions('top_first', 20, 3, min_added_layers=3), include_advice=False)
+        self.assertEqual(impossible.code, 'minimum_added_layers_unreachable')
+
     def test_unfolded_tower_direction_blocks_moved_ordinary_candidates(self):
         state=placement.PlacementState((17,19),{0:[(4,8)]},{1:[(8,8)]},
             tower_envelopes=((8,8,15,1),))

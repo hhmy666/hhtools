@@ -47,6 +47,14 @@ class VerifiedParameterAdviceTests(unittest.TestCase):
             self.assertEqual(scheme['facts']['tower_ratio'], report.facts['tower_ratio'])
             self.assertEqual(scheme['source_sha256'], report.facts['source_sha256'])
 
+    def test_verified_advice_can_relax_only_minimum_layers(self):
+        raw, _ = synthetic('A')
+        advice = self.advice(raw, PlacementOptions(max_added_layers=10, min_added_layers=10))
+        self.assertTrue(advice['schemes'])
+        scheme = advice['schemes'][0]
+        self.assertTrue(scheme['verified'])
+        self.assertEqual([change['field'] for change in scheme['changes']], ['min_added_layers'])
+
     def test_keeps_current_strategy_when_adding_one_layer_solves_it(self):
         raw, _ = synthetic('A')
         advice = self.advice(raw, PlacementOptions(max_tiles_per_layer=1, max_added_layers=0))

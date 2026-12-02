@@ -68,7 +68,7 @@ class IncreaseParameterCalculationTests(unittest.TestCase):
         self.write_parameters(['11|0|100|6'] * 10)
         row = self.calculate(source=(69, 0), result=(69, 3))['rows'][0]
         self.assertEqual(row['status'], 'failed')
-        self.assertIn('B参数最低为3', row['message'])
+        self.assertIn('B 参数最低为3', row['message'])
         self.assertIn('至少需要9张B牌', row['message'])
 
     def test_legacy_reduce_and_unknown_operation_cannot_relax_conservation(self):

@@ -26,15 +26,26 @@ class ParameterTaskTests(ParameterFlowApiTests):
             time.sleep(.01)
         self.fail('parameter task did not finish')
 
+    def test_journal_write_failure_leaves_request_available_for_retry(self):
+        app = self.start_server()
+        payload = {'request_id': 'disk-retry-001', 'action': 'resolve', 'payload': {}}
+        with patch('scripts.tower_reducer.parameter_flow.atomic_write_json', side_effect=OSError('disk full')):
+            response = self.request('POST', '/api/parameters/start', json_body=payload)
+        self.assert_error(response, 503, 'parameter_state_unavailable')
+        self.assertFalse(app.parameter_flow.tasks)
+        retry = self.request('POST', '/api/parameters/start', json_body=payload)
+        self.assertEqual(retry[0], 200)
+        self.assertIn(self.task_done(retry[2])['status'], ('succeeded', 'failed'))
+
     def test_calculate_prepares_source_in_background_and_preserves_config(self):
         self.start_server()
         root, before = self.config()
-        job_id = self.verified_job()
+        job_id = self.verified_job(self.floor_capacity_source())
         task = self.start_task('calculate', {'source': {'mode': 'job', 'job_id': job_id}})
         done = self.task_done(task)
         self.assertEqual(done['status'], 'succeeded', done)
         self.assertEqual(done['selection']['entries'][0]['new_template_id'], 'lessTsample')
-        self.assertEqual(done['result']['rows'][0]['new_parameters'][0], '3|0|100|2')
+        self.assertEqual(done['result']['rows'][0]['new_parameters'][0], '4|0|100|3')
         self.assertEqual((root / 'config_level.csv').read_bytes(), before)
         self.assertEqual(done['phase'], 'completed')
 
@@ -154,7 +165,8 @@ class ParameterTaskTests(ParameterFlowApiTests):
     def test_restart_recovers_an_uncertain_commit_using_the_same_plan(self):
         app = self.start_server()
         root, before = self.config()
-        calc = self.task_done(self.start_task('calculate', {'source': {'mode': 'job', 'job_id': self.verified_job()}}))
+        job_id = self.verified_job(self.floor_capacity_source())
+        calc = self.task_done(self.start_task('calculate', {'source': {'mode': 'job', 'job_id': job_id}}))
         rows = calc['result']['rows']
         preview = self.task_done(self.start_task('preview', {'calculation_id': calc['result']['calculation_id'],
             'selected_row_ids': [rows[0]['row_id']]}, 'parameter-preview-0001'))

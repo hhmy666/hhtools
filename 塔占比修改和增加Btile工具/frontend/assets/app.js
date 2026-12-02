@@ -58,12 +58,10 @@ const state = {
   syncPlan: null,
   exportPlanContext: "",
   syncPlanContext: "",
-  namingRegenerationActive: false,
   zipBusy: false,
   lastFocused: null,
   pollTimer: null,
   pollController: null,
-  batchController: null,
   pollFailures: 0,
   requestGeneration: 0,
   rerunKey: "",
@@ -76,6 +74,7 @@ const state = {
   rerunAdviceContext: "",
   rerunSession: 0,
   rerunPreviewActive: false,
+  rerunProgress: null,
   templatePreview: null,
   previewSourceOnly: false,
   previewRequest: 0,
@@ -136,6 +135,7 @@ function apiError(payload, status) {
   const message = asText(wrapped.message, asText(root.message, `本地服务返回错误（${status}）`));
   const error = new Error(message);
   error.code = asText(wrapped.code, asText(root.code, "request_failed"));
+  error.requestId = asText(wrapped.request_id);
   error.details = wrapped.details ?? root.details ?? null;
   error.status = status;
   return error;
@@ -274,7 +274,9 @@ function closeDialog(dialog, force = false) {
   byId("app-shell").inert = dialog.id==="manual-close-dialog" && byId("template-preview-dialog").open;
   if(dialog.id==="template-preview-dialog") {
     const position=state.previewReturnPosition;
-    const origin=all("[data-preview-template]",byId("result-table-body")).find(button=>button.dataset.previewTemplate===position?.key && Boolean(button.dataset.resultThumbnail)===Boolean(position?.thumbnail));
+    const origin = position?.recovery
+      ? all("[data-manual-recovery]", byId("result-table-body")).find(button => button.dataset.manualRecovery === position.key)
+      : all("[data-preview-template]", byId("result-table-body")).find(button => button.dataset.previewTemplate === position?.key && Boolean(button.dataset.resultThumbnail) === Boolean(position?.thumbnail));
     (origin || state.lastFocused)?.focus({preventScroll:true});
     if(position && position.jobId===state.currentJobId){window.scrollTo(position.x,position.y);const region=byId("result-table-body").closest(".table-scroll");if(region)region.scrollLeft=position.tableX;}
   } else if (state.lastFocused && document.contains(state.lastFocused)) state.lastFocused.focus({preventScroll:true});
@@ -351,7 +353,7 @@ function routeTo(route, moveFocus = true) {
 
 function switchWorkbench(group) {
   if (state.workbenchGroup === group) return true;
-  if (state.importBusy || state.namingRegenerationActive || state.jobCreationPending) {
+  if (state.importBusy || state.jobCreationPending) {
     showToast("请等待当前读取或重新生成完成，再切换工具。", "warning");return false;
   }
   const keys = ["importId", "importedFiles", "selectedFiles", "importMode", "currentJob", "currentJobId", "mode"];
@@ -362,7 +364,7 @@ function switchWorkbench(group) {
     naming: byId("export-naming-rule").value, namingEdited: byId("export-naming-rule").dataset.edited,
     activeOverride:state.activeOverride, retainedCounts:collectRetainedCounts(),
   };
-  cancelBatchRegeneration();cancelPolling();cancelTemplatePreview();
+  cancelPolling();cancelTemplatePreview();
   state.pendingJobId = "";
   const saved = state.workbenchContexts[group] || {importId:"", importedFiles:[], selectedFiles:[], importMode:"ids",
     currentJob:null,currentJobId:"",mode:group === "ordinary" ? "ordinary_add" : "reduce",ids:"",source:"tile",step:1};
@@ -597,35 +599,56 @@ async function loadSettings(showBinding = true) {
   }
 }
 
-async function initialize() {
-  try {
-    const bootstrap = asObject(await apiRequest("/api/bootstrap"));
-    state.bootstrap = bootstrap;
-    state.csrfToken = asText(bootstrap.csrf_token);
-  } catch (error) {
-    setServiceStatus("is-offline", "本地服务不可用");
-    showToast(`无法连接本地服务：${error.message}`, "error");
-    return;
+async function initialize(historyOnly = false) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 4000);
+    try {
+      const bootstrap = asObject(await apiRequest("/api/bootstrap", {signal: controller.signal}));
+      if (!bootstrap.status?.ready || !asText(bootstrap.csrf_token)) {
+        throw Object.assign(new Error("工具尚未就绪"), {status: 503});
+      }
+      state.bootstrap = bootstrap;
+      state.csrfToken = asText(bootstrap.csrf_token);
+      setServiceStatus("is-online", "本地服务已连接");
+      break;
+    } catch (error) {
+      if (attempt === 3 || (error.status >= 400 && error.status < 500)) {
+        const message = error.status ? "工具初始化失败" : "无法连接本地工具";
+        setServiceStatus("is-offline", message);
+        console.error(message, error);
+        showToast(`${message}：${controller.signal.aborted ? "连接超时" : error.message}`, "error");
+        return;
+      }
+    } finally {
+      window.clearTimeout(timeout);
+    }
+    await new Promise(resolve => window.setTimeout(resolve, 350 * attempt));
   }
 
-  setServiceStatus("is-online", "本地服务已连接");
   if (safeStorage.failed) showToast("浏览器本地存储不可用，本次仍可正常操作，刷新后不会自动恢复当前任务。", "error");
-  renderHistory();
-  await loadSettings(true);
-
-  const jobId = state.currentJobId;
-  if (!jobId) return;
   try {
-    await loadJob(jobId, false, true);
-    if (state.currentJob && !TERMINAL_JOB_STATES.has(state.currentJob.status)) schedulePoll();
+    renderHistory();
   } catch (error) {
-    if (state.currentJobId !== jobId) return;
-    if (error.code === "job_not_found" && error.status === 404) {
+    console.error("运行记录显示失败", error);
+    showToast("运行记录显示失败，可继续导入模板。", "error");
+  }
+  if (historyOnly !== true) await loadSettings(true);
+
+  const rememberedJobId = state.currentJobId;
+  if (!rememberedJobId) return;
+  try {
+    const loaded = await loadJob(rememberedJobId, false, true);
+    if (loaded && state.currentJob && !TERMINAL_JOB_STATES.has(state.currentJob.status)) schedulePoll();
+  } catch (error) {
+    if (state.currentJobId !== rememberedJobId) return;
+    if (error.status === 404) {
       state.currentJobId = "";
       safeStorage.remove("tower-reducer-current-job");
       return;
     }
-    showToast(`无法恢复上次任务：${error.message}`, "error");
+    console.error("上次任务读取失败", error);
+    showToast("上次任务读取失败，可继续导入模板或从运行记录重试。", "error");
   }
 }
 
@@ -936,7 +959,7 @@ function parameterSummary(options) {
   const strategy = {top_first: "顶层优先", bottom_first: "底层优先", balanced: "五五开", seeded_random: "随机"}[options.strategy] || "顶层优先";
   const ratio = options.ratio === 0 ? "无塔" : `${Number(((options.min_ratio ?? 0) * 100).toFixed(3))}% ≤ 塔占比 <${Number((options.ratio * 100).toFixed(3))}%`;
   const replenish = options.replenish_type && options.replenish_type !== "auto" ? ` · ${{A:"全部补 A",B:"全部补 B",majority_A:"以 A 为主",majority_B:"以 B 为主",preserve:"原牌类型一致"}[options.replenish_type] || ""}` : "";
-  return `${ratio}${replenish} · ${strategy} · 单层${options.max_tiles_per_layer}张 · 最多新增${options.max_added_layers}层`;
+  return `${ratio}${replenish} · ${strategy} · 单层${options.max_tiles_per_layer}张 · ${options.min_added_layers ? `新增${options.min_added_layers}–${options.max_added_layers}层` : `最多新增${options.max_added_layers}层`}`;
 }
 
 function renderReplenishGuidance(row, type, context) {
@@ -1051,6 +1074,7 @@ function setOverrideMode(fileId, mode) {
       strategy: byId("placement-strategy").value,
       max_tiles_per_layer: Number(byId("layer-limit").value),
       max_added_layers: Number(byId("max-new-layers").value),
+      min_added_layers: Number(byId("min-new-layers")?.value || 0),
       seed: Number(byId("random-seed").value),
     };
     fields.hidden = false;
@@ -1059,12 +1083,13 @@ function setOverrideMode(fileId, mode) {
     byId("parameter-editor-title").textContent = state.importedFiles.find((file) => file.fileId === fileId)?.templateId || "单独设置";
     byId("restore-batch-parameters").hidden = false;
     fields.innerHTML = `
-      <div class="field"><label for="override-min-ratio-${escapeHTML(fileId)}">塔占比下限</label><div class="input-suffix"><input id="override-min-ratio-${escapeHTML(fileId)}" type="number" min="0" max="100" step="0.1" value="${(state.overrides[fileId].min_ratio ?? 0) * 100}" data-override-field="min_ratio" data-value-kind="ratio" data-file-id="${escapeHTML(fileId)}" aria-describedby="override-min-ratio-help-${escapeHTML(fileId)}"><span>%</span></div><p id="override-min-ratio-help-${escapeHTML(fileId)}">结果可等于下限；清空塔时上下限都填 0。</p></div>
-      <div class="field"><label for="override-ratio-${escapeHTML(fileId)}">塔占比上限</label><div class="input-suffix"><input id="override-ratio-${escapeHTML(fileId)}" type="number" min="0" max="100" step="0.1" value="${state.overrides[fileId].ratio * 100}" data-override-field="ratio" data-value-kind="ratio" data-file-id="${escapeHTML(fileId)}" aria-describedby="override-ratio-help-${escapeHTML(fileId)}"><span>%</span></div><p id="override-ratio-help-${escapeHTML(fileId)}">可填 0–100%，且不能高于该原模板塔占比；0 为去塔，其余结果严格小于上限。</p></div>
-      <div class="field span-two"><label for="override-replenish-${escapeHTML(fileId)}">非塔补牌类型</label><select id="override-replenish-${escapeHTML(fileId)}" data-override-field="replenish_type" data-file-id="${escapeHTML(fileId)}" aria-describedby="override-replenish-help-${escapeHTML(fileId)}"><option value="auto">自动</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><p id="override-replenish-help-${escapeHTML(fileId)}">“为主”会用少量另一类补齐三张成组，并邻近原非塔同类。</p><div id="override-replenish-guidance-${escapeHTML(fileId)}" class="replenish-guidance"></div></div>
+      <div class="field"><label for="override-replenish-${escapeHTML(fileId)}">非塔补牌类型</label><select id="override-replenish-${escapeHTML(fileId)}" data-override-field="replenish_type" data-file-id="${escapeHTML(fileId)}" aria-describedby="override-replenish-help-${escapeHTML(fileId)}"><option value="auto">自动</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><p id="override-replenish-help-${escapeHTML(fileId)}">“为主”会用少量另一类补齐三张成组，并邻近原非塔同类。</p><div id="override-replenish-guidance-${escapeHTML(fileId)}" class="replenish-guidance"></div></div>
       <div class="field"><label for="override-strategy-${escapeHTML(fileId)}">单独补牌策略</label><select id="override-strategy-${escapeHTML(fileId)}" data-override-field="strategy" data-file-id="${escapeHTML(fileId)}"><option value="top_first">顶层优先</option><option value="bottom_first">底层优先</option><option value="balanced">五五开</option><option value="seeded_random">随机</option></select></div>
-      <div class="field"><label for="override-layer-${escapeHTML(fileId)}">单层非塔 Tile 上限</label><input id="override-layer-${escapeHTML(fileId)}" type="number" min="1" step="1" value="${state.overrides[fileId].max_tiles_per_layer}" data-override-field="max_tiles_per_layer" data-value-kind="number" data-file-id="${escapeHTML(fileId)}"></div>
+      <div class="field"><label for="override-min-ratio-${escapeHTML(fileId)}">塔占比下限</label><div class="input-suffix"><input id="override-min-ratio-${escapeHTML(fileId)}" type="number" min="0" max="100" step="0.1" value="${(state.overrides[fileId].min_ratio ?? 0) * 100}" data-override-field="min_ratio" data-value-kind="ratio" data-file-id="${escapeHTML(fileId)}" aria-describedby="override-min-ratio-help-${escapeHTML(fileId)}"><span>%</span></div><p id="override-min-ratio-help-${escapeHTML(fileId)}">结果可等于下限；清空塔时上下限都填 0。</p></div>
+      <div class="field"><label for="override-ratio-${escapeHTML(fileId)}">塔占比上限</label><div class="input-suffix"><input id="override-ratio-${escapeHTML(fileId)}" type="number" min="0" max="100" step="0.1" value="${state.overrides[fileId].ratio * 100}" data-override-field="ratio" data-value-kind="ratio" data-file-id="${escapeHTML(fileId)}" aria-describedby="override-ratio-help-${escapeHTML(fileId)}"><span>%</span></div><p id="override-ratio-help-${escapeHTML(fileId)}">不能高于各原模板塔占比；0为去塔。</p></div>
       <div class="field"><label for="override-levels-${escapeHTML(fileId)}">最多新增层数</label><input id="override-levels-${escapeHTML(fileId)}" type="number" min="0" step="1" value="${state.overrides[fileId].max_added_layers}" data-override-field="max_added_layers" data-value-kind="number" data-file-id="${escapeHTML(fileId)}"></div>
+      <div class="field"><label for="override-min-levels-${escapeHTML(fileId)}">最少新增层数</label><input id="override-min-levels-${escapeHTML(fileId)}" type="number" min="0" step="1" value="${state.overrides[fileId].min_added_layers ?? 0}" data-override-field="min_added_layers" data-value-kind="number" data-file-id="${escapeHTML(fileId)}"></div>
+      <div class="field"><label for="override-layer-${escapeHTML(fileId)}">单层非塔 Tile 上限</label><input id="override-layer-${escapeHTML(fileId)}" type="number" min="1" step="1" value="${state.overrides[fileId].max_tiles_per_layer}" data-override-field="max_tiles_per_layer" data-value-kind="number" data-file-id="${escapeHTML(fileId)}"></div>
       <div class="field" data-override-seed ${state.overrides[fileId].strategy !== "seeded_random" ? "hidden" : ""}><label for="override-seed-${escapeHTML(fileId)}">随机种子</label><input id="override-seed-${escapeHTML(fileId)}" type="number" step="1" value="${state.overrides[fileId].seed}" data-override-field="seed" data-value-kind="number" data-file-id="${escapeHTML(fileId)}"></div>`;
     const select = fields.querySelector("[data-override-field='strategy']");
     if (select) select.value = state.overrides[fileId].strategy;
@@ -1098,6 +1123,7 @@ function collectDefaults() {
     strategy: byId("placement-strategy").value,
     max_tiles_per_layer: Number(byId("layer-limit").value),
     max_added_layers: Number(byId("max-new-layers").value),
+    min_added_layers: Number(byId("min-new-layers")?.value || 0),
     seed: Number(byId("random-seed").value || 0),
     naming_rule: asText(state.settings.namingRule, "lessT{原模板ID}"),
   };
@@ -1146,6 +1172,7 @@ function validateConfiguration(form) {
   const ratio = Number(byId("target-ratio").value);
   const layer = Number(byId("layer-limit").value);
   const levels = Number(byId("max-new-layers").value);
+  const minLevels = Number(byId("min-new-layers")?.value || 0);
   for (const [fileId, options] of Object.entries(state.overrides)) {
     const range = VM.validateRatioRangePercent((options.min_ratio ?? minimum / 100) * 100, (options.ratio ?? ratio / 100) * 100);
     if (!range.ok) {
@@ -1158,6 +1185,8 @@ function validateConfiguration(form) {
       ["replenish_type", "replenish", ["auto", "A", "B", "majority_A", "majority_B", "preserve"].includes(options.replenish_type), "请选择补牌类型。"],
       ["max_tiles_per_layer", "layer", Number.isInteger(options.max_tiles_per_layer) && options.max_tiles_per_layer >= 1, "必须是正整数。"],
       ["max_added_layers", "levels", Number.isInteger(options.max_added_layers) && options.max_added_layers >= 0, "必须是非负整数。"],
+      ["min_added_layers", "min-levels", Number.isInteger(options.min_added_layers) && options.min_added_layers >= 0
+        && options.min_added_layers <= (options.max_added_layers ?? levels), "最少新增层数须为非负整数，且不能大于最多新增层数。"],
       ["seed", "seed", Number.isInteger(options.seed), "随机种子必须是整数。"],
     ];
     const invalid = checks.find(([key, _id, valid]) => options[key] !== undefined && !valid);
@@ -1172,9 +1201,11 @@ function validateConfiguration(form) {
   if (!range.ok) setInvalid(byId(range.field === "min_ratio" ? "min-target-ratio" : "target-ratio"), range.message);
   if (!Number.isInteger(layer) || layer < 1) setInvalid(byId("layer-limit"), "单层建议上限必须是正整数。");
   if (!Number.isInteger(levels) || levels < 0) setInvalid(byId("max-new-layers"), "最多新增层数必须是非负整数。");
+  const invalidMinLevels = !Number.isInteger(minLevels) || minLevels < 0 || minLevels > levels;
+  if (invalidMinLevels) setInvalid(byId("min-new-layers"), "最少新增层数须为非负整数，且不能大于最多新增层数。");
   const invalidBatchSeed = byId("placement-strategy").value === "seeded_random" && !Number.isInteger(Number(byId("random-seed").value));
   if (invalidBatchSeed) setInvalid(byId("random-seed"), "随机种子必须是整数。");
-  if (!range.ok || !Number.isInteger(layer) || layer < 1 || !Number.isInteger(levels) || levels < 0 || invalidBatchSeed) {
+  if (!range.ok || !Number.isInteger(layer) || layer < 1 || !Number.isInteger(levels) || levels < 0 || invalidMinLevels || invalidBatchSeed) {
     showBatchEditor();
     focusFirstInvalid(form);
     showToast("请检查标记的参数。", "error");
@@ -1270,14 +1301,20 @@ async function createJob(event) {
   const context = {group:state.workbenchGroup,importId:state.importId};
   let generation;
   try {
-    cancelBatchRegeneration();
     generation = state.requestGeneration;
+    const options = {import_id: state.importId, defaults: collectDefaults(), overrides: collectOverrides()};
+    const signature = JSON.stringify(options);
+    if (state.pendingCreation?.signature !== signature) {
+      const token = globalThis.crypto?.randomUUID?.() || `job-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      state.pendingCreation = {signature, token};
+    }
     const payload = await apiRequest("/api/jobs", {
       method: "POST",
-      json: {import_id: state.importId, defaults: collectDefaults(), overrides: collectOverrides()},
+      json: {...options, request_id: state.pendingCreation.token},
     });
     const jobId = asText(asObject(payload).job_id);
     if (!jobId) throw new Error("服务端没有返回任务编号。");
+    state.pendingCreation = null;
     if (generation !== state.requestGeneration || context.group !== state.workbenchGroup || context.importId !== state.importId) {
       showToast("任务已创建，可在运行记录中查看。", "warning");return;
     }
@@ -1291,6 +1328,7 @@ async function createJob(event) {
     renderJob(state.currentJob);
     schedulePoll(100);
   } catch (error) {
+    if (error.status && error.status < 500) state.pendingCreation = null;
     showToast(`创建任务失败：${error.message}`, "error");
   } finally {
     state.jobCreationPending = false;
@@ -1350,14 +1388,14 @@ function updateBatchCenterControls(job=state.currentJob) {
   const button=byId("batch-center-button");
   if(!button)return;
   if(state.batchCenterStatusJob!==job?.id)byId("batch-center-progress-panel").hidden=true;
-  button.disabled=!batchCenterTargets(job).length||Boolean(state.batchCenter)||Boolean(state.namingRegenerationActive)||translationPending()||Boolean(state.manualDraft)||Boolean(state.exportTask)||!TERMINAL_JOB_STATES.has(job?.status);
+  button.disabled=!batchCenterTargets(job).length||Boolean(state.batchCenter)||translationPending()||Boolean(state.manualDraft)||Boolean(state.exportTask)||!TERMINAL_JOB_STATES.has(job?.status);
   button.setAttribute("aria-busy",String(Boolean(state.batchCenter)));
   button.title="居中当前任务全部已验收的新模板，不受勾选范围影响；只平移，不重新生成";
 }
 
 async function centerAllTemplates() {
   const job=state.currentJob,targets=batchCenterTargets(job);
-  if(!targets.length||state.batchCenter||state.namingRegenerationActive||translationPending()||state.manualDraft||state.exportTask||!TERMINAL_JOB_STATES.has(job?.status))return;
+  if(!targets.length||state.batchCenter||translationPending()||state.manualDraft||state.exportTask||!TERMINAL_JOB_STATES.has(job?.status))return;
   const operation={jobId:job.id,generation:state.requestGeneration,completed:0,total:targets.length,centered:0,skipped:0,limited:0,errors:[],cancelled:false};
   state.batchCenter=operation;
   state.batchCenterStatusJob=job.id;
@@ -1401,12 +1439,46 @@ function openSelectedRerunEditor() {
   openRerunEditor(selected[0].key, selected.map(row => row.key));
 }
 
+function renderRerunProgress(job) {
+  const operation = state.rerunProgress;
+  const panel = byId("rerun-progress-panel");
+  panel.hidden = !operation || operation.jobId !== job?.id;
+  if (panel.hidden) return false;
+
+  const rows = new Map(job.templates.map(row => [row.key, row]));
+  let completed = 0;
+  let unsuccessful = 0;
+  for (const [key, submission] of operation.targets) {
+    const row = rows.get(key);
+    if (submission.rejected || (submission.attempt && row?.attemptId > submission.attempt)) {
+      completed++;
+      unsuccessful++;
+    } else if (submission.attempt && row?.attemptId === submission.attempt && TERMINAL_TEMPLATE_STATES.has(row.status)) {
+      completed++;
+      if (["failed", "interrupted", "cancelled"].includes(row.status)) unsuccessful++;
+    }
+  }
+  const total = operation.targets.size;
+  const running = completed < total;
+  const count = byId("rerun-progress-count");
+  const countText = `${completed} / ${total}`;
+  if (count.textContent !== countText) count.textContent = countText;
+  byId("rerun-progress-title").textContent = running ? "正在重新生成" : "重新生成结束";
+  byId("rerun-progress-meter").max = total;
+  byId("rerun-progress-meter").value = completed;
+  byId("rerun-progress-note").textContent = unsuccessful
+    ? `${unsuccessful} 个未成功，可查看对应模板行或提交提示。`
+    : running ? "仅统计本次重跑的模板。" : "可查看本次生成结果。";
+  return running;
+}
+
 function renderJob(job) {
   updateResultSelection(job);
   const progress = calculateProgress(job);
   const terminal = TERMINAL_JOB_STATES.has(job.status);
   const running = ["queued", "running"].includes(job.status);
-  byId("task-panel").hidden = !running;
+  const rerunRunning = state.rerunProgress ? renderRerunProgress(job) : false;
+  byId("task-panel").hidden = !running || rerunRunning;
   byId("task-title").textContent = running ? "正在生成并验收模板" : statusLabel(job.status);
   byId("task-description").textContent = running ? `已完成 ${job.progress.completed}/${job.progress.total} 个模板，请保持工具开启。` : "任务已停止计算，可查看逐模板结果与下一步操作。";
   byId("task-progress").value = progress;
@@ -1475,8 +1547,9 @@ function renderJobResults(job, selectedKeys = []) {
         ? '<span class="file-meta">不生成新文件</span>'
         : "";
     const parameterAdvice = ["failed", "interrupted", "no_op"].includes(row.status) && row.stage !== "import" ? renderParameterAdvice(row) : "";
-    const recovery = ["failed", "interrupted"].includes(row.status) && row.stage !== "import" && !artifact.id && !["increase", "ordinary_add"].includes(row.operation)
-      ? `<button class="row-action" type="button" data-manual-recovery="${escapeHTML(row.key)}">删除所有塔并手动补牌</button>` : "";
+    const recovery = row.stage !== "import" && !row.isNoTower && !["increase", "ordinary_add"].includes(row.operation)
+      && (artifact.id ? ["verified", "succeeded", "exported"].includes(row.status) : ["failed", "interrupted"].includes(row.status))
+      ? `<button class="row-action" type="button" data-manual-recovery="${escapeHTML(row.key)}">移除全部塔自行补牌</button>` : "";
     const issues = row.verification.issues.map((issue) => asText(asObject(issue).message)).filter(Boolean);
     const coordinatePreview = row.destinations.slice(0, 6).map((raw) => {
       const point = asObject(raw);
@@ -1518,7 +1591,7 @@ function renderJobResults(job, selectedKeys = []) {
     const geometryWarnings=artifact.id?row.outputGeometryWarnings||[]:row.sourceGeometryWarnings||[];
     const geometryNotice=geometryWarnings.length?`<p class="inspection-warning">${artifact.id?'原模板一压一已保留':'原模板存在一压一'}：${geometryWarnings.map(w=>`第${w.lower_z+1}、${w.upper_z+1}层(${w.x}, ${w.y})`).map(escapeHTML).join('；')}。${artifact.id?'可在编辑红框处修正，不影响导出。':'生成时可原样保留，编辑红框可定位。'}</p>`:'';
     const thumbnail=TERMINAL_TEMPLATE_STATES.has(row.status)?`<button type="button" class="result-thumbnails" data-result-thumbnail="${escapeHTML(row.key)}" data-preview-template="${escapeHTML(row.key)}" data-artifact="${escapeHTML(artifact.id||'source')}" aria-label="查看 ${escapeHTML(sourceId)} 原模板和新模板预览"><span><span class="thumbnail-caption">原模板</span><span class="thumbnail-slot">待载入</span></span><span><span class="thumbnail-caption">新模板</span><span class="thumbnail-slot">${artifact.id?'待载入':'未生成'}</span></span></button>`:'<span class="file-meta">生成后显示</span>';
-    return `<tr><td class="result-select-cell">${selection}</td><td><strong>${escapeHTML(sourceId)}</strong></td><td>${escapeHTML(row.outputId)}</td><td>${escapeHTML(ratioText)}</td><td><span class="result-movement">${escapeHTML(movement.summary)}</span><span class="file-meta source-facts">${escapeHTML(moveFacts)}</span></td><td><div class="result-status-labels"><span class="status-pill ${statusTone(row.status)}">${icon(statusTone(row.status) === "danger" ? "warning" : "status")}${escapeHTML(statusLabel(row.status))}</span>${adjusted}</div>${row.stage==="placement_expanded"?'<p class="file-meta">正在继续搜索其他合法摆法…</p>':""}${row.error.message ? `<p class="inspection-warning">${escapeHTML(row.error.message)}</p>` : ""}${geometryNotice}${adviceDisclosure}${evidence}</td><td>${thumbnail}</td><td><div class="row-actions">${preview}${action}${recovery}${download}</div></td></tr>`;
+    return `<tr><td class="result-select-cell">${selection}</td><td><strong>${escapeHTML(sourceId)}</strong></td><td>${escapeHTML(row.outputId)}</td><td>${escapeHTML(ratioText)}</td><td><span class="result-movement">${escapeHTML(movement.summary)}</span><span class="file-meta source-facts">${escapeHTML(moveFacts)}</span></td><td><div class="result-status-labels"><span class="status-pill ${statusTone(row.status)}">${icon(statusTone(row.status) === "danger" ? "warning" : "status")}${escapeHTML(statusLabel(row.status))}</span>${adjusted}</div>${row.stage==="placement_expanded"?'<p class="file-meta">正在继续搜索其他合法摆法…</p>':""}${row.error.message ? `<p class="inspection-warning">${escapeHTML(row.error.message)}</p>` : ""}${geometryNotice}${adviceDisclosure}${evidence}</td><td>${thumbnail}</td><td><div class="row-actions">${preview}${action}${download}${recovery}</div></td></tr>`;
   }).join("") : '<tr><td colspan="8" class="table-empty">尚无生成结果。</td></tr>';
   if(typeof observeResultThumbnails==="function")observeResultThumbnails(job);
   byId("download-zip-button").disabled = !job.artifacts.length;
@@ -1834,7 +1907,10 @@ function previewTranslationAvailable() {
     && !state.previewSourceOnly && state.templatePreview?.output
     && row
     && TERMINAL_JOB_STATES.has(state.currentJob.status)
-    && (state.templatePreview.manual_recovery===true && Boolean(state.templatePreview.recovery_token) && ["failed","interrupted"].includes(row.status) && !row.artifacts.length
+    && (state.templatePreview.manual_recovery===true && Boolean(state.templatePreview.recovery_token)
+        && (state.templatePreview.recovery_base_artifact_id
+          ? ["verified","succeeded","exported"].includes(row.status) && row.artifacts.some(item => item.id === state.templatePreview.recovery_base_artifact_id)
+          : ["failed","interrupted"].includes(row.status) && !row.artifacts.length)
       || ["verified", "succeeded", "exported"].includes(row.status) && state.templatePreview.artifact_id && row.artifacts.some(item => item.id === state.templatePreview.artifact_id)));
 }
 
@@ -1861,7 +1937,7 @@ function updatePreviewTranslationControls() {
   const status = byId("preview-translation-status");
   status.className = state.translationError ? "is-error" : "";
   const detail=`偏移 X ${offset.dx} / Y ${offset.dy} 格${busy?" · 正在验收保存…":draft?"":` · ${state.translationFeedback||"平移或旋转自动验收并保存"}`}`;
-  status.textContent=`X ${offset.dx} / Y ${offset.dy}${busy?" · 保存中…":draft?draft.quarterTurns?` · ${draft.quarterTurns*90}°`:"":` · ${state.translationFeedback||"自动保存"}`}`;
+  status.textContent=`X ${offset.dx} / Y ${offset.dy}${busy?" · 保存中…":draft?draft.quarterTurns?` · ${draft.quarterTurns*90}°`:"":` · ${state.templatePreview.manual_recovery ? "清塔草稿" : state.translationFeedback||"自动保存"}`}`;
   status.title=detail;status.setAttribute("aria-label",detail);
 }
 
@@ -2054,7 +2130,7 @@ function showAllPreviewLayers() {
 }
 
 async function openTemplatePreview(key, origin = "job", ordinaryOptions = null) {
-  if(origin==="job")state.previewReturnPosition={key,jobId:state.currentJobId,thumbnail:Boolean(document.activeElement?.dataset?.resultThumbnail),x:window.scrollX,y:window.scrollY,tableX:byId("result-table-body").closest?.(".table-scroll")?.scrollLeft||0};
+  if(origin==="job" || origin==="recovery")state.previewReturnPosition={key,recovery:origin==="recovery",jobId:state.currentJobId,thumbnail:Boolean(document.activeElement?.dataset?.resultThumbnail),x:window.scrollX,y:window.scrollY,tableX:byId("result-table-body").closest?.(".table-scroll")?.scrollLeft||0};
   const sourceOnly = origin === "import";
   const ordinary = origin === "ordinary";
   const recovery = origin === "recovery";
@@ -2090,7 +2166,7 @@ async function openTemplatePreview(key, origin = "job", ordinaryOptions = null) 
   byId("preview-layer").disabled = true;
   byId("preview-mark-changes").disabled = true;
   byId("template-preview-title").textContent = sourceOnly ? "原模板预览" : "原模板与新模板对比";
-  byId("template-preview-description").textContent = sourceOnly ? "按编辑器坐标查看原阵型，可切换显示层。" : recovery ? "原模板只读；右侧为清塔草稿，可手动补牌，也可仅清塔后保存验收。" : "相同编辑器坐标和比例，左右同步切换显示层。";
+  byId("template-preview-description").textContent = sourceOnly ? "按编辑器坐标查看原阵型，可切换显示层。" : recovery ? "原模板只读；右侧从原模板清塔后开始，可自行补牌。保存验收后才替换当前结果。" : "相同编辑器坐标和比例，左右同步切换显示层。";
   byId("preview-output-side").hidden = sourceOnly;
   byId("preview-change-control").hidden = sourceOnly;
   byId("preview-moves").hidden = sourceOnly;
@@ -2150,7 +2226,6 @@ async function loadJob(jobId, navigate = true, silent = false) {
   if (!jobId) return;
   const switching = state.currentJobId && state.currentJobId !== jobId;
   if (switching) {
-    cancelBatchRegeneration();
     cancelPolling();
     invalidatePlans("已切换任务");
     state.pendingJobId = jobId;
@@ -2192,6 +2267,11 @@ async function loadJob(jobId, navigate = true, silent = false) {
       showStep(3);
     }
     renderJob(state.currentJob);
+    if (navigate) {
+      state.pollFailures = 0;
+      setServiceStatus("is-online", "本地服务已连接");
+      if (!TERMINAL_JOB_STATES.has(next.status)) schedulePoll();
+    }
     return true;
   } catch (error) {
     if (state.pendingJobId === jobId) state.pendingJobId = "";
@@ -2207,12 +2287,6 @@ function cancelPolling(incrementGeneration = true) {
   if (state.pollController) state.pollController.abort();
   state.pollController = null;
   if (incrementGeneration) state.requestGeneration += 1;
-}
-
-function cancelBatchRegeneration() {
-  if (state.batchController) state.batchController.abort();
-  state.batchController = null;
-  state.namingRegenerationActive = false;
 }
 
 function schedulePoll(delay = 900) {
@@ -2313,7 +2387,7 @@ function openRerunEditor(key, keys = [key]) {
   if (ordinary) ORDINARY.mountEditor(ordinaryFields, {prefix:"rerun-ordinary",options:state.rerunOrdinary,
     onChange(next) {state.rerunOrdinary = next;},
   });
-  for (const id of ["rerun-min-ratio", "rerun-ratio", "rerun-replenish-type", "rerun-strategy", "rerun-layer-limit", "rerun-max-layers", "rerun-seed", "rerun-retained-counts"]) {
+  for (const id of ["rerun-min-ratio", "rerun-ratio", "rerun-replenish-type", "rerun-strategy", "rerun-layer-limit", "rerun-max-layers", "rerun-min-layers", "rerun-seed", "rerun-retained-counts"]) {
     const field = byId(id).closest?.(".field");if (field) field.hidden = increase || ordinary;
   }
   byId("rerun-recommendations").hidden = bulk || !["failed", "interrupted", "no_op"].includes(row.status);
@@ -2326,6 +2400,7 @@ function openRerunEditor(key, keys = [key]) {
   byId("rerun-strategy").value = asText(options.strategy, "top_first");
   byId("rerun-layer-limit").value = asNumber(options.max_tiles_per_layer, 20);
   byId("rerun-max-layers").value = asNumber(options.max_added_layers, 2);
+  byId("rerun-min-layers").value = asNumber(options.min_added_layers, 0);
   byId("rerun-seed").value = asNumber(options.seed, 0);
   byId("rerun-new-id").value = row.outputId === "—" ? "" : row.outputId;
   byId("rerun-retained-counts").value = asArray(options.retained_counts).join(",");
@@ -2384,6 +2459,7 @@ function fillAdviceScheme(index) {
   byId("rerun-strategy").value = p.strategy;
   byId("rerun-layer-limit").value = p.max_tiles_per_layer;
   byId("rerun-max-layers").value = p.max_added_layers;
+  if (p.min_added_layers !== undefined) byId("rerun-min-layers").value = p.min_added_layers;
   byId("rerun-seed").value = p.seed;
   byId("rerun-retained-counts").value = (p.retained_counts || []).join(",");
   updateReplenishGuidance("rerun");
@@ -2414,6 +2490,7 @@ function rerunDefaults(form) {
   const replenish = byId("rerun-replenish-type").value;
   const layer = Number(byId("rerun-layer-limit").value);
   const levels = Number(byId("rerun-max-layers").value);
+  const minLevels = Number(byId("rerun-min-layers")?.value || 0);
   const seed = Number(byId("rerun-seed").value);
   const newId = byId("rerun-new-id").value.trim();
   const retainedText = byId("rerun-retained-counts").value.trim();
@@ -2425,6 +2502,9 @@ function rerunDefaults(form) {
   if (!["auto", "A", "B", "majority_A", "majority_B", "preserve"].includes(replenish)) setInvalid(byId("rerun-replenish-type"), "请选择补牌类型。");
   if (!Number.isInteger(layer) || layer < 1) setInvalid(byId("rerun-layer-limit"), "必须是正整数。");
   if (!Number.isInteger(levels) || levels < 0) setInvalid(byId("rerun-max-layers"), "必须是非负整数。");
+  if (!Number.isInteger(minLevels) || minLevels < 0 || minLevels > levels) {
+    setInvalid(byId("rerun-min-layers"), "最少新增层数须为非负整数，且不能大于最多新增层数。");
+  }
   if (!Number.isInteger(seed)) setInvalid(byId("rerun-seed"), "必须是整数。");
   if (newId && !/^[A-Za-z0-9_-]+$/.test(newId)) setInvalid(byId("rerun-new-id"), "新模板 ID 仅允许字母、数字、下划线和连字符。");
   if (retained) {
@@ -2441,6 +2521,7 @@ function rerunDefaults(form) {
     strategy: byId("rerun-strategy").value,
     max_tiles_per_layer: layer,
     max_added_layers: levels,
+    min_added_layers: minLevels,
     seed,
     naming_rule: asText(asObject(state.currentJob?.templates.find((row) => row.key === state.rerunKey)?.parameters).naming_rule, asText(state.settings.namingRule, "lessT{原模板ID}")),
   };
@@ -2458,6 +2539,7 @@ async function submitRerun(event) {
   const keys = state.rerunKeys?.length ? [...state.rerunKeys] : [state.rerunKey];
   const bulk = Boolean(state.rerunBatch || keys.length > 1);
   const accepted = [], rejected = [];
+  const operation = {jobId, targets: new Map(keys.map(key => [key, {}]))};
   setDialogPending(dialog, true);
   try {
     invalidatePlans("模板正在重新生成");
@@ -2472,29 +2554,38 @@ async function submitRerun(event) {
         options.retained_counts = row?.parameters.retained_counts ?? null;
       }
       try {
-        await apiRequest(`/api/jobs/${encodeURIComponent(jobId)}/rerun/${encodeURIComponent(key)}`, {method:"POST",json:{defaults:options}});
+        const result = await apiRequest(`/api/jobs/${encodeURIComponent(jobId)}/rerun/${encodeURIComponent(key)}`, {method:"POST",json:{defaults:options}});
+        operation.targets.get(key).attempt = result?.attempt_id;
         accepted.push(key);
-      } catch (error) {rejected.push({key,message:error.message});}
+      } catch (error) {
+        operation.targets.get(key).rejected = true;
+        rejected.push({key,message:error.message});
+      }
     }
     if (state.currentJobId !== jobId) return;
     if (!rejected.length) {
       closeDialog(dialog, true);
-      showToast(`已提交 ${accepted.length} 个模板重新生成，后台按队列处理。`, "success");
     } else {
       state.rerunKeys = rejected.map(item => item.key);
       state.rerunKey = state.rerunKeys[0];
       byId("confirm-rerun-button").textContent = `重试未提交的 ${rejected.length} 个模板`;
       showFeedback("rerun-feedback", `已提交 ${accepted.length} 个；${rejected.length} 个未确认提交：${rejected.map(item => item.message).join("；")}`, "error");
     }
-    if (accepted.length) schedulePoll(100);
+    if (accepted.length) {
+      state.rerunProgress = operation;
+      byId("rerun-progress-panel").open = true;
+      renderRerunProgress(state.currentJob);
+      schedulePoll(100);
+    }
   } finally {
     setDialogPending(dialog, false);
   }
 }
 
 function renderHistory() {
+  const emptyMessage = state.bootstrap?.recovery?.history_unavailable ? "历史任务目录读取失败，请检查目录权限并重新启动工具。" : "暂无任务记录。";
   const rows = VM.normalizeHistoryRows(asObject(state.bootstrap).recent_jobs, state.currentJob);
-  byId("history-table-body").innerHTML = rows.length ? rows.map((row) => `<tr><td>${escapeHTML(row.id)}</td><td>${escapeHTML(row.updated)}</td><td>${row.count}</td><td><span class="status-pill ${statusTone(row.status)}">${icon(statusTone(row.status) === "danger" ? "warning" : "status")}${escapeHTML(statusLabel(row.status))}</span></td><td><button class="row-action" type="button" data-open-job="${escapeHTML(row.id)}">查看任务</button></td></tr>`).join("") : '<tr><td colspan="5" class="table-empty">暂无任务记录。</td></tr>';
+  byId("history-table-body").innerHTML = rows.length ? rows.map((row) => `<tr><td>${escapeHTML(row.id)}</td><td>${escapeHTML(row.updated)}</td><td>${row.count}</td><td><span class="status-pill ${statusTone(row.status)}">${icon(statusTone(row.status) === "danger" ? "warning" : "status")}${escapeHTML(statusLabel(row.status))}</span></td><td><button class="row-action" type="button" data-open-job="${escapeHTML(row.id)}">查看任务</button></td></tr>`).join("") : `<tr><td colspan="5" class="table-empty">${emptyMessage}</td></tr>`;
 }
 
 function exportOptions() {
@@ -2538,7 +2629,7 @@ function updateNamingRegenerationControl() {
   const rules = currentJobNamingRules();
   const differs = Boolean(state.currentJobId && requested && rules.some((rule) => rule !== requested));
   const scope=deliverySelection();
-  const unavailable=state.batchCenter?"新模板正在批量居中，完成后可导出。":translationPending()?"阵型正在保存，完成后可导出。":state.namingRegenerationActive?"正在按新命名重新生成，请稍候。":!scope.selected.length?((state.resultSelection||[]).length?"所选模板中没有已验收产物，请勾选已通过项。":"尚无已验收产物可导出。"):"";
+  const unavailable=state.batchCenter?"新模板正在批量居中，完成后可导出。":translationPending()?"阵型正在保存，完成后可导出。":!scope.selected.length?((state.resultSelection||[]).length?"所选模板中没有已验收产物，请勾选已通过项。":"尚无已验收产物可导出。"):"";
   byId("preview-export-button").disabled = Boolean(unavailable);
   byId("preview-export-bottom-button").disabled = byId("preview-export-button").disabled;
   const scopeText=(state.resultSelection||[]).length?`按勾选范围交付 ${scope.selected.length} 个已验收模板。`:`未勾选：交付全部 ${scope.selected.length} 个已验收模板。`;
@@ -3106,7 +3197,6 @@ function restartWorkspace() {
   state.importEpoch += 1;
   setImportBusy(false);
   resetImportSession();
-  cancelBatchRegeneration();
   cancelPolling();
   safeStorage.remove("tower-reducer-current-job");
   state.selectedFiles = [];
@@ -3126,10 +3216,11 @@ function restartWorkspace() {
   state.activeOverride = "";
   state.currentJob = null;
   state.currentJobId = "";
+  state.rerunProgress = null;
+  if (byId("rerun-progress-panel")) byId("rerun-progress-panel").hidden = true;
   applySyncDefaults(state.settings, true);
   state.exportPlan = null;
   state.syncPlan = null;
-  state.namingRegenerationActive = false;
   byId("template-files").value = "";
   byId("template-ids").value = "";
   byId("import-results").hidden = true;
@@ -3318,7 +3409,7 @@ function bindEvents() {
   byId("preview-sync-button").addEventListener("click", previewSync);
   byId("commit-sync-button").addEventListener("click", commitSync);
   byId("download-zip-button").addEventListener("click", downloadBundle);
-  byId("refresh-history").addEventListener("click", initialize);
+  byId("refresh-history").addEventListener("click", () => initialize(true));
   byId("placement-strategy").addEventListener("change", (event) => {
     byId("seed-field").hidden = event.target.value !== "seeded_random";
   });
@@ -3384,7 +3475,7 @@ function bindEvents() {
   byId("batch-center-button").addEventListener("click", centerAllTemplates);
   byId("history-table-body").addEventListener("click", (event) => {
     const button = event.target.closest("[data-open-job]");
-    if (button) loadJob(button.dataset.openJob);
+    if (button) loadJob(button.dataset.openJob).catch(() => {}); // loadJob displays the error.
   });
   byId("preview-mark-changes").addEventListener("change", renderTemplatePreview);
   byId("preview-layer").addEventListener("input", event => setPreviewLayer(event.target.value));

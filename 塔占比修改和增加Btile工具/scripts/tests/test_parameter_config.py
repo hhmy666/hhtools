@@ -89,14 +89,46 @@ class ParameterConfigTests(unittest.TestCase):
         self.assertEqual(row['new_parameters'], ['8|7|99|6'] * 3 + ['8|7|99|5'] * 2
             + ['8|7|99|4'] * 2 + ['8|7|99|3'] * 3)
 
-    def test_b_taper_does_not_raise_low_values_or_change_an_unchanged_b_side(self):
+    def test_recalculated_b_uses_floor_but_unchanged_b_retains_original(self):
         for b in (1, 2):
             self.write_config([source_row(parameters=[f'7|0|100|{b}'] * 10)])
             row = self.calculate([entry(source=(60, 60), result=(72, 48))])['rows'][0]
-            self.assertEqual(row['new_parameters'], [f'8|0|100|{b}'] * 10)
-        self.write_config([source_row(parameters=['7|0|100|5'] * 10)])
+            self.assertEqual(row['new_parameters'], ['8|0|100|3'] * 10)
+        self.write_config([source_row(parameters=['7|0|100|2'] * 10)])
         row = self.calculate([entry(source=(60, 60), result=(72, 60), operation='increase')])['rows'][0]
-        self.assertEqual(row['new_parameters'], ['8|0|100|5'] * 10)
+        self.assertEqual(row['new_parameters'], ['8|0|100|2'] * 10)
+
+    def test_floor_applies_to_every_recalculated_duplicate_and_reaches_export_and_commit(self):
+        self.write_config([source_row(parameters=['11|0|100|3'] + ['5|2|77|1'] * 9)])
+        calculated = self.calculate([entry(source=(123, 12), result=(66, 69))])
+        values = ['6|0|100|17'] + ['4|2|77|15'] * 2 + ['4|2|77|14'] * 2 \
+            + ['4|2|77|13'] * 2 + ['4|2|77|12'] * 2 + ['4|2|77|11']
+        self.assertEqual(calculated['rows'][0]['new_parameters'], values)
+        report, _, _ = self.service.export(calculated['calculation_id'], format='csv')
+        self.assertEqual(list(csv.reader(io.StringIO(report.decode('utf-8-sig'))))[1][-10:], values)
+        plan = self.preview(calculated)
+        self.assertEqual(plan['rows'][0]['new_parameters'], values)
+        self.assertEqual(self.service.commit(plan['plan_id'], config_root=self.config)['status'], 'committed')
+        with (self.config / 'config_level.csv').open(encoding='utf-8-sig', newline='') as stream:
+            row = list(csv.DictReader(stream))[-1]
+        self.assertEqual([row[f'DupPara{i}'] for i in range(1, 11)], values)
+
+    def test_updated_floor_guards_existing_calculations_and_unwritten_plans(self):
+        calculated = self.calculate()
+        plan = self.preview(calculated)
+        for kind, key in [('calc', 'calculation_id'), ('plan', 'plan_id')]:
+            identity = (calculated if kind == 'calc' else plan)[key]
+            saved = self.service._load(identity, kind)
+            saved['result']['rows'][0]['new_parameters'][-1] = '1|8|80|3'
+            self.service._save(identity, saved)
+        with self.assertRaisesRegex(ValueError, '重新计算'):
+            self.preview(calculated)
+        with self.assertRaisesRegex(ValueError, '重新计算'):
+            self.service.export(calculated['calculation_id'])
+        committed = self.service.commit(plan['plan_id'], config_root=self.config)
+        self.assertEqual(committed['status'], 'error')
+        self.assertIn('重新计算', committed['message'])
+        self.assertEqual((self.config / 'config_level.csv').read_bytes(), self.raw)
 
     def test_b_taper_is_shared_by_reduce_increase_manual_and_ordinary_add(self):
         self.write_config([source_row(parameters=['10|0|100|5'] * 10)])
@@ -191,17 +223,19 @@ class ParameterConfigTests(unittest.TestCase):
         plan = self.preview(self.calculate([entry(source=(69, 0), result=(69, 0))]))
         self.assertEqual(plan['summary']['append_count'], 1)
 
-    def test_conversion_validates_new_capacity_without_declaring_old_kinds_invalid(self):
+    def test_recalculated_nonempty_side_requires_capacity_for_floor(self):
         self.write_config([source_row(parameters=['4|0|100|2'] * 10)])
         row = self.calculate([entry(source=(9, 9), result=(3, 15))])['rows'][0]
-        self.assertEqual(row['status'], 'ready')
-        self.assertEqual(row['new_parameters'], ['1|0|100|3'] * 10)
-        self.assertEqual(row['delta'], {'A': -3, 'B': 1})
+        self.assertEqual(row['status'], 'failed')
+        self.assertIn('A 参数最低为4，至少需要12张A牌', row['message'])
+        row = self.calculate([entry(source=(12, 9), result=(15, 6))])['rows'][0]
+        self.assertEqual(row['status'], 'failed')
+        self.assertIn('B 参数最低为3，至少需要9张B牌', row['message'])
 
     def test_half_up_is_exact_and_reverse_conversion_supported(self):
         self.write_config([source_row(parameters=['3|2|77|3'] * 10)])
         row = self.calculate([entry(source=(18, 18), result=(15, 21))])['rows'][0]
-        self.assertEqual(row['new_parameters'], ['3|2|77|4'] * 3 + ['3|2|77|3'] * 7)
+        self.assertEqual(row['new_parameters'], ['4|2|77|4'] * 3 + ['4|2|77|3'] * 7)
         self.write_config([source_row(parameters=['8|3|90|9'] * 10)])
         row = self.calculate([entry(source=(51, 57), result=(69, 39))])['rows'][0]
         self.assertEqual(row['new_parameters'], ['11|3|90|6'] * 3 + ['11|3|90|5'] * 2
@@ -221,8 +255,8 @@ class ParameterConfigTests(unittest.TestCase):
         self.assertEqual([r['level_indexes'] for r in filtered], [[21], [21]])
         self.assertEqual(self.calculate(level_start=22, level_end=22)['rows'], [])
 
-    def test_illegal_parameters_report_row_failure_without_clamping(self):
-        self.write_config([source_row('good'), source_row('bad', parameters=['11|0|100|6'] + ['1|0|100|1'] * 9)])
+    def test_negative_original_kinds_report_row_failure(self):
+        self.write_config([source_row('good'), source_row('bad', parameters=['11|0|100|6'] + ['-1|0|100|1'] * 9)])
         rows = self.calculate()['rows']
         self.assertEqual([r['status'] for r in rows], ['ready', 'failed'])
         self.assertEqual(rows[1]['new_parameters'], [])
@@ -250,7 +284,9 @@ class ParameterConfigTests(unittest.TestCase):
             + ['11|0|100|5'] * 2 + ['11|0|100|4'] * 2 + ['11|0|100|3'])
         self.write_config([source_row(parameters=['4|0|100|0'] * 10)])
         row = self.calculate([entry(source=(108, 0), result=(78, 30))])['rows'][0]
-        self.assertEqual(row['new_parameters'], ['3|0|100|3'] * 10)
+        self.assertEqual(row['new_parameters'], ['4|0|100|3'] * 10)
+        row = self.calculate([entry(source=(120, 0), result=(12, 108))])['rows'][0]
+        self.assertEqual(row['new_parameters'][0], '4|0|100|35')
 
     def test_new_b_rule_applies_to_every_mode_and_minimum_to_every_duplicate(self):
         self.write_config([source_row(parameters=['19|0|100|5'] + ['19|0|100|1'] * 9)])
@@ -444,11 +480,11 @@ class ParameterConfigTests(unittest.TestCase):
         self.assertEqual(self.service.commit(plan['plan_id'], config_root=self.config)['status'], 'error')
         self.assertEqual((self.config / 'config_level.csv').read_bytes(), self.raw)
 
-    def test_nonempty_side_zero_kinds_and_fractional_counts_are_not_guessed(self):
+    def test_zero_kind_calculation_uses_floor_and_fractional_counts_are_invalid(self):
         self.write_config([source_row(parameters=['0|0|100|6'] * 10)])
         row = self.calculate()['rows'][0]
-        self.assertEqual(row['status'], 'failed')
-        self.assertIn('不能为0', row['message'])
+        self.assertEqual(row['status'], 'ready')
+        self.assertTrue(all(parameter.startswith('4|') for parameter in row['new_parameters']))
         self.write_config([source_row()])
         row = self.calculate([entry(source=(69.0, 39))])['rows'][0]
         self.assertEqual(row['status'], 'failed')

@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from scripts.tests.test_api import ApiContractCase
-from scripts.tests.test_rewrite import synthetic
+from scripts.tests.test_rewrite import message, scalar, synthetic
 from scripts.tower_reducer.template_reader import decode_template, encode_template
 from scripts.tower_reducer.settings import load_settings, save_settings
 
@@ -27,8 +27,16 @@ class ParameterFlowApiTests(ApiContractCase):
         self.assertEqual(response[0],200,response[3])
         return root,raw
 
-    def verified_job(self):
+    @staticmethod
+    def floor_capacity_source():
         raw = synthetic(second_tower=True)[0]
+        points = [(2, 10), (6, 10), (10, 10), (2, 13), (6, 13), (10, 13)]
+        return raw + b''.join(
+            message(6, scalar(1, x) + scalar(2, y) + scalar(3, 0) + scalar(4, -10 if index < 3 else -11))
+            for index, (x, y) in enumerate(points))
+
+    def verified_job(self, raw=None):
+        raw = raw if raw is not None else synthetic(second_tower=True)[0]
         imported = self.import_files([('sample_m.bytes',raw)])
         job_id = self.start_job(imported['import_id'],defaults={'ratio':.25,'retained_counts':[3,0],
             'strategy':'top_first','max_tiles_per_layer':20,'max_added_layers':2,'naming_rule':'lessT{原模板ID}'})
@@ -53,15 +61,15 @@ class ParameterFlowApiTests(ApiContractCase):
     def test_verified_job_calculates_exports_previews_and_appends_without_overwriting_original(self):
         self.start_server()
         root,old = self.config()
-        job_id = self.verified_job()
+        job_id = self.verified_job(self.floor_capacity_source())
         selection = self.call('resolve',{'mode':'job','job_id':job_id})
         result = self.call('calculate',{'selection_id':selection['selection_id']})
         row = result['rows'][0]
         self.assertEqual(row['original_level_id'],'level-source')
         self.assertEqual(row['new_template_id'],'lessTsample')
         self.assertEqual(row['level_indexes'],[334])
-        self.assertEqual(row['new_parameters'][0],'3|0|100|2')
-        self.assertEqual(row['new_parameters'][9],'3|9|100|2')
+        self.assertEqual(row['new_parameters'][0],'4|0|100|3')
+        self.assertEqual(row['new_parameters'][9],'4|9|100|3')
         download = self.request('GET','/api/parameters/'+result['calculation_id']+'/download?format=xlsx')
         self.assertEqual(download[0],200,download[3][:200])
         self.assertEqual(download[3][:2],b'PK')
@@ -91,10 +99,11 @@ class ParameterFlowApiTests(ApiContractCase):
     def test_previewed_config_is_not_overwritten_after_external_change(self):
         self.start_server()
         root,old = self.config()
-        selection = self.call('resolve',{'mode':'job','job_id':self.verified_job()})
+        selection = self.call('resolve',{'mode':'job','job_id':self.verified_job(self.floor_capacity_source())})
         result = self.call('calculate',{'selection_id':selection['selection_id']})
         plan = self.call('preview',{'calculation_id':result['calculation_id'],
             'selected_row_ids':[result['rows'][0]['row_id']]})
+        self.assertEqual(plan['status'], 'ready', plan)
         newer = old + b'\r\n'
         (root/'config_level.csv').write_bytes(newer)
         response = self.request('POST','/api/parameters/commit',json_body={'plan_id':plan['plan_id']})
@@ -152,7 +161,7 @@ class ParameterFlowApiTests(ApiContractCase):
     def test_explicit_mapping_of_tower_removed_output_still_calculates_new_parameters(self):
         self.start_server()
         self.config()
-        source = synthetic(second_tower=True)[0]
+        source = self.floor_capacity_source()
         tile_root = self.root/'tile/Tile/Assets/Resources/TileMatchLevelData'
         tile_root.mkdir(parents=True)
         (tile_root/'sample_m.bytes').write_bytes(source)
@@ -161,7 +170,7 @@ class ParameterFlowApiTests(ApiContractCase):
         save_settings(settings,self.settings_path)
         doc = decode_template(source)
         doc.template_id = 'manualZeroTower'
-        doc.tiles = [replace(tile,x=index*3,y=0,z=0,tile_id=-10 if index<9 else -11)
+        doc.tiles = [replace(tile,x=index*3,y=0,z=0,tile_id=-10 if index<12 else -11)
                      for index,tile in enumerate(doc.tiles)]
         (self.export_root/'manualZeroTower_m.bytes').write_bytes(encode_template(doc))
         selection = self.call('resolve',{'mode':'ids','source':'output','template_ids':['manualZeroTower'],
@@ -169,4 +178,4 @@ class ParameterFlowApiTests(ApiContractCase):
         self.assertEqual(selection['entries'][0]['status'],'verified')
         result = self.call('calculate',{'selection_id':selection['selection_id']})
         self.assertEqual(result['rows'][0]['new_template_id'],'manualZeroTower')
-        self.assertEqual(result['rows'][0]['new_parameters'][0],'3|0|100|2')
+        self.assertEqual(result['rows'][0]['new_parameters'][0],'4|0|100|3')

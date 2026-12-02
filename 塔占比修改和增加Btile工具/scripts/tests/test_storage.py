@@ -341,6 +341,14 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(external.read_bytes(),b'external')
         self.assertFalse((self.root/'original-parent'/temp.name).exists())
 
+    def test_partial_batch_does_not_consume_creation_id(self):
+        job_id = 'job-' + 'e' * 32
+        valid = InputSnapshot(self.raw, 'input_m.bytes')
+        with self.assertRaises(ValueError):
+            self.repo.create([valid, None], job_id=job_id)
+        self.assertEqual(list(self.repo.root.iterdir()), [])
+        self.assertEqual(self.repo.create([valid], job_id=job_id).job_id, job_id)
+
     def test_job_creation_cannot_follow_root_ancestor_swap(self):
         from unittest.mock import patch
         ancestor=self.root/'parent'; nested=ancestor/'jobs'

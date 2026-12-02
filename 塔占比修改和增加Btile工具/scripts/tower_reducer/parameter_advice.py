@@ -35,6 +35,12 @@ def _layout_candidates(options, needed, strategy):
     """Keep size limits first; then single changes and small joint changes."""
     base = replace(options, strategy=strategy)
     yield base
+    if options.min_added_layers:
+        # A nonempty new layer needs at least one tile. Try the nearest
+        # feasible minimum first and keep zero reachable for large inputs.
+        upper = min(options.min_added_layers - 1, needed)
+        for minimum in range(upper, -1, -1):
+            yield replace(base, min_added_layers=minimum)
     for layers in range(options.max_added_layers + 1, max(options.max_added_layers, needed) + 1):
         yield replace(base, max_added_layers=layers)
     for count in range(options.max_tiles_per_layer + 1, options.max_tiles_per_layer + needed + 1):

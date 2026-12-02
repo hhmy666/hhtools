@@ -390,6 +390,8 @@ def _unpack_value(value, depth):
             stored = dict(stored, symmetry_version='legacy-x-v1')
         if cls is PlacementPlan and set(stored)==expected-{'original_z_offset'}:
             stored=dict(stored,original_z_offset=0)
+        if cls is PlacementOptions and set(stored)==expected-{'min_added_layers'}:
+            stored=dict(stored,min_added_layers=0)
         # Pre-conversion artifacts contain the complete original record but
         # neither population field. Revalidate them under the legacy policy;
         # never accept one missing field, unknown fields or missing old fields.
@@ -499,6 +501,13 @@ class AnalysisJob:
             self._refresh()
             return deepcopy(self._state)
 
+    def history_summary(self):
+        with self.lock:
+            state = self._state
+            return {'job_id': self.job_id, 'updated_at_ns': state.get('updated_at_ns'),
+                    'revision': state['revision'], 'status': state['status'],
+                    'template_count': len(state['templates'])}
+
     def _refresh(self):
         self._state = validate_state(json.loads(read_regular(self.directory/'state.json')), self.job_id)
 
@@ -565,7 +574,9 @@ class AnalysisJob:
             self._save(state)
 
     def read_source(self, key):
-        row = self._row(key)
+        return self._checked_source(key, self._row(key))
+
+    def _checked_source(self, key, row):
         raw = read_regular(self.directory/'templates'/key/'source.bytes')
         if digest(raw) != row['source_sha256']:
             raise ValueError('source snapshot SHA mismatch')
@@ -707,23 +718,25 @@ class AnalysisJob:
         except (ValueError, KeyError, OSError, TypeError):
             return False
 
-    def _read_artifact(self, artifact_id, attempt_id=None, require_verified=True, *, undo_current=None):
+    def _read_artifact(self, artifact_id, attempt_id=None, require_verified=True, *, undo_current=None, checked_state=None):
         if not isinstance(artifact_id, str) or not ARTIFACT_PATTERN.fullmatch(artifact_id):
             raise ValueError('invalid artifact id')
         with self.lock:
-            self._refresh()
+            if checked_state is None:
+                self._refresh()
+                checked_state = self._state
             if attempt_id is not None and (type(attempt_id) is not int or attempt_id < 0):
                 raise ValueError('invalid history attempt id')
-            records = self._state['artifacts'] if attempt_id is None and undo_current is None else self._state['history_artifacts']
+            records = checked_state['artifacts'] if attempt_id is None and undo_current is None else checked_state['history_artifacts']
             record = records.get(artifact_id)
             if record is None:
                 raise KeyError('artifact_not_found')
             if type(record) is not dict or any(type(record.get(name)) is not str for name in
                     ('id', 'template_key', 'new_id', 'relative_path', 'filename', 'sha256', 'source_sha256')):
                 raise ValueError('invalid artifact manifest fields')
-            key = record['template_key']; row = self._row(key)
+            key = record['template_key']; row = checked_state['templates'][key]
             if undo_current is not None:
-                current = self._state['artifacts'].get(undo_current) or {}
+                current = checked_state['artifacts'].get(undo_current) or {}
                 allowed = (row['status'] in VERIFIED_STATES and row['output_artifacts'] == [undo_current]
                            and current.get('undo_previous') == artifact_id
                            and current.get('template_key') == key
@@ -742,7 +755,7 @@ class AnalysisJob:
                     or record['filename'] != record['new_id']+'_m.bytes' or not allowed):
                 raise ValueError('invalid artifact manifest')
             raw = read_regular(self.directory/expected_path)
-            source = self.read_source(key)
+            source = self._checked_source(key, row)
             if digest(raw) != record['sha256'] or digest(source) != record['source_sha256'] or len(raw) != record['size']:
                 raise ValueError('artifact SHA or size mismatch')
             report = verify_output(source, raw, _unpack(record['plan']), record['new_id'])
@@ -782,46 +795,70 @@ class JobRepository:
             if directory_identity(fd) != self._identity:
                 raise ValueError('repository root changed')
 
-    def create(self, inputs, parameters=None):
+    @contextmanager
+    def _creating_directory(self, job_id):
+        # Publish only complete batches. A failed snapshot can be retried
+        # using the same request ID, including after a process restart.
+        staging = '.creating-' + secrets.token_hex(16)
+        with directory_fd(self.root) as root_fd:
+            if directory_identity(root_fd) != self._identity:
+                raise ValueError('repository root changed')
+            os.mkdir(staging, mode=0o700, dir_fd=root_fd)
+            try:
+                yield self.root / staging
+                os.rename(staging, job_id, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+            finally:
+                # Remove only files inside this attempt's staging directory.
+                if os.path.isdir(self.root / staging):
+                    for _, dirs, files, fd in os.fwalk(staging, topdown=False, dir_fd=root_fd):
+                        for name in files:
+                            os.unlink(name, dir_fd=fd)
+                        for name in dirs:
+                            os.rmdir(name, dir_fd=fd)
+                    os.rmdir(staging, dir_fd=root_fd)
+
+    def create(self, inputs, parameters=None, *, job_id=None, signature=None, options_by_sha=None, errors_by_sha=None):
         with self.lock:
             self._check_root()
-            job_id = 'job-' + secrets.token_hex(16)
-            directory = self.root/job_id
-            with directory_fd(self.root) as root_fd:
-                if directory_identity(root_fd) != self._identity:
-                    raise ValueError('repository root changed')
-                os.mkdir(job_id, mode=0o700, dir_fd=root_fd)
-                os.fsync(root_fd)
-            state = {'version': 1, 'job_id': job_id, 'status': 'queued', 'revision': 0, 'updated_at_ns': time.time_ns(),
-                     'parameters': audit_json(parameters or {}), 'templates': {}, 'artifacts': {}, 'history_artifacts': {}, 'logs': [], 'exports': []}
-            by_sha = {}
-            for item in inputs:
-                if not isinstance(item, InputSnapshot) or type(item.raw) is not bytes:
-                    raise ValueError('inputs must be immutable InputSnapshot bytes')
-                parent = str(absolute_path(item.source_parent)) if item.source_parent is not None else None
-                if parent is not None:
-                    directory_ancestry(parent)
-                checksum = digest(item.raw)
-                if checksum in by_sha:
-                    row = state['templates'][by_sha[checksum]]
-                    row['original_names'].append(str(item.original_name))
-                    if parent not in row['source_parents']:
-                        row['source_parents'].append(parent)
-                    continue
-                key = 'tpl-' + secrets.token_hex(16); by_sha[checksum] = key
-                folder = safe_directory(directory/'templates'/key, create=True)
-                atomic_write_bytes(folder/'source.bytes', item.raw, self.file_ops, readonly=True)
-                source_id, error = None, None
-                try:
-                    source_id = decode_template(item.raw).template_id
-                except (ValueError, TypeError) as exc:
-                    error = {'code': 'invalid_template', 'stage': 'import', 'message': str(exc)}
-                state['templates'][key] = {'key': key, 'source_sha256': checksum, 'source_template_id': source_id,
-                    'original_names': [str(item.original_name)], 'source_parents': [parent],
-                    'status': 'failed' if error else 'queued', 'stage': 'import', 'parameters': audit_json(parameters or {}),
-                    'options': {}, 'naming': {}, 'error': error, 'logs': [], 'verification': None,
-                    'output_artifacts': [], 'attempts': [], 'attempt_id': 0}
-            atomic_write_json(directory/'state.json', state, self.file_ops)
+            job_id = job_id or 'job-' + secrets.token_hex(16)
+            if not JOB_PATTERN.fullmatch(job_id):
+                raise ValueError('invalid job id')
+            with self._creating_directory(job_id) as directory:
+                state = {'version': 1, 'job_id': job_id, 'status': 'queued', 'revision': 0, 'updated_at_ns': time.time_ns(),
+                         'parameters': audit_json(parameters or {}), 'templates': {}, 'artifacts': {}, 'history_artifacts': {}, 'logs': [], 'exports': []}
+                by_sha = {}
+                for item in inputs:
+                    if not isinstance(item, InputSnapshot) or type(item.raw) is not bytes:
+                        raise ValueError('inputs must be immutable InputSnapshot bytes')
+                    parent = str(absolute_path(item.source_parent)) if item.source_parent is not None else None
+                    if parent is not None:
+                        directory_ancestry(parent)
+                    checksum = digest(item.raw)
+                    if checksum in by_sha:
+                        row = state['templates'][by_sha[checksum]]
+                        row['original_names'].append(str(item.original_name))
+                        if parent not in row['source_parents']:
+                            row['source_parents'].append(parent)
+                        continue
+                    key = 'tpl-' + secrets.token_hex(16); by_sha[checksum] = key
+                    folder = safe_directory(directory/'templates'/key, create=True)
+                    atomic_write_bytes(folder/'source.bytes', item.raw, self.file_ops, readonly=True)
+                    source_id, error = None, None
+                    try:
+                        source_id = decode_template(item.raw).template_id
+                    except (ValueError, TypeError) as exc:
+                        error = {'code': 'invalid_template', 'stage': 'import', 'message': str(exc)}
+                    error = (errors_by_sha or {}).get(checksum) or error
+                    effective = (options_by_sha or {}).get(checksum, parameters)
+                    state['templates'][key] = {'key': key, 'source_sha256': checksum, 'source_template_id': source_id,
+                        'original_names': [str(item.original_name)], 'source_parents': [parent],
+                        'status': 'failed' if error else 'queued', 'stage': 'import', 'parameters': audit_json(effective or {}),
+                        'options': {}, 'naming': {}, 'error': error, 'logs': [], 'verification': None,
+                        'output_artifacts': [], 'attempts': [], 'attempt_id': 0}
+                if signature is not None:
+                    state['request_signature'] = signature
+                state['progress'] = {'completed_templates': 0, 'total_templates': len(by_sha)}
+                atomic_write_json(directory/'state.json', state, self.file_ops)
             fsync_directory(self.root, self.file_ops)
             job = AnalysisJob(self, state); self._jobs[job_id] = job
             return job
@@ -883,9 +920,9 @@ class JobRepository:
                         state['status'] = 'interrupted'; changed = True
                     for key, row in state['templates'].items():
                         try:
-                            job.read_source(key)
+                            job._checked_source(key, row)
                             for artifact_id in row['output_artifacts']:
-                                job._read_artifact(artifact_id, require_verified=False)
+                                job._read_artifact(artifact_id, require_verified=False, checked_state=state)
                         except (ValueError, KeyError, OSError, TypeError) as exc:
                             for artifact_id in row['output_artifacts']:
                                 record = state['artifacts'].pop(artifact_id, None)

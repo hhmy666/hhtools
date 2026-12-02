@@ -60,7 +60,8 @@ class ParameterSourceMatchingTests(ParameterFlowApiTests):
         self.assertEqual(entry['source_tile_counts'], {'A': 12, 'B': 3})
         self.assertEqual(entry['result_tile_counts'], {'A': 9, 'B': 6})
         result = self.call('calculate', {'selection_id': selection['selection_id']})
-        self.assertEqual(result['rows'][0]['status'], 'ready', result)
+        self.assertEqual(result['rows'][0]['status'], 'failed', result)
+        self.assertIn('至少需要12张A牌', result['rows'][0]['message'])
 
     def test_native_version_suffix_is_preserved_when_that_source_exists(self):
         self.start_server()

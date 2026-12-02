@@ -20,6 +20,30 @@ class ManualRecoveryTests(unittest.TestCase):
         job.set_status('failed'); self.app.recent_jobs.append(job)
         return job,key,raw
 
+    def test_verified_output_stays_active_until_save_and_can_be_restored(self):
+        job, key, raw = self.failed()
+        job.update_template(key, parameters={'ratio': 0, 'min_ratio': 0, 'min_added_layers': 1})
+        self.app._run_template(job, key)
+        job.set_status('succeeded')
+        before = job.snapshot()
+        row = before['templates'][key]
+        self.assertEqual(row['status'], 'verified', row.get('error'))
+        self.assertGreaterEqual(row['plan_summary']['added_layers'], 1)
+        previous, = row['output_artifacts']
+        previous_bytes = job.read_artifact(previous)
+        preview = self.app.manual_recovery(job.job_id, key, {})
+        self.assertEqual(preview['recovery_base_artifact_id'], previous)
+        self.assertEqual(len(preview['output']['tiles']), 3)
+        self.assertEqual(job.snapshot(), before)
+        payload = dict(recovery_token=preview['recovery_token'], deleted_indices=[], additions=[])
+        saved = self.app.manual_recovery(job.job_id, key, payload)
+        self.assertEqual(job.snapshot()['templates'][key]['output_artifacts'], [saved['artifact_id']])
+        self.assertEqual(job.read_source(key), raw)
+        with self.assertRaises(ApiError):
+            self.app.manual_recovery(job.job_id, key, payload)
+        restored = self.app.undo_template(job.job_id, key, {'artifact_id': saved['artifact_id']})
+        self.assertEqual(job.read_artifact(restored['artifact_id']), previous_bytes)
+
     def test_preview_is_read_only_and_valid_removal_only_can_save(self):
         job,key,raw=self.failed()
         job.update_template(key,plan_summary={'operation':'reduce','move_count':30,'added_layers':3,

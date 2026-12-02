@@ -212,7 +212,7 @@ class OrdinaryAddApiTests(unittest.TestCase):
         calculated = flow.calculate({'selection_id': selected['selection_id']})
         calculated_row = calculated['rows'][0]
         self.assertEqual(calculated_row['status'], 'ready', calculated_row)
-        self.assertEqual(calculated_row['new_parameters'], ['1|0|100|2'] * 10)
+        self.assertEqual(calculated_row['new_parameters'], ['1|0|100|3'] * 10)
         self.assertEqual(calculated_row['new_level_id'], 'moreBlevel-source')
         (self.config / 'config_level.csv').write_bytes(csv_bytes(FIELDS, [source_row(
             'level-source', 'original', ['4|0|100|0'] * 10)]))
@@ -284,7 +284,7 @@ class OrdinaryAddApiTests(unittest.TestCase):
             self.assertEqual((entry['status'], entry['operation'], entry['template_mode']),
                              ('verified', 'increase', 'ordinary_add'))
             calculated = flow.calculate({'selection_id':selected['selection_id']})
-            self.assertEqual(calculated['rows'][0]['new_parameters'], ['1|0|100|2'] * 10)
+            self.assertEqual(calculated['rows'][0]['new_parameters'], ['1|0|100|3'] * 10)
         self.app.rerun(job_id, row['key'], {'defaults': {'mode':'ordinary_add',
             'ordinary_add':{'added_tiles':3}, 'new_id':'moreBrerun'}})
         self.finished(job_id)

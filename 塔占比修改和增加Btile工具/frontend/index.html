@@ -44,6 +44,13 @@
     </aside>
 
     <main class="main-content" id="main-content">
+      <details class="rerun-progress-panel card" id="rerun-progress-panel" hidden>
+        <summary><span id="rerun-progress-title">正在重新生成</span><strong id="rerun-progress-count" role="status">0 / 0</strong></summary>
+        <div class="rerun-progress-body">
+          <progress id="rerun-progress-meter" aria-label="本次重新生成进度"></progress>
+          <p id="rerun-progress-note"></p>
+        </div>
+      </details>
       <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
 
       <div data-view="workspace" id="workspace-view">
@@ -127,25 +134,7 @@
                   </div>
                   <div id="increase-parameter-fields" hidden></div>
                   <div class="form-grid" id="batch-parameter-fields">
-                    <div class="field span-two"><label for="batch-replenish-type">非塔补牌类型</label><select id="batch-replenish-type"><option value="auto">自动（原规则）</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><p>以A/B为主时，少量另一类用于补齐最终三张成组，并邻近原非塔同类。</p></div>
-                    <div class="field">
-                      <label for="min-target-ratio">塔占比下限</label>
-                      <div class="input-suffix"><input id="min-target-ratio" name="min_target_ratio" type="number" value="0" min="0" max="100" step="0.1" aria-describedby="min-target-ratio-help"><span>%</span></div>
-                      <p id="min-target-ratio-help">结果可等于下限；下限需小于上限。</p>
-                    </div>
-                    <div class="field">
-                      <label for="target-ratio">塔占比上限</label>
-                      <div class="input-suffix"><input id="target-ratio" name="target_ratio" type="number" value="25" min="0" max="100" step="0.1" aria-describedby="target-ratio-help"><span>%</span></div>
-                      <p id="target-ratio-help">可填0–100%，且不能高于各原模板塔占比；0为去塔，其余结果严格小于此值。</p>
-                    </div>
-                    <div class="field">
-                      <label for="layer-limit">单层非塔 Tile 上限</label>
-                      <input id="layer-limit" name="layer_tile_limit" type="number" value="20" min="1" step="1">
-                    </div>
-                    <div class="field">
-                      <label for="max-new-layers">最多新增层数</label>
-                      <input id="max-new-layers" name="max_new_layers" type="number" value="2" min="0" step="1">
-                    </div>
+                    <div class="field"><label for="batch-replenish-type">非塔补牌类型</label><select id="batch-replenish-type" aria-describedby="batch-replenish-help"><option value="auto">自动（原规则）</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><p id="batch-replenish-help">以A/B为主时，少量另一类用于补齐最终三张成组，并邻近原非塔同类。</p></div>
                     <div class="field">
                       <label for="placement-strategy">补牌位置</label>
                       <select id="placement-strategy" name="placement_strategy">
@@ -155,9 +144,27 @@
                         <option value="seeded_random">随机</option>
                       </select>
                     </div>
-                    <div class="field" id="seed-field" hidden>
-                      <label for="random-seed">随机种子</label>
-                      <input id="random-seed" name="random_seed" type="number" value="1" step="1">
+                    <div class="field">
+                      <label for="min-target-ratio">塔占比下限</label>
+                      <div class="input-suffix"><input id="min-target-ratio" name="min_target_ratio" type="number" value="0" min="0" max="100" step="0.1" aria-describedby="min-target-ratio-help"><span>%</span></div>
+                      <p id="min-target-ratio-help">结果可等于下限；下限需小于上限。</p>
+                    </div>
+                    <div class="field">
+                      <label for="target-ratio">塔占比上限</label>
+                      <div class="input-suffix"><input id="target-ratio" name="target_ratio" type="number" value="25" min="0" max="100" step="0.1" aria-describedby="target-ratio-help"><span>%</span></div>
+                      <p id="target-ratio-help">不能高于各原模板塔占比；0为去塔。</p>
+                    </div>
+                    <div class="field">
+                      <label for="max-new-layers">最多新增层数</label>
+                      <input id="max-new-layers" name="max_new_layers" type="number" value="2" min="0" step="1">
+                    </div>
+                    <div class="field">
+                      <label for="min-new-layers">最少新增层数</label>
+                      <input id="min-new-layers" name="min_new_layers" type="number" value="0" min="0" step="1">
+                    </div>
+                    <div class="field">
+                      <label for="layer-limit">单层非塔 Tile 上限</label>
+                      <input id="layer-limit" name="layer_tile_limit" type="number" value="20" min="1" step="1">
                     </div>
                     <div class="field">
                       <label for="tower-mode">塔保留方式</label>
@@ -165,6 +172,10 @@
                         <option value="automatic">按占比自动分配</option>
                         <option value="advanced">高级逐塔</option>
                       </select>
+                    </div>
+                    <div class="field" id="seed-field" hidden>
+                      <label for="random-seed">随机种子</label>
+                      <input id="random-seed" name="random_seed" type="number" value="1" step="1">
                     </div>
                   </div>
                   <div id="parameter-override-editor" class="override-fields" hidden></div>
@@ -315,6 +326,13 @@
             <label class="parameter-check-label" for="parameter-preserve-level-prefix"><input id="parameter-preserve-level-prefix" type="checkbox" aria-describedby="parameter-preserve-prefix-help"><span>沿用原关卡 ID 前缀</span></label><p class="field-help" id="parameter-preserve-prefix-help">使用各自原关卡 ID 中模板名之前的部分，再拼接新模板 ID；重名自动加 v2、v3，不覆盖已有关卡。</p>
             <div class="form-grid"><div class="field"><label for="parameter-level-id-rule">新关卡 ID 规则（LevelId）</label><select id="parameter-level-id-rule" aria-describedby="parameter-level-id-help"><option value="prefix">{原关卡ID}</option><option value="template">{新模板ID}</option></select><div class="field" id="parameter-level-id-prefix-field"><label for="parameter-level-id-prefix">自定义前缀（可选）</label><input id="parameter-level-id-prefix" type="text" spellcheck="false" value="lessT" placeholder="留空则不加前缀" aria-describedby="parameter-level-id-help"></div><p id="parameter-level-id-help">自定义前缀 + 所选 ID；前缀留空时仅使用所选 ID。最终名称可在写入预览中核对。</p></div><div class="field"><label class="parameter-check-label" for="parameter-unify-description"><input id="parameter-unify-description" type="checkbox"><span>统一备注（Des）</span></label><label class="visually-hidden" for="parameter-description">新关卡统一备注</label><input id="parameter-description" type="text" disabled placeholder="默认保留原备注" aria-describedby="parameter-description-help"><p id="parameter-description-help">勾选后使用填写内容；留空则写入空备注。</p></div></div>
             <div class="parameter-delivery-actions"><button class="secondary-button" id="parameter-download-button" type="button">导出参数 XLSX</button><button class="primary-button" id="parameter-preview-button" type="button">一键添加至 config_level.csv</button><span class="file-meta">仅追加新行；原关卡与 config_level_list.csv 保留。</span></div>
+            <div class="parameter-task-progress" id="parameter-delivery-progress" hidden>
+              <p id="parameter-delivery-progress-stage" role="status"></p>
+              <progress id="parameter-delivery-progress-meter" aria-labelledby="parameter-delivery-progress-stage"></progress>
+            </div>
+            <div class="inline-feedback is-error" id="parameter-delivery-feedback" role="alert" hidden>
+              <svg aria-hidden="true"><use href="/assets/icons.svg#warning"></use></svg><span></span>
+            </div>
             <p class="parameter-write-result" id="parameter-write-result" role="status" hidden></p>
           </section>
         </div>
@@ -437,12 +455,13 @@
       <input id="rerun-template-key" name="template_key" type="hidden">
       <div class="recommendation-box" id="rerun-recommendations">暂无参数建议。</div>
       <div class="form-grid">
-        <div class="field"><label for="rerun-min-ratio">塔 Tile 占比下限</label><div class="input-suffix"><input id="rerun-min-ratio" type="number" min="0" max="100" step="0.1" aria-describedby="rerun-min-ratio-help"><span>%</span></div><p id="rerun-min-ratio-help">结果可等于下限；清空塔时上下限都填 0。</p></div>
-        <div class="field"><label for="rerun-ratio">塔 Tile 占比上限</label><div class="input-suffix"><input id="rerun-ratio" type="number" min="0" max="100" step="0.1" aria-describedby="rerun-ratio-help"><span>%</span></div><p id="rerun-ratio-help">可填 0–100%，且不能高于该原模板塔占比；0 为去塔，其余结果严格小于上限。</p></div>
-        <div class="field span-two"><label for="rerun-replenish-type">非塔补牌类型</label><select id="rerun-replenish-type" aria-describedby="rerun-replenish-help"><option value="auto">自动</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><p id="rerun-replenish-help">“为主”会用少量另一类补齐三张成组，并邻近原非塔同类。</p><div id="rerun-replenish-guidance" class="replenish-guidance"></div></div>
+        <div class="field"><label for="rerun-replenish-type">非塔补牌类型</label><select id="rerun-replenish-type" aria-describedby="rerun-replenish-help"><option value="auto">自动</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><p id="rerun-replenish-help">“为主”会用少量另一类补齐三张成组，并邻近原非塔同类。</p><div id="rerun-replenish-guidance" class="replenish-guidance"></div></div>
         <div class="field"><label for="rerun-strategy">补牌位置策略</label><select id="rerun-strategy" aria-describedby="rerun-strategy-help"><option value="top_first">顶层优先</option><option value="bottom_first">底层优先</option><option value="balanced">五五开</option><option value="seeded_random">随机</option></select><p id="rerun-strategy-help">随机策略使用下方种子。</p></div>
-        <div class="field"><label for="rerun-layer-limit">单层非塔 Tile 建议上限</label><input id="rerun-layer-limit" type="number" min="1" step="1" aria-describedby="rerun-layer-limit-help"><p id="rerun-layer-limit-help">必须为正整数。</p></div>
+        <div class="field"><label for="rerun-min-ratio">塔 Tile 占比下限</label><div class="input-suffix"><input id="rerun-min-ratio" type="number" min="0" max="100" step="0.1" aria-describedby="rerun-min-ratio-help"><span>%</span></div><p id="rerun-min-ratio-help">结果可等于下限；清空塔时上下限都填 0。</p></div>
+        <div class="field"><label for="rerun-ratio">塔 Tile 占比上限</label><div class="input-suffix"><input id="rerun-ratio" type="number" min="0" max="100" step="0.1" aria-describedby="rerun-ratio-help"><span>%</span></div><p id="rerun-ratio-help">不能高于各原模板塔占比；0为去塔。</p></div>
         <div class="field"><label for="rerun-max-layers">最多新增层数</label><input id="rerun-max-layers" type="number" min="0" step="1" aria-describedby="rerun-max-layers-help"><p id="rerun-max-layers-help">必须为非负整数。</p></div>
+        <div class="field"><label for="rerun-min-layers">最少新增层数</label><input id="rerun-min-layers" type="number" min="0" value="0" step="1" aria-describedby="rerun-min-layers-help"><p id="rerun-min-layers-help">不能大于最多新增层数。</p></div>
+        <div class="field"><label for="rerun-layer-limit">单层非塔 Tile 建议上限</label><input id="rerun-layer-limit" type="number" min="1" step="1" aria-describedby="rerun-layer-limit-help"><p id="rerun-layer-limit-help">必须为正整数。</p></div>
         <div class="field"><label for="rerun-seed">随机种子</label><input id="rerun-seed" type="number" step="1" aria-describedby="rerun-seed-help"><p id="rerun-seed-help">必须为整数。</p></div>
         <div class="field"><label for="rerun-new-id">新模板 ID</label><input id="rerun-new-id" type="text" pattern="[A-Za-z0-9_-]+" aria-describedby="rerun-new-id-help"><p id="rerun-new-id-help">仅允许英文字母、数字、下划线和连字符；与其他模板重名时自动加 v2、v3。</p></div>
       </div>

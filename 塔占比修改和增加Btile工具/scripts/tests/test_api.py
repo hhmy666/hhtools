@@ -474,6 +474,35 @@ class MultipartImportTests(ApiContractCase):
 
 
 class JobsAndArtifactsTests(ApiContractCase):
+    def test_retry_after_lost_create_response_reuses_job(self):
+        self.start_server()
+        raw, _ = synthetic()
+        imported = self.import_files([("tower_m.bytes", raw)])
+        body = {"import_id": imported["import_id"], "defaults": {}, "overrides": {}, "request_id": "retry-same-generation"}
+        first = self.request("POST", "/api/jobs", json_body=body)
+        self.assertIn(first[0], (200, 201, 202))
+        self.wait_job(first[2]["job_id"])
+        retry = self.request("POST", "/api/jobs", json_body=body)
+        self.assertEqual(retry[2]["job_id"], first[2]["job_id"])
+        body["defaults"] = {"max_added_layers": 5}
+        self.assert_error(self.request("POST", "/api/jobs", json_body=body), 409, "request_changed")
+
+    def test_explicit_layer_range_survives_import_generation_and_download(self):
+        from scripts.tests.test_increase_engine import source
+        from scripts.tower_reducer.template_reader import decode_template
+        self.start_server()
+        raw = source(total=6, towers=((12, 12, 3, 0),), points=[(4, 4), (8, 4), (12, 4)])
+        imported = self.import_files([("input_m.bytes", raw)])
+        job_id = self.start_job(imported["import_id"], defaults={"ratio": 0, "min_added_layers": 1, "max_added_layers": 2})
+        result = self.wait_job(job_id)
+        row, = self.rows(result)
+        self.assertEqual(row["status"], "verified", row.get("error"))
+        self.assertIn(row["plan_summary"]["added_layers"], (1, 2))
+        artifact, = result["artifacts"]
+        status, _, _, body = self.request("GET", f"/api/jobs/{job_id}/download/{artifact['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(decode_template(body).tiles), len(decode_template(raw).tiles))
+
     def test_bad_template_does_not_block_tower_output_and_no_tower_is_skipped(self):
         self.start_server()
         tower, _ = synthetic()

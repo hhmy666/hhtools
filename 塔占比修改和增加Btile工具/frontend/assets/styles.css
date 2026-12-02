@@ -701,3 +701,35 @@ dialog::backdrop { background: rgba(25,36,27,.32); }
 .local-path-row > input { flex: 1; min-width: 0; width: 100%; padding: 10px; border: 1px solid #c4ced6; border-radius: 8px; }
 .local-path-row > button { flex: none; }
 .local-path-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-top: 16px; }
+
+/* Tower reduction keeps related controls paired at tablet and desktop widths. */
+@media (min-width: 761px) {
+  #batch-parameter-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.rerun-progress-panel {
+  position: fixed;
+  inset-block-start: 82px;
+  inset-inline-end: 24px;
+  z-index: 45;
+  inline-size: min(292px, calc(100vw - 32px));
+  padding: 0;
+  box-shadow: 0 4px 12px rgba(39, 48, 43, .12);
+}
+.rerun-progress-panel:not([open]) { inline-size: fit-content; }
+.rerun-progress-panel summary {
+  min-height: 44px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-size: 14px;
+}
+.rerun-progress-panel summary strong {
+  margin-inline-start: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.rerun-progress-body { padding: 0 14px 12px; }
+.rerun-progress-body progress { display: block; width: 100%; height: 8px; accent-color: var(--olive); }
+.rerun-progress-body p { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+@media (max-width: 760px) {
+  .rerun-progress-panel { inset-inline-end: 16px; }
+}

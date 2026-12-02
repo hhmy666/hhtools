@@ -245,20 +245,21 @@
     if (row.operation === "increase" || asObject(row.parameters).mode === "increase") return increaseParameterAdviceView(row);
     const advice = asObject(row.parameterAdvice);
     const current = asObject(row.parameters);
-    const names = {min_ratio: "塔 Tile 占比下限", ratio: "塔 Tile 占比上限", replenish_type: "非塔补牌类型", strategy: "补牌位置策略", max_tiles_per_layer: "单层非塔 Tile 上限", max_added_layers: "最多新增层数", seed: "随机种子", retained_counts: "逐塔保留数"};
+    const names = {min_ratio: "塔 Tile 占比下限", ratio: "塔 Tile 占比上限", replenish_type: "非塔补牌类型", strategy: "补牌位置策略", max_tiles_per_layer: "单层非塔 Tile 上限", max_added_layers: "最多新增层数", min_added_layers: "最少新增层数", seed: "随机种子", retained_counts: "逐塔保留数"};
     const strategies = {top_first: "顶层优先", bottom_first: "底层优先", balanced: "五五开", seeded_random: "随机"};
     const format = (field, value) => ["min_ratio", "ratio"].includes(field) ? `${Number((Number(value) * 100).toFixed(3))}%`
       : field === "replenish_type" ? ({auto:"自动",A:"全部补 A",B:"全部补 B",majority_A:"以 A 为主",majority_B:"以 B 为主",preserve:"与原搬出牌类型一致"})[value] || "未识别类型"
       : field === "strategy" ? strategies[value] || "未识别策略"
       : field === "retained_counts" ? value === null ? "自动分配" : asArray(value).join(" / ")
-      : `${value}${field === "max_tiles_per_layer" ? "张" : field === "max_added_layers" ? "层" : ""}`;
+      : `${value}${field === "max_tiles_per_layer" ? "张" : ["min_added_layers", "max_added_layers"].includes(field) ? "层" : ""}`;
     const schemes = asArray(advice.schemes).filter((scheme) => {
       const p = asObject(scheme.parameters);
       return scheme.verified === true && Number.isFinite(p.ratio) && p.ratio >= 0 && p.ratio <= asNumber(current.ratio, .25)
         && validateRatioRangePercent((p.min_ratio ?? current.min_ratio ?? 0) * 100, p.ratio * 100).ok
         && ["auto", "A", "B", "majority_A", "majority_B", "preserve"].includes(p.replenish_type ?? current.replenish_type ?? "auto")
         && Boolean(strategies[p.strategy]) && Number.isInteger(p.max_tiles_per_layer) && p.max_tiles_per_layer > 0
-        && Number.isInteger(p.max_added_layers) && p.max_added_layers >= 0 && Number.isInteger(p.seed)
+        && Number.isInteger(p.max_added_layers) && p.max_added_layers >= 0 && Number.isInteger(p.min_added_layers ?? 0)
+        && (p.min_added_layers ?? 0) >= 0 && (p.min_added_layers ?? 0) <= p.max_added_layers && Number.isInteger(p.seed)
         && asArray(scheme.changes).length && asArray(scheme.changes).every((change) => names[change.field]
           && JSON.stringify(change.from) === JSON.stringify(current[change.field])
           && JSON.stringify(change.to) === JSON.stringify(p[change.field]));
@@ -270,7 +271,7 @@
         parameters: p,
         changedFields: [...changed],
         adjustments: scheme.changes.map((change) => `${names[change.field]}：${format(change.field, change.from)} → ${format(change.field, change.to)}`),
-        unchanged: ["min_ratio", "ratio", "replenish_type", "strategy", "max_tiles_per_layer", "max_added_layers"].filter((field) => p[field] !== undefined && !changed.has(field))
+        unchanged: ["min_ratio", "ratio", "replenish_type", "strategy", "max_tiles_per_layer", "min_added_layers", "max_added_layers"].filter((field) => p[field] !== undefined && !changed.has(field))
           .map((field) => `${names[field]} ${format(field, p[field])}`).join("；"),
         outcome: `试算通过独立验收：实际塔占比 ${Number((asNumber(facts.tower_ratio) * 100).toFixed(1))}%，搬移 ${asNumber(facts.move_count)} 张，实际新增 ${asNumber(facts.added_layers)} 层`,
       };
