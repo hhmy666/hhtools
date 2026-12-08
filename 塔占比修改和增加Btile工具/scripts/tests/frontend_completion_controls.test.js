@@ -9,6 +9,7 @@ const model = require('../../frontend/assets/view-model.js');
 const renderer = require('../../frontend/assets/template-preview.js');
 
 function load(context, names) {
+  context.window ||= {};
   if(names.includes('updateNamingRegenerationControl')&&!context.deliverySelection)load(context,['deliverySelection']);
   if (!context.translationPending && !names.includes('translationPending')) load(context, ['translationPending']);
   if (!context.updatePreviewTranslationControls) context.updatePreviewTranslationControls = () => {};

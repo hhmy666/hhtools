@@ -13,10 +13,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 if __package__:
-    from .fit_replay_behavior import AUTOMATIC_SPACE, count, PROPS, STEP
+    from .fit_replay_behavior import AUTOMATIC_SPACE, count, normalize_replay, PROPS, STEP
     from .mature_cohorts import mature_level_range
 else:
-    from fit_replay_behavior import AUTOMATIC_SPACE, count, PROPS, STEP
+    from fit_replay_behavior import AUTOMATIC_SPACE, count, normalize_replay, PROPS, STEP
     from mature_cohorts import mature_level_range
 
 FEATURES = ("naked_win_rate", "assisted_win_rate", "mean_prop_uses", "mean_revives")
@@ -67,14 +67,15 @@ def read_matches(paths, labels, minimum_replays):
                 key = cell(row)
                 if key not in labels:
                     continue
-                tag = (key, row.get("user_id"), row.get("event_time"), row.get("replay_info"))
-                if tag in dedup or not row.get("replay_info"):
+                replay = normalize_replay(row.get("replay_info"))
+                tag = (key, row.get("user_id"), row.get("event_time"), replay)
+                if tag in dedup or not replay:
                     continue
                 dedup.add(tag)
                 status = (row.get("level_status") or "").lower()
                 if status not in WINS | LOSSES or row.get("prop_use_count") in (None, ""):
                     continue
-                recorded_assets = [int(step[2]) for s in row["replay_info"].split("|") if (step := STEP.fullmatch(s))]
+                recorded_assets = [int(step[2]) for s in replay.split("|") if (step := STEP.fullmatch(s))]
                 asset_actions = sum(asset in PROPS for asset in recorded_assets)
                 props = max(asset_actions, count(row, "prop_use_count"))
                 revives = max(count(row, k) for k in REVIVES)

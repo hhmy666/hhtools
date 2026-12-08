@@ -107,22 +107,24 @@ def _validate(document, plan, new_id):
         raise ValueError('moved indices must exactly match the continuous source tower top suffixes')
     replenish_id = None
     replenishment_ids = distribution.replenishment_ids
+    fill = distribution.move_type if options.replenish_type == 'auto' else options.replenish_type
+    mixed = fill in ('majority_A', 'majority_B') or options.replenish_type == 'preserve'
     if replenishment_ids is not None:
         if (type(replenishment_ids) is not tuple or len(replenishment_ids) != len(moved)
                 or any(type(i) is not int or i not in (-10,-11) for i in replenishment_ids)
-                or options.replenish_type not in MIXED_TYPES
+                or not mixed
                 or distribution.removed_counts is None or distribution.final_counts is None):
             raise ValueError('invalid mixed replenishment TileId sequence')
         replenish_id = dict(zip(sorted(moved), replenishment_ids))
-        if options.replenish_type == 'preserve':
+        if fill == 'preserve':
             if any(replenish_id[i] != document.tiles[i].tile_id for i in moved):
                 raise ValueError('preserve must keep every moved TileId')
         else:
-            other = -11 if options.replenish_type == 'majority_A' else -10
+            other = -11 if fill == 'majority_A' else -10
             base = sum(t.tile_id == other for t in document.tiles if t.index not in moved)
             if replenishment_ids.count(other) != (-base) % 3:
                 raise ValueError('majority mode must maximize requested type with only modulo-three corrections')
-    elif options.replenish_type in MIXED_TYPES:
+    elif mixed:
         raise ValueError('mixed modes require explicit per-Tile replenishment IDs')
     if distribution.removed_counts is not None or distribution.final_counts is not None:
         for name in ('removed_counts', 'final_counts'):
@@ -139,7 +141,7 @@ def _validate(document, plan, new_id):
                 raise ValueError('moved Tiles require an A/B replenishment type')
             a, b = original_counts
             required = 'A' if not b or (a and a < b) else 'B' if not a or b < a else None
-            if options.replenish_type == 'auto' and required is not None and distribution.move_type != required:
+            if options.replenish_type == 'auto' and required is not None and fill not in (required, 'majority_' + required):
                 raise ValueError('replenishment type must be the sole or less numerous source type')
             if replenishment_ids is None:
                 replenish_id = -10 if distribution.move_type == 'A' else -11
@@ -189,7 +191,9 @@ def _tile_payload(tile, destination, replenish_id):
 
 def rewrite_template(source_bytes: bytes, combined_plan: RewritePlan, new_id: str) -> bytes:
     """Return a complete new byte string or raise ValueError; never a partial result."""
-    from .manual_edit import ManualEditPlan, rewrite_manual, TowerRemovalPlan, tower_removal_fields
+    from .manual_edit import ManualEditPlan, rewrite_manual, TowerRemovalPlan, tower_removal_fields, SourceClonePlan, source_clone_fields
+    if type(combined_plan) is SourceClonePlan:
+        return b''.join(source_clone_fields(source_bytes,combined_plan,new_id))
     if type(combined_plan) is TowerRemovalPlan:
         return b''.join(tower_removal_fields(source_bytes,combined_plan,new_id))
     if type(combined_plan) is ManualEditPlan:

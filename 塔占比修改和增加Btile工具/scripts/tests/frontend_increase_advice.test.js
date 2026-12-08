@@ -50,7 +50,7 @@ function context(names, row = fixture().row) {
     return nodes.get(id);
   };
   const other = {key: "b", parameters: {mode: "increase", increase: {...INCREASE.defaults(), added_tiles: 48}}};
-  const state = {currentJobId: "job-a", currentJob: {id: "job-a", templates: [row, other]}, rerunKey: "",
+  const state = {pinnedResults:{},currentJobId: "job-a", currentJob: {id: "job-a", templates: [row, other]}, rerunKey: "",
     importedFiles: [], importId: "", increaseOverrides: {b: other.parameters.increase}, increaseDefaults: INCREASE.defaults()};
   const ctx = {VM, INCREASE, state, structuredClone, byId: node, collectDefaults: () => ({}),
     escapeHTML: value => String(value).replaceAll('"', "&quot;"),
@@ -67,6 +67,7 @@ function context(names, row = fixture().row) {
   sandbox.createContext(ctx);
   const dependencies = names.includes("mountRerunIncreaseEditor") ? ["rerunIncreasePreviewFile", ...names] : names;
   sandbox.runInContext(dependencies.map(functionCode).join("\n"), ctx);
+  ctx.reconcileResultRows=(_job,rows)=>{node("result-table-body").innerHTML=rows.map(row=>row.markup).join("");};
   return {ctx, state, node, row, other};
 }
 

@@ -17,7 +17,9 @@ import time
 import traceback
 import uuid
 import webbrowser
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,7 +28,7 @@ from urllib.parse import urlsplit
 from cost_model import estimate as estimate_cost
 from fuuu import enrich
 from parameters import int_field, options
-from scenario_inputs import parse_entries, resolve_level_ids
+from scenario_inputs import Entry, PARAMETER, Parameters, clean_id, parse_entries, resolve_level_groups
 from config_paths import discover_config, require_config
 from sim_core.online_player_simulation import FEATURE_VERSION
 from sources import (
@@ -130,13 +132,13 @@ def _text(payload, name):
 
 def _merge_input(paste, config, uploads):
     if not config:
-        return parse_entries(paste, uploads)
+        return [(entry, "输入", entry.level_id or entry.template_id) for entry in parse_entries(paste, uploads)]
+    config_rows = parse_entries(config, uploads)
     if not paste:
-        return parse_entries(config, uploads)
+        return [(entry, "上传配置", entry.level_id or entry.template_id) for entry in config_rows]
     requested = parse_entries(paste)
     # A config_level upload plus a simple paste list selects those rows from
     # the table. For actual mixed paste rows, keep both sets instead.
-    config_rows = parse_entries(config, uploads)
     if all(row.parameters is None for row in requested):
         keys = {row.template_id for row in requested}
         level_keys = keys & {row.level_id for row in config_rows}
@@ -146,8 +148,10 @@ def _merge_input(paste, config, uploads):
         missing = sorted(keys - covered)
         if missing:
             raise ValueError("上传的配置表或模板文件没有这些 ID：" + "、".join(missing[:15]))
-        return rows
-    return config_rows + requested
+        return [(entry, "上传配置", entry.level_id if entry.level_id in level_keys else entry.template_id)
+                for entry in rows]
+    return ([(entry, "上传配置", entry.level_id or entry.template_id) for entry in config_rows]
+            + [(entry, "输入", entry.template_id) for entry in requested])
 
 
 def parse_level_range(raw_range):
@@ -165,17 +169,118 @@ def parse_level_range(raw_range):
     return bounds
 
 
-def prepare(payload):
-    level_range = parse_level_range(payload.get("level_range"))
+def _import_entries(payload, config_directory, uploaded):
+    sources = _merge_input(_text(payload, "paste"), _text(payload, "file_text"), uploaded)
+    config_text = (config_directory / "config_level.csv").read_text(encoding="utf-8-sig")
+    groups = resolve_level_groups([entry for entry, _, _ in sources], config_text)
+    rows = []
+    for (original, source, input_id), group in zip(sources, groups, strict=True):
+        if original.parameters and source == "输入":
+            source = "粘贴参数"
+        elif group[0].parameters and group[0].level_id and not original.parameters:
+            source = "config_level"
+        for entry in group:
+            rows.append((entry, source if entry.parameters else "待配置", input_id, len(group)))
+    if len(rows) > MAX_SCENARIOS:
+        raise ValueError(f"已识别 {len(rows):,} 个副本。一次最多模拟 {MAX_SCENARIOS:,} 个，请筛选本次需要的关卡。")
+    edits = payload.get("row_edits", {})
+    if not isinstance(edits, dict) or set(edits) - {str(index) for index in range(len(rows))}:
+        raise ValueError("导入预览已变化，请重新解析。")
+    corrections = []
+    originals = {}
+    for key, edit in edits.items():
+        if not isinstance(edit, dict):
+            raise ValueError("副本修改格式有误。")
+        index = int(key)
+        original, _, input_id, _ = rows[index]
+        identifier = clean_id(_text(edit, "id"))
+        parameters = _text(edit, "parameters")
+        match = PARAMETER.fullmatch(parameters)
+        if parameters and not match:
+            raise ValueError(f"{identifier} · 副本 {original.duplicate} 参数应为 A|Seed|幸运值|B。")
+        changed = Entry(identifier, original.duplicate, Parameters(*map(int, match.groups())) if match else None)
+        if changed.template_id == (original.level_id or original.template_id):
+            rows[index] = (replace(original, parameters=changed.parameters), "手动修改", input_id, 1)
+            if changed.parameters is None and original.parameters:
+                originals[index] = original.parameters
+        else:
+            corrections.append((index, changed))
+    if corrections:
+        groups = resolve_level_groups([entry for _, entry in corrections], config_text)
+        for (index, changed), group in zip(corrections, groups, strict=True):
+            entry = next((entry for entry in group if entry.duplicate == changed.duplicate), None)
+            if entry is None:
+                raise ValueError(f"{changed.template_id} 没有副本 {changed.duplicate}。")
+            rows[index] = (entry, "手动修改", changed.template_id, 1)
+    return rows, originals
+
+
+def _load_import(payload):
     upload = payload.get("template_files", [])
     if not isinstance(upload, list):
         raise ValueError("模板文件列表格式有误。")
     uploaded = upload_templates(upload)
     config_directory = require_config()
-    scenarios = _merge_input(_text(payload, "paste"), _text(payload, "file_text"), uploaded)
-    scenarios = resolve_level_ids(scenarios, (config_directory / "config_level.csv").read_text(encoding="utf-8-sig"))
-    if len(scenarios) > MAX_SCENARIOS:
-        raise ValueError(f"已识别 {len(scenarios):,} 个副本。一次最多模拟 {MAX_SCENARIOS:,} 个；请粘贴本次需要的模板 ID 或关卡 ID，筛选上传配置。")
+    rows, originals = _import_entries(payload, config_directory, uploaded)
+    return rows, config_directory, uploaded, originals
+
+
+def _board_directory(payload, scenarios, uploaded):
+    raw_repository = _text(payload, "repository") or default_repository()
+    needs_repository = any(entry.template_id not in uploaded for entry in scenarios)
+    return repository_directory(raw_repository) if raw_repository and needs_repository else None
+
+
+def _board_error(entry, config_directory, detail):
+    if entry.level_id is None:
+        return f"未在 {config_directory / 'config_level.csv'} 找到关卡 ID {entry.template_id}。{detail}"
+    return detail
+
+
+def preview(payload):
+    level_range = parse_level_range(payload.get("level_range"))
+    imported, config_directory, uploaded, _ = _load_import(payload)
+    path = _board_directory(payload, [entry for entry, *_ in imported], uploaded)
+    errors = {}
+    checked = set(uploaded)
+    rows = []
+    levels = {}
+    for entry, source, input_id, group_size in imported:
+        template_id = entry.template_id
+        if template_id not in checked:
+            try:
+                read_template(template_id, path)
+            except (ValueError, OSError) as exc:
+                errors[template_id] = str(exc)
+            checked.add(template_id)
+        if not entry.parameters:
+            status = "只找到模板，需填写参数或选择推荐目标"
+        elif source == "config_level":
+            status = f"已从 config_level 读到 {group_size} 个副本"
+        elif source == "粘贴参数":
+            status = "已采用粘贴参数"
+        else:
+            status = "已采用" + source
+        error = _board_error(entry, config_directory, errors[template_id]) if template_id in errors else None
+        rows.append({
+            "input_id": input_id, "level_id": entry.level_id, "template_id": template_id,
+            "duplicate": entry.duplicate, "parameters": str(entry.parameters) if entry.parameters else "",
+            "source": source, "status": status, "error": error,
+        })
+        if template_id not in errors:
+            key = _level_key(entry)
+            if key not in levels:
+                resolved, warning = enrich(entry, config_directory, level_range=level_range)
+                levels[key] = {"id": key[0], "position": resolved.level_index, "profile": resolved.fuuu,
+                               "status": "matched" if not warning else "default" if resolved.fuuu is not None else "unavailable",
+                               "warning": warning}
+    return {"rows": rows, "fuuu": list(levels.values()), "config_directory": str(config_directory)}
+
+
+def prepare(payload):
+    level_range = parse_level_range(payload.get("level_range"))
+    imported, config_directory, uploaded, originals = _load_import(payload)
+    scenarios = [entry for entry, *_ in imported]
     trials = int_field(payload.get("trials"), "模拟局数", 1000, 20000, 1000)
     metric = payload.get("target_metric")
     recommendation = any(entry.parameters is None for entry in scenarios)
@@ -205,13 +310,14 @@ def prepare(payload):
         raise ValueError("当前真实点击模型不足 1,000 种玩家风格，无法开始模拟。")
     if model.get("feature_version") != FEATURE_VERSION:
         raise ValueError("玩家点击模型与当前模拟特征版本不一致，请使用与工具同一发布包中的模型。")
-    raw_repository = _text(payload, "repository") or default_repository()
-    needs_repository = any(entry.template_id not in uploaded for entry in scenarios)
-    path = repository_directory(raw_repository) if raw_repository and needs_repository else None
+    path = _board_directory(payload, scenarios, uploaded)
     boards = dict(uploaded)
     for entry in scenarios:
         if entry.template_id not in boards:
-            boards[entry.template_id] = read_template(entry.template_id, path)
+            try:
+                boards[entry.template_id] = read_template(entry.template_id, path)
+            except (ValueError, OSError) as exc:
+                raise ValueError(_board_error(entry, config_directory, str(exc))) from exc
     entropy = secrets.randbits(63)
     if recommendation:
         plans = [options(boards[entry.template_id], ranges, entropy + index) if entry.parameters is None else None
@@ -233,12 +339,16 @@ def prepare(payload):
     for template_id, level in boards.items():
         if template_id != level.template_id:
             warnings.append(f"{template_id} 的文件内部 ID 为 {level.template_id}；本次使用该文件的实际牌面。")
-    return scenarios, boards, plans, trials, metric, target, model, entropy, baseline, warnings
+    return scenarios, boards, plans, trials, metric, target, model, entropy, baseline, originals, warnings
 
 
 def _update(job_id, **fields):
     with LOCK:
         JOBS[job_id].update(fields)
+
+
+def _level_key(entry):
+    return entry.level_id or entry.template_id, entry.level_index
 
 
 def _estimate(engine, board, entry, params, trials, entropy, baseline, cost_model, progress):
@@ -255,11 +365,14 @@ def execute(job_id, prepared):
     try:
         from simulation import build_engine
 
-        scenarios, boards, plans, trials, metric, target, model, entropy, baseline, warnings = prepared
+        scenarios, boards, plans, trials, metric, target, model, entropy, baseline, originals, warnings = prepared
         engine = build_engine(model, config_directory=Path(model["_config_directory"]))
-        total_units = sum(1 if plan is None else len(plan) + min(5, len(plan)) for plan in plans)
+        total_units = sum(1 if plan is None else len(plan) + min(5, len(plan)) for plan in plans) + len(originals)
         completed = 0
         rows = []
+        remaining_by_level = Counter(map(_level_key, scenarios))
+        failed_levels = set()
+        finished_levels = 0
 
         def run(board, entry, params, count, random_seed):
             nonlocal completed
@@ -317,6 +430,20 @@ def execute(job_id, prepared):
                         for p, v in sorted(full, key=rank)[1:]
                     ],
                 }
+                original = originals.get(index)
+                if original:
+                    prior = next((values for candidate, values in full if candidate == original), None)
+                    if prior is not None:
+                        completed += 1
+                    else:
+                        try:
+                            prior = run(board, entry, original, trials, trial_seed ^ 0x39D3B)
+                        except (ValueError, OSError) as exc:
+                            extra["original_error"] = f"原参数 {original} 无法复算：{exc}"
+                    if prior is not None:
+                        extra["original_result"] = {
+                            "parameters": str(original), metric: prior[metric],
+                        }
             return {**result, **extra, "template_id": entry.template_id, "duplicate": entry.duplicate,
                     "fuuu_profile": entry.fuuu, "level_id": entry.level_id, "level_index": entry.level_index, "parameters": str(params),
                     "trials": trials, "recommended": plan is not None}
@@ -333,10 +460,16 @@ def execute(job_id, prepared):
                 row = {"template_id": entry.template_id, "duplicate": entry.duplicate, "level_id": entry.level_id,
                        "level_index": entry.level_index,
                        "fuuu_profile": entry.fuuu, "parameters": str(entry.parameters) if entry.parameters else "—",
-                       "notes": [detail]}
-                completed = start + (1 if plan is None else len(plan) + min(5, len(plan)))
+                       "error": str(exc)}
+                completed = start + (1 if plan is None else len(plan) + min(5, len(plan))) + (index in originals)
             rows.append(row)
-            _update(job_id, rows=rows.copy(), warnings=warnings.copy(), progress=completed / total_units * 100)
+            level = _level_key(entry)
+            if row.get("error"):
+                failed_levels.add(level)
+            remaining_by_level[level] -= 1
+            finished_levels += remaining_by_level[level] == 0 and level not in failed_levels
+            _update(job_id, rows=rows.copy(), warnings=warnings.copy(), levels_done=finished_levels, levels_failed=len(failed_levels),
+                    progress=completed / total_units * 100)
         success = len(rows) - errors
         summary = f"已完成 {success} 个副本"
         if errors:
@@ -439,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
             route = urlsplit(self.path).path
             if route == "/api/choose-directory":
                 return self._json(200, choose_directory(payload.get("kind")))
+            if route == "/api/preview":
+                return self._json(200, preview(payload))
             if route == "/api/settings":
                 values = {}
                 repository = _text(payload, "repository")
@@ -465,6 +600,7 @@ class Handler(BaseHTTPRequestHandler):
                     "status": "running", "message": "等待模拟", "progress": 0,
                     "rows": [], "warnings": prepared[-1], "created_at": created,
                     "cost_holdout_warning": _calibration_warning(prepared[6]),
+                    "levels_done": 0, "levels_failed": 0, "levels_total": len(set(map(_level_key, prepared[0]))),
                 }
                 while len(JOBS) > 24:
                     finished = next((key for key, job in JOBS.items() if job["status"] != "running"), None)

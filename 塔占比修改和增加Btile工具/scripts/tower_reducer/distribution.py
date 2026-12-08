@@ -6,6 +6,7 @@ from math import isfinite
 from heapq import heappop, heappush
 from typing import Dict, Optional, Tuple, Union
 
+from .cancellation import check_cancelled
 from .inspection import TemplateInspection
 from .models import TemplateDocument
 
@@ -168,7 +169,12 @@ def _preferred_types(inspection: TemplateInspection) -> Tuple[str, ...]:
 
 
 def _replenish_types(inspection, replenish_type):
-    return _preferred_types(inspection) if replenish_type == 'auto' else (replenish_type,)
+    if replenish_type != 'auto':
+        return (replenish_type,)
+    preferred = _preferred_types(inspection)
+    if inspection.a_count and inspection.b_count:
+        return preferred + tuple('majority_' + kind for kind in preferred)
+    return preferred
 
 
 def _type_counts(document, inspection, moved, kind):
@@ -212,32 +218,32 @@ def select_move_type(document: TemplateDocument, inspection: TemplateInspection,
                               for stack, value in zip(inspection.stacks, retained_counts)),
                         "将每堆数量设为0至原塔数量之间的整数")
     moved = _moved_indices(document, inspection, retained_counts)
-    if replenish_type in MIXED_TYPES:
-        removed, _ = _type_counts(document, inspection, moved, None)
-        base = (inspection.a_count - removed[0], inspection.b_count - removed[1])
-        if replenish_type == 'preserve':
-            ids = tuple(document.tiles[i].tile_id for i in sorted(moved))
-        else:
-            target = -10 if replenish_type == 'majority_A' else -11
-            other = -11 if target == -10 else -10
-            other_base = base[1 if other == -11 else 0]
-            minority_count = (-other_base) % 3
-            if minority_count > len(moved):
-                return _divisibility_failure(document, inspection, retained_counts, moved, replenish_type)
-            ids = (other,) * minority_count + (target,) * (len(moved) - minority_count)
-        final = tuple(base[n] + ids.count(tile_id) for n, tile_id in enumerate((-10, -11)))
-        if any(n % 3 for n in final):
-            return _divisibility_failure(document, inspection, retained_counts, moved, replenish_type)
-        return MoveTypeSelection(replenish_type if moved else None, moved, replenishment_ids=ids)
-    types = _replenish_types(inspection, replenish_type) if moved else (None,)
+    types = _replenish_types(inspection, replenish_type)
+    if not moved and replenish_type not in MIXED_TYPES:
+        types = (None,)
     # For equal populations preserve the historical choice for a homogeneous
     # suffix. Mixed suffixes use A first, then B if only B yields valid counts.
-    if len(types) > 1 and {document.tiles[i].tile_id for i in moved} == {-11}:
-        types = ("B", "A")
+    if types[:2] == ("A", "B") and {document.tiles[i].tile_id for i in moved} == {-11}:
+        types = ("B", "A", "majority_B", "majority_A")
     for kind in types:
-        _, final = _type_counts(document, inspection, moved, kind)
+        if kind not in MIXED_TYPES:
+            _, final = _type_counts(document, inspection, moved, kind)
+            if not any(n % 3 for n in final):
+                return MoveTypeSelection(kind, moved)
+            continue
+        removed, _ = _type_counts(document, inspection, moved, None)
+        base = (inspection.a_count - removed[0], inspection.b_count - removed[1])
+        if kind == 'preserve':
+            ids = tuple(document.tiles[i].tile_id for i in sorted(moved))
+        else:
+            target, other = (-10, -11) if kind == 'majority_A' else (-11, -10)
+            minority_count = (-base[1 if other == -11 else 0]) % 3
+            if minority_count > len(moved):
+                continue
+            ids = (other,) * minority_count + (target,) * (len(moved) - minority_count)
+        final = tuple(base[n] + ids.count(tile_id) for n, tile_id in enumerate((-10, -11)))
         if not any(n % 3 for n in final):
-            return MoveTypeSelection(kind, moved)
+            return MoveTypeSelection(kind if moved else None, moved, replenishment_ids=ids)
     return _divisibility_failure(document, inspection, retained_counts, moved, types[0])
 
 
@@ -265,10 +271,12 @@ def _automatic_counts(document: TemplateDocument, inspection: TemplateInspection
     other_non_tower = other_total - sum(types.count(other_type) for types in tower_types)
     class_options = []
     for original, indexed_groups in by_original.items():
+        check_cancelled()
         local = {(0, 0, 0): (0, ())}  # Include retained-other residue in every merge.
         class_size = sum(len(members) for _, members in indexed_groups)
         ideal = Decimal(original) * scale
         for _, members in indexed_groups:
+            check_cancelled()
             choices = []
             for height in range(original + 1):
                 if (members[0] in parity_centers and height > 0
@@ -277,6 +285,7 @@ def _automatic_counts(document: TemplateDocument, inspection: TemplateInspection
                 choices.append(height)
             next_local = {}
             for (nonempty, total, residue), (squares, chosen) in local.items():
+                check_cancelled()
                 for height in choices:
                     new_total = total + len(members) * height
                     if new_total > cap:
@@ -291,6 +300,7 @@ def _automatic_counts(document: TemplateDocument, inspection: TemplateInspection
             local = next_local
         options = []
         for (nonempty, total, residue), (squares, chosen) in local.items():
+            check_cancelled()
             equal_cost = class_size * squares - total * total
             scale_cost = Decimal(squares) - 2 * ideal * total + class_size * ideal * ideal
             assignments = tuple((group_index, height)
@@ -300,8 +310,10 @@ def _automatic_counts(document: TemplateDocument, inspection: TemplateInspection
 
     states = {(0, 0, 0): (0, Decimal(0), (-1,) * len(groups))}
     for options in class_options:
+        check_cancelled()
         next_states = {}
         for (nonempty, total, residue), (equal_cost, scale_cost, chosen) in states.items():
+            check_cancelled()
             for add_nonempty, add_total, add_residue, add_equal, add_scale, assignments in options:
                 new_total = total + add_total
                 if new_total > cap:
@@ -348,6 +360,7 @@ def _plan(document, inspection, counts, selection, cap):
 def plan_tower_distribution(document: TemplateDocument, inspection: TemplateInspection,
                             options: DistributionOptions) -> Union[DistributionPlan, DistributionFailure]:
     """Plan retained tower heights without mutating the decoded source."""
+    check_cancelled()
     try:
         minimum, cap = ratio_tile_bounds(inspection.total_tiles, options.ratio, options.min_ratio)
     except ValueError as exc:
@@ -431,15 +444,14 @@ def plan_tower_distribution(document: TemplateDocument, inspection: TemplateInsp
             return selection
     else:
         types = _replenish_types(inspection, options.replenish_type)
-        candidates = []
         for tile_type in types:
-            candidate = _automatic_counts(document, inspection, options.ratio, cap, tile_type, minimum)
-            if candidate is not None:
-                selection = select_move_type(document, inspection, candidate,
+            counts = _automatic_counts(document, inspection, options.ratio, cap, tile_type, minimum)
+            if counts is not None:
+                selection = select_move_type(document, inspection, counts,
                                              replenish_type=options.replenish_type)
-                if not isinstance(selection, DistributionFailure):
-                    candidates.append((candidate, selection))
-        if not candidates:
+                if selection.ok:
+                    break
+        else:
             if minimum:
                 return _failure('tower_ratio_range_unattainable',
                                 '该塔占比范围内没有同时满足塔形与最终A/B各为3的倍数的保留数量',
@@ -448,7 +460,6 @@ def plan_tower_distribution(document: TemplateDocument, inspection: TemplateInsp
             counts = (0,) * len(inspection.stacks)
             return _divisibility_failure(document, inspection, counts,
                                          _moved_indices(document, inspection, counts), types[0])
-        counts, selection = candidates[0]  # Equal A/B counts resolve to A when both work.
     return _plan(document, inspection, counts, selection, cap)
 
 
@@ -463,7 +474,7 @@ def iter_tower_distributions(document, inspection, options, budget):
         return
     budget.use()
     yield primary
-    if options.retained_counts is not None or not inspection.stacks:
+    if options.retained_counts is not None or not inspection.stacks or primary.cap == 0:
         return
     groups, _, equal_pairs, parity_centers = _groups(inspection)
     minimum, _ = ratio_tile_bounds(inspection.total_tiles, options.ratio, options.min_ratio)

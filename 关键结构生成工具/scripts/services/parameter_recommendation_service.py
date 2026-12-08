@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from puzzle_core.errors import InputValidationError
+from puzzle_core.errors import InputValidationError, PuzzleToolError
+from puzzle_core.rewrite import verify_rewrite
+from puzzle_core.search import STRUCTURE_ID_TO_TYPE
 from puzzle_core.template_reader import parse_level_bytes
 
 from .export_service import REGISTRY_DIRECTORY, REPORTS_DIRECTORY
@@ -1072,33 +1074,106 @@ def _compact_positions(positions: Sequence[int]) -> str:
     return "、".join(ranges)
 
 
-def load_export_manifest(profile: Profile, output_template_id: str) -> dict[str, Any]:
+def _board_replacement_evidence(profile: Profile, output_id: str, data: bytes) -> dict[str, Any]:
+    """Recover A/B provenance from a verified rewrite of a unique repository template."""
+    try:
+        output = parse_level_bytes(data, source_name=f"{output_id}_m.bytes")
+    except ValueError as exc:
+        raise InputValidationError(f"{output_id} 的输出模板无法解析") from exc
+    if output.template_id != output_id:
+        raise InputValidationError(f"{output_id} 的文件名与内部模板 ID 不一致")
+    matches = []
+    for signature_pattern in (r"s[4-9]", r"s[4-9]s[4-9]", r"tower"):
+        match = re.fullmatch(rf"aipuzzle(.+)({signature_pattern})(?:v[1-9]\d*)?", output_id)
+        if match is None:
+            continue
+        source_id, signature = match.groups()
+        try:
+            source = load_template_id(profile, source_id).level
+            changes = {
+                before.index: after.tile_id
+                for before, after in zip(source.tiles, output.tiles, strict=True)
+                if before.tile_id != after.tile_id
+            }
+            if not changes:
+                continue
+            verified = verify_rewrite(source, data, output_id, changes)
+        except (PuzzleToolError, ValueError, OSError):
+            continue
+        matches.append({
+            "source_template_id": source_id,
+            "output_template_id": output_id,
+            "source_sha256": verified.source_sha256,
+            "output_sha256": verified.output_sha256,
+            "signature": signature,
+            "source_tile_counts": {
+                "A": sum(tile.tile_id == -10 for tile in source.tiles),
+                "B": sum(tile.tile_id == -11 for tile in source.tiles),
+            },
+            "replacements": [
+                {
+                    "tile_index": index,
+                    "source_tile_id": source.tiles[index].tile_id,
+                    "structure_type": STRUCTURE_ID_TO_TYPE[changes[index]],
+                }
+                for index in verified.changed_tile_indices
+            ],
+            "replacement_evidence_source": "board_comparison",
+        })
+    if len(matches) != 1:
+        raise InputValidationError(f"{output_id} 缺少导出记录，且无法在模板仓库中唯一核验原模板及 A/B 替换")
+    return matches[0]
+
+
+def load_export_manifest(
+    profile: Profile, output_template_id: str, *,
+    allow_board_comparison: bool = False, uploaded_data: bytes | None = None,
+) -> dict[str, Any]:
     safe_id = validate_template_id(output_template_id)
     output_root = real_path(profile.output_root)
-    bytes_path = (output_root / f"{safe_id}_m.bytes").resolve(strict=True)
+    bytes_path = (output_root / f"{safe_id}_m.bytes").resolve()
     if not is_within(bytes_path, output_root) or not bytes_path.is_file():
-        raise InputValidationError(
-            "输出目录中找不到该新模板", evidence={"output_template_id": safe_id}
-        )
-    registry_path = output_root / REPORTS_DIRECTORY / REGISTRY_DIRECTORY / f"{safe_id}.json"
+        raise InputValidationError(f"输出目录中找不到 {safe_id}_m.bytes")
     try:
+        data = bytes_path.read_bytes()
+    except OSError as exc:
+        raise InputValidationError(f"无法读取输出目录中的 {safe_id}_m.bytes") from exc
+    if uploaded_data is not None and uploaded_data != data:
+        raise InputValidationError(f"{safe_id} 上传文件与输出目录内的同名模板内容不一致")
+    digest = hashlib.sha256(data).hexdigest()
+    registry_path = output_root / REPORTS_DIRECTORY / REGISTRY_DIRECTORY / f"{safe_id}.json"
+    registry = None
+    try:
+        if not is_within(registry_path.resolve(), output_root):
+            raise ValueError("registry escaped output root")
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
-        manifest_path = (output_root / registry["manifest_relative_path"]).resolve(strict=True)
+        if not isinstance(registry, dict):
+            raise ValueError("invalid registry")
+        manifest_path = (output_root / registry["manifest_relative_path"]).resolve()
         if not is_within(manifest_path, output_root):
             raise ValueError("manifest escaped output root")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
-        raise InputValidationError(
-            "该模板缺少可验证的导出 manifest，无法判断原 A/B 替换来源",
-            evidence={"output_template_id": safe_id},
-        ) from exc
-    digest = hashlib.sha256(bytes_path.read_bytes()).hexdigest()
+        if not isinstance(manifest, dict):
+            raise ValueError("invalid manifest")
+    except FileNotFoundError:
+        manifest = None
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        raise InputValidationError(f"{safe_id} 的导出记录无法核验") from exc
+    if manifest is None:
+        if not allow_board_comparison:
+            raise InputValidationError(f"{safe_id} 缺少可验证的导出 manifest")
+        if registry is not None and (
+            registry.get("output_template_id") != safe_id
+            or registry.get("output_sha256") != digest
+        ):
+            raise InputValidationError(f"{safe_id} 与现有导出登记不一致，已停止核验")
+        return _board_replacement_evidence(profile, safe_id, data)
     if (
         manifest.get("output_template_id") != safe_id
         or manifest.get("output_sha256") != digest
         or not isinstance(manifest.get("replacements"), list)
     ):
-        raise InputValidationError("新模板与导出 manifest 不一致，已停止计算")
+        raise InputValidationError(f"{safe_id} 与导出记录不一致，已停止核验")
     return manifest
 
 
@@ -1111,12 +1186,9 @@ def load_uploaded_export_manifest(
         level = parse_level_bytes(data, source_name=filename)
     except (ValueError, TypeError) as exc:
         raise InputValidationError("上传的新模板无法解析") from exc
-    manifest = load_export_manifest(profile, level.template_id)
-    if hashlib.sha256(data).hexdigest() != manifest.get("output_sha256"):
-        raise InputValidationError(
-            "上传文件与当前输出目录内的导出 manifest 不匹配，不能猜测替换来源"
-        )
-    return manifest
+    return load_export_manifest(
+        profile, level.template_id, allow_board_comparison=True, uploaded_data=data,
+    )
 
 
 def manifest_replacement_type_counts(manifest: Mapping[str, Any]) -> tuple[int, int]:
@@ -1326,6 +1398,8 @@ def build_parameter_recommendations(
     config_level_data: bytes | None = None,
     config_level_filename: str | None = None,
     filter_by_level_range: bool = True,
+    seed_group_lookup_level_ids: frozenset[str] = frozenset(),
+    split_by_level_id: bool = False,
 ) -> dict[str, Any]:
     if isinstance(level_start, bool) or isinstance(level_end, bool):
         raise InputValidationError("关卡区间必须是整数")
@@ -1355,6 +1429,15 @@ def build_parameter_recommendations(
         level_columns[RANDOM_SEED_GROUP_COLUMN] = level_header.index(
             RANDOM_SEED_GROUP_COLUMN
         )
+    structured_seed_groups: dict[str, int] = {}
+    if seed_group_lookup_level_ids:
+        level_id_column = level_columns["LevelId"]
+        for raw in level_rows:
+            level_id = str(raw[level_id_column]).strip()
+            if level_id in seed_group_lookup_level_ids:
+                group_id = _random_seed_group_id(raw, level_columns)
+                if group_id > 0:
+                    structured_seed_groups[level_id] = group_id
     if STRATEGY_GROUP_COLUMN in level_header:
         level_columns[STRATEGY_GROUP_COLUMN] = level_header.index(
             STRATEGY_GROUP_COLUMN
@@ -1370,6 +1453,16 @@ def build_parameter_recommendations(
         if str(raw[level_columns["TemplateId"]]).strip()
     }
 
+    scoped_level_ids = {
+        str(raw[list_columns["LevelId"]]).strip()
+        for raw in list_rows
+        if str(raw[list_columns["LevelIndex"]]).strip().isdigit()
+        and level_start <= int(str(raw[list_columns["LevelIndex"]]).strip()) <= level_end
+    }
+    online_template_ids = sorted({
+        str(raw[level_columns["TemplateId"]]).strip()
+        for raw in level_rows if str(raw[level_columns["LevelId"]]).strip() in scoped_level_ids
+    })
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     for manifest in manifests:
@@ -1430,7 +1523,8 @@ def build_parameter_recommendations(
                 if STRATEGY_GROUP_COLUMN in level_columns
                 else ""
             )
-            key = (*before, str(random_seed_group_id), source_strategy_group_id)
+            key = (*before, str(random_seed_group_id), source_strategy_group_id,
+                   level_id if split_by_level_id else "")
             group = grouped.setdefault(
                 key,
                 {
@@ -1584,6 +1678,9 @@ def build_parameter_recommendations(
         "level_range_filter_applied": filter_by_level_range,
         "strategy": {"id": strategy, **STRATEGIES[strategy]},
         "rows": rows,
+        "structured_seed_groups": structured_seed_groups,
+        "config_template_ids": sorted(available_source_template_ids),
+        "online_template_ids": online_template_ids,
         "warnings": warnings,
         "source_tables": {
             "config_level": level_source,

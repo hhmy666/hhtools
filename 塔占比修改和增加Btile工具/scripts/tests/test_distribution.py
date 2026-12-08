@@ -120,7 +120,7 @@ class AllocationTests(unittest.TestCase):
         doc.tiles[-1].y = 4
         inspected = inspect_template(doc)
         self.assertFalse(inspected.symmetry)
-        result = plan_tower_distribution(doc, inspected, DistributionOptions())
+        result = plan_tower_distribution(doc, inspected, DistributionOptions(replenish_type="B"))
         self.assertTrue(result.ok, result)
         # (2,2,3) has the same shape score but would yield A=23/B=7.
         # Keeping the residue branch (2,3,2) yields A=24/B=6 at the same cap.
@@ -131,7 +131,7 @@ class AllocationTests(unittest.TestCase):
         from scripts.tower_reducer.placement import SearchBudget
         doc = source(["AAABBB"], extra_a=12)
         candidates = list(iter_tower_distributions(doc, inspect_template(doc),
-                                                   DistributionOptions(), SearchBudget(100)))
+                                                   DistributionOptions(replenish_type="B"), SearchBudget(100)))
         self.assertEqual({p.retained_counts for p in candidates}, {(0,), (3,), (4,)})
         self.assertEqual(len(candidates), 3)
         self.assertEqual({p.final_counts for p in candidates}, {(12, 6), (15, 3)})
@@ -164,7 +164,7 @@ class AllocationTests(unittest.TestCase):
         inspected = inspect_template(doc)
         self.assertFalse(inspected.symmetry)
         self.assertTrue(inspected.can_optimize)
-        automatic = plan_tower_distribution(doc, inspected, DistributionOptions())
+        automatic = plan_tower_distribution(doc, inspected, DistributionOptions(replenish_type="B"))
         self.assertTrue(automatic.ok, automatic)
         self.assertEqual(automatic.retained_counts, (3, 2))
         manual = plan_tower_distribution(doc, inspected,
@@ -205,7 +205,7 @@ class AllocationTests(unittest.TestCase):
     def test_manual_mixed_suffix_still_requires_valid_final_populations(self):
         doc = source(["BAAA", "ABBB"], extra_a=5, extra_b=5)
         result = plan_tower_distribution(doc, inspect_template(doc),
-                                         DistributionOptions(ratio=.25, retained_counts=(2, 2)))
+                                         DistributionOptions(ratio=.25, retained_counts=(2, 2), replenish_type="A"))
         self.assertIsInstance(result, DistributionFailure)
         self.assertEqual(result.code, "final_type_counts_not_multiple_of_three")
         self.assertEqual(dict(result.evidence)["final_counts"], (11, 7))
@@ -216,17 +216,17 @@ class AllocationTests(unittest.TestCase):
         doc = source(["AAA", "BBB"], extra_a=9, extra_b=6)
         doc.tiles[-1].x = 13
         result = plan_tower_distribution(doc, inspect_template(doc),
-                                         DistributionOptions(retained_counts=(2, 2)))
+                                         DistributionOptions(replenish_type="B", retained_counts=(2, 2)))
         self.assertIsInstance(result, DistributionFailure)
         self.assertEqual(result.code, "final_type_counts_not_multiple_of_three")
         self.assertNotIn("可尝试合法保留数量", " ".join(result.recommendations))
         valid = plan_tower_distribution(doc, inspect_template(doc),
-                                        DistributionOptions(retained_counts=(3, 2)))
+                                        DistributionOptions(replenish_type="B", retained_counts=(3, 2)))
         self.assertTrue(valid.ok, valid)
 
     def test_less_than_max_ratio_recolors_suffix_without_raising_ceiling(self):
         doc = source(["BBBAAA"], extra_a=3, extra_b=6)
-        result = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions(ratio=.20))
+        result = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions(ratio=.20, replenish_type="A"))
         self.assertTrue(result.ok, result)
         self.assertEqual(result.retained_counts, (0,))
         self.assertEqual(result.cap, 2)
@@ -235,7 +235,7 @@ class AllocationTests(unittest.TestCase):
 
     def test_max_ratio_allows_replenishing_minority_from_majority_suffix(self):
         doc = source(["BBBAAA"], extra_b=6)
-        result = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions())
+        result = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions(replenish_type="A"))
         self.assertTrue(result.ok, result)
         self.assertEqual(result.retained_counts, (0,))
         self.assertEqual(result.removed_counts, (3, 3))
@@ -257,7 +257,7 @@ class AllocationTests(unittest.TestCase):
 class MoveTypeTests(unittest.TestCase):
     def test_minority_replenishment_accepts_mixed_source_suffixes(self):
         doc = source(["AAABBB"], extra_a=6)
-        result = select_move_type(doc, inspect_template(doc), (0,))
+        result = select_move_type(doc, inspect_template(doc), (0,), replenish_type="B")
         self.assertTrue(result.ok, result)
         self.assertEqual(result.tile_type, "B")
         self.assertEqual(result.moved_tile_indices, (0, 1, 2, 3, 4, 5))
@@ -266,7 +266,7 @@ class MoveTypeTests(unittest.TestCase):
         doc = source(["AAA", "BBB"], extra_a=9, extra_b=6)
         doc.tiles[-1].x = 13
         result = plan_tower_distribution(doc, inspect_template(doc),
-                                         DistributionOptions(retained_counts=(2, 2)))
+                                         DistributionOptions(retained_counts=(2, 2), replenish_type="B"))
         self.assertFalse(result.ok, result)
         self.assertEqual(result.code, "final_type_counts_not_multiple_of_three")
         evidence = dict(result.evidence)
@@ -274,9 +274,9 @@ class MoveTypeTests(unittest.TestCase):
         self.assertEqual(evidence["removed_counts"], (1, 1))
         self.assertEqual(evidence["final_counts"], (11, 10))
 
-    def test_automatic_counts_avoid_invalid_final_type_residues(self):
+    def test_automatic_retention_avoids_invalid_residues_for_explicit_fill(self):
         doc = source(["BBBAAA"], extra_b=6)
-        result = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions())
+        result = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions(replenish_type="A"))
         self.assertTrue(result.ok, result)
         self.assertEqual(result.retained_counts, (0,))
         self.assertEqual(result.move_type, "A")
@@ -302,7 +302,7 @@ class MoveTypeTests(unittest.TestCase):
                 self.assertEqual(result.tile_type, kind)
                 self.assertEqual(len(result.moved_tile_indices), 3)
 
-    def test_ab_chooses_less_common_type_even_if_other_type_is_feasible(self):
+    def test_automatic_keeps_homogeneous_suffix_of_a_mixed_template(self):
         doc = source(["AAABBB"], extra_a=6)
         result = select_move_type(doc, inspect_template(doc), (3,))
         self.assertTrue(result.ok, result)
@@ -314,14 +314,14 @@ class MoveTypeTests(unittest.TestCase):
         both = source(["AAA", "BBB"])
         self.assertEqual(select_move_type(both, inspect_template(both), (0, 3)).tile_type, "A")
 
-    def test_less_common_type_replenishment_rejects_nondivisible_final_counts(self):
+    def test_automatic_replenishment_corrects_only_the_required_minority(self):
         doc = source(["BBBAAA"], extra_b=6)
         result = select_move_type(doc, inspect_template(doc), (2,))
-        self.assertIsInstance(result, DistributionFailure)
-        self.assertEqual(result.code, "final_type_counts_not_multiple_of_three")
-        self.assertEqual(dict(result.evidence)["final_counts"], (4, 8))
-        self.assertTrue(result.evidence)
-        self.assertTrue(result.recommendations)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.replenishment_ids, (-11, -10, -10, -10))
+        plan = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions(ratio=0))
+        self.assertEqual(plan.retained_counts, (0,))
+        self.assertEqual(plan.final_counts, (6, 6))
 
     def test_selection_preserves_tile_ids_and_exact_top_indices(self):
         doc = source(["AAABBB"])

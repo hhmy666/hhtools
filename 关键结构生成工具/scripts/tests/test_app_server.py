@@ -47,6 +47,118 @@ from tests.test_ui_service import _chain_source, _generated  # noqa: E402
 
 
 class AppStateTests(unittest.TestCase):
+    def test_calibration_poll_does_not_hold_shared_lock_while_copying_result(self):
+        from app import ConsumptionCalibrationRecord
+        with tempfile.TemporaryDirectory() as temporary:
+            profiles = ProfileService(Path(temporary) / "settings.json")
+            profiles.initialize(Path(temporary) / "tool")
+            state = AppState(profiles)
+            record = ConsumptionCalibrationRecord("job", "request", "now", time.monotonic(), {})
+            record.completed_rows = [{"history_level_id": "level", "duplicates": [{"value": 10}]}]
+            state.consumption_calibration_jobs["job"] = record
+            entered, release = threading.Event(), threading.Event()
+            real_copy = copy.deepcopy
+            def blocked_copy(value, *args, **kwargs):
+                entered.set()
+                release.wait(2)
+                return real_copy(value, *args, **kwargs)
+            with patch("app.copy.deepcopy", side_effect=blocked_copy):
+                thread = threading.Thread(target=lambda: state.consumption_calibration_job("job"))
+                thread.start()
+                try:
+                    self.assertTrue(entered.wait(1))
+                    acquired = state.lock.acquire(timeout=0.1)
+                    if acquired:
+                        state.lock.release()
+                    self.assertTrue(acquired, "Polling blocked simulation progress/stop on the shared lock")
+                finally:
+                    release.set()
+                    thread.join(2)
+            snapshot = state.consumption_calibration_job("job")
+            snapshot["partial_result"]["rows"][0]["duplicates"][0]["value"] = 20
+            self.assertEqual(record.completed_rows[0]["duplicates"][0]["value"], 10)
+
+    def test_cancel_calibration_stops_calculation_and_preserves_completed_rows(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profiles = ProfileService(Path(temporary) / "settings.json")
+            profiles.initialize(Path(temporary) / "tool")
+            state = AppState(profiles)
+            state.parameter_selections["stop"] = {"manifests": [{"output_template_id": "output"}]}
+            body = {"selection_id": "stop", "history_file": {
+                "name": "history.csv", "data_base64": base64.b64encode(b"history").decode("ascii")}}
+            entered, release = threading.Event(), threading.Event()
+            row = {"output_template_id": "output", "history_level_id": "completed-level", "duplicates": []}
+
+            def calculate(profile, manifests, **kwargs):
+                kwargs["result_callback"]({"row": row, "metadata": {"config_set_id": "csv"}})
+                entered.set()
+                while not release.wait(0.01):
+                    kwargs["cancellation"].check()
+                raise RuntimeError("calculation was not cancelled")
+
+            with patch("app.build_consumption_calibration", side_effect=calculate):
+                try:
+                    job = state.create_consumption_calibration_job(body)["job_id"]
+                    self.assertTrue(entered.wait(5))
+                    stopped = state.cancel_consumption_calibration(job)
+                    self.assertIn(stopped["status"], {"cancelling", "cancelled"})
+                    for _ in range(100):
+                        snapshot = state.consumption_calibration_job(job)
+                        if snapshot["status"] == "cancelled":
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(snapshot["status"], "cancelled")
+                    self.assertIsNone(snapshot["error"])
+                    self.assertEqual(snapshot["result"]["rows"][0]["history_level_id"], "completed-level")
+                    self.assertIn("calibration_context_id", snapshot["result"]["rows"][0])
+                    self.assertTrue(snapshot["result"]["cancelled"])
+                    self.assertEqual(state.cancel_consumption_calibration(job)["status"], "cancelled")
+                finally:
+                    release.set()
+
+    def test_calibration_publishes_completed_rows_incrementally_and_retains_them_on_failure(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as temporary:
+                profiles = ProfileService(Path(temporary) / "settings.json")
+                profiles.initialize(Path(temporary) / "tool")
+                state = AppState(profiles)
+                state.parameter_selections["stream"] = {"manifests": [{"output_template_id": "output"}]}
+                body = {"selection_id": "stream", "history_file": {
+                    "name": "history.csv", "data_base64": base64.b64encode(b"history").decode("ascii"),
+                }}
+                entered, release = threading.Event(), threading.Event()
+                row = {"output_template_id": "output", "history_level_id": "level1", "duplicates": []}
+
+                def calculate(profile, manifests, **kwargs):
+                    kwargs["result_callback"]({"row": row, "metadata": {"player_trials": 100}})
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test timeout")
+                    if fail:
+                        raise ValueError("second level failed")
+                    return {"rows": [row]}
+
+                with patch("app.build_consumption_calibration", side_effect=calculate):
+                    try:
+                        job = state.create_consumption_calibration_job(body)["job_id"]
+                        self.assertTrue(entered.wait(5))
+                        snapshot = state.consumption_calibration_job(job)
+                        self.assertEqual(snapshot["status"], "running")
+                        self.assertEqual(snapshot["partial_result"]["rows"], [row])
+                        self.assertEqual(snapshot["completed_row_count"], 1)
+                        snapshot["partial_result"]["rows"][0]["output_template_id"] = "mutated"
+                        self.assertEqual(state.consumption_calibration_job(job)["partial_result"]["rows"], [row])
+                        self.assertEqual(state.consumption_calibration_job(job, after_row=1)["partial_result"]["rows"], [])
+                    finally:
+                        release.set()
+                    for _ in range(100):
+                        finished = state.consumption_calibration_job(job)
+                        if finished["status"] in {"completed", "failed"}:
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(finished["status"], "failed" if fail else "completed")
+                    self.assertEqual(finished["partial_result"]["rows"], [row])
+
     def test_derived_job_budget_resume_uses_its_own_candidates_not_parent_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:
             service = ProfileService(Path(temporary) / "settings.json")
@@ -155,7 +267,11 @@ class AppStateTests(unittest.TestCase):
             preview = getattr(state, "match_consumption_templates", None)
             self.assertTrue(callable(preview), "Match uploaded CSV before starting a long job")
             history = b"level_template_id,level_dup,level_dup_para_id,\xe8\xbf\x9b\xe5\x85\xa5\xe4\xba\xba\xe6\x95\xb0,\xe4\xba\xba\xe5\x9d\x87\xe6\xb6\x88\xe8\x80\x97\nhr0008,7|0|100|4,1,100,500\n"
-            result = preview({"selection_id":"names", "history_file":{"name":"history.csv", "data_base64":base64.b64encode(history).decode("ascii")}})
+            with patch("app.discover_config_sets", return_value=[{"id": "csv"}]), \
+                 patch("app.build_parameter_recommendations", return_value={
+                     "online_template_ids": ["hr0008"], "config_template_ids": ["hr0008"],
+                 }):
+                result = preview({"selection_id":"names", "history_file":{"name":"history.csv", "data_base64":base64.b64encode(history).decode("ascii")}})
             self.assertEqual(result["items"][0]["matched_template_id"], "hr0008")
             with self.assertRaisesRegex(InputValidationError, "失效"):
                 preview({"selection_id":"missing", "history_file":{"name":"history.csv", "data_base64":"eA=="}})
@@ -228,8 +344,15 @@ class AppStateTests(unittest.TestCase):
                 "history_file": {"name": "history.csv", "data_base64": "eA=="},
             }
 
+            confirmation_waits = []
+
             def simulate(_profile, _manifests, *, confirm_seed_fallback, **_kwargs):
-                confirm_seed_fallback("output", 2, "online_source_geometry_incompatible: 几何不一致")
+                record = next(item for item in state.consumption_calibration_jobs.values() if item.status == "running")
+                with patch.object(record.fallback_decided, "wait", wraps=record.fallback_decided.wait) as wait:
+                    try:
+                        confirm_seed_fallback("output", 2, "online_source_geometry_incompatible: 几何不一致")
+                    finally:
+                        confirmation_waits.append(wait.call_args)
                 confirm_seed_fallback("output", 3, "online_source_geometry_incompatible: 几何不一致")
                 return {"rows": []}
 
@@ -254,6 +377,7 @@ class AppStateTests(unittest.TestCase):
                             state.decide_calibration_fallback(job_id, proceed)
                             finished = wait_for_status(job_id, outcome)
                             self.assertEqual(finished["result"] is not None, proceed)
+                            self.assertEqual(tuple(confirmation_waits[-1]), ((), {}))
                         finally:
                             state.decide_calibration_fallback(job_id, False)
 
@@ -3174,7 +3298,10 @@ class AppServerTests(unittest.TestCase):
         body = {"selection_id":"preview", "history_file":{"name":"history.csv", "data_base64":base64.b64encode(history).decode("ascii")}}
         for prefix, status in [("", "matched"), ("wrong", "mismatch")]:
             request = urllib.request.Request(f"{self.base}/api/v1/parameters/match-consumption-templates", method="POST", data=json.dumps({**body,"template_name_prefix":prefix}).encode("utf-8"), headers={"Content-Type":"application/json","X-CSRF-Token":self.state.csrf_token})
-            with urllib.request.urlopen(request) as response:
+            with patch("app.discover_config_sets", return_value=[{"id": "csv"}]), \
+                 patch("app.build_parameter_recommendations", return_value={
+                     "online_template_ids": ["hr0008"], "config_template_ids": ["hr0008"],
+                 }), urllib.request.urlopen(request) as response:
                 result = json.load(response)
             self.assertEqual(result["items"][0]["status"], status)
             self.assertEqual(result["matched_count"], 1 if not prefix else 0)
@@ -3212,6 +3339,31 @@ class AppServerTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["claim_level"], "directional_beta")
         mocked.assert_called_once_with(body)
+
+    def test_http_calibration_level_preview_forwards_range_and_pinned_choices(self) -> None:
+        self.state.parameter_selections["params_preview"] = {"manifests": []}
+        choices = {'["online250",1]': "12|3|100|4"}
+        body = {
+            "selection_id": "params_preview", "config_set_id": "csv",
+            "level_start": 200, "level_end": 600,
+            "history_parameter_choices": choices,
+            "history_file": {"name": "history.csv", "data_base64": "eA=="},
+        }
+        with patch("app.preview_consumption_levels", return_value={
+            "items": [], "conflicts": [], "parameter_choices": choices,
+        }) as preview, patch("app.build_consumption_calibration") as simulate:
+            request = urllib.request.Request(
+                f"{self.base}/api/v1/parameters/preview-consumption-levels",
+                method="POST", data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-CSRF-Token": self.state.csrf_token},
+            )
+            with urllib.request.urlopen(request) as response:
+                payload = json.load(response)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(preview.call_args.kwargs["level_start"], 200)
+        self.assertEqual(preview.call_args.kwargs["level_end"], 600)
+        self.assertEqual(preview.call_args.kwargs["history_parameter_choices"], choices)
+        simulate.assert_not_called()
 
     def test_http_consumption_calibration_job_routes_return_pollable_failure(self) -> None:
         self.state.parameter_selections["params_http_async"] = {"manifests": []}
@@ -3253,6 +3405,37 @@ class AppServerTests(unittest.TestCase):
         self.assertEqual(failed["status"], "failed")
         self.assertIsNone(failed["result"])
         self.assertEqual(failed["error"]["message"], "历史副本数据缺少必填列")
+
+    def test_http_calibration_stream_offset_returns_only_new_completed_levels(self):
+        from app import ConsumptionCalibrationRecord
+        record = ConsumptionCalibrationRecord("stream", "request", "now", time.monotonic(), {})
+        record.completed_rows = [{"history_level_id": "first"}, {"history_level_id": "second"}]
+        self.state.consumption_calibration_jobs["stream"] = record
+        url = f"{self.base}/api/v1/parameters/consumption-calibration-jobs/stream"
+        with urllib.request.urlopen(f"{url}?after_row=1") as response:
+            result = json.load(response)
+        self.assertEqual(result["completed_row_count"], 2)
+        self.assertEqual(result["partial_result"]["rows"], [{"history_level_id": "second"}])
+        with self.assertRaises(urllib.error.HTTPError) as invalid:
+            urllib.request.urlopen(f"{url}?after_row=-1")
+        self.assertEqual(invalid.exception.code, 400)
+
+    def test_http_cancel_calibration_signals_only_the_requested_job(self):
+        from app import ConsumptionCalibrationRecord
+        record = ConsumptionCalibrationRecord("stop", "request", "now", time.monotonic(), {}, status="running")
+        other = ConsumptionCalibrationRecord("other", "other", "now", time.monotonic(), {}, status="running")
+        record.completed_rows = [{"history_level_id": "completed"}]
+        self.state.consumption_calibration_jobs.update(stop=record, other=other)
+        request = urllib.request.Request(
+            f"{self.base}/api/v1/parameters/consumption-calibration-jobs/stop/cancel",
+            method="POST", data=b"{}", headers={"Content-Type": "application/json", "X-CSRF-Token": self.state.csrf_token})
+        with urllib.request.urlopen(request) as response:
+            stopped = json.load(response)
+        self.assertEqual(stopped["status"], "cancelling")
+        self.assertEqual(stopped["partial_result"]["rows"], [{"history_level_id": "completed"}])
+        self.assertTrue(record.cancellation.requested.is_set())
+        self.assertFalse(other.cancellation.requested.is_set())
+        self.assertEqual(other.status, "running")
 
 
 if __name__ == "__main__":

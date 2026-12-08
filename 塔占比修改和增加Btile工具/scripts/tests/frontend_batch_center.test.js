@@ -15,8 +15,8 @@ test('button is immediately left of rerun, shared styling and accessible progres
  assert.match(html,/id="batch-center-status" role="status" aria-live="polite"/);
  assert.match(html,/<progress id="batch-center-progress" max="100" value="0" aria-label="批量居中新模板进度"/);
 });
-test('centers all verified outputs ignoring selection, preserves scroll and continues individual failures',async()=>{
- const s=setup(async url=>{if(url.endsWith('/b'))throw new Error('产物已变化');return {centered:true};});
+test('centers selected verified outputs, preserves scroll and continues individual failures',async()=>{
+ const s=setup(async url=>{if(url.endsWith('/b'))throw new Error('产物已变化');return {centered:true};});s.state.resultSelection=['a','b'];
  await s.ctx.centerAllTemplates();
  assert.deepEqual(s.calls.map(c=>c[0]),['/api/jobs/job1/center/a','/api/jobs/job1/center/b']);
  assert.equal(s.calls[1][1].json.artifact_id,'bb');
@@ -25,7 +25,7 @@ test('centers all verified outputs ignoring selection, preserves scroll and cont
  assert.equal(s.scrolls[0].top,420);assert.equal(s.table.scrollLeft,75);assert.equal(s.state.batchCenter,null);
 });
 test('already centered results skip honestly and prevent double submission',async()=>{
- let finish;const s=setup(()=>new Promise(resolve=>{finish=resolve;}));
+ let finish;const s=setup(()=>new Promise(resolve=>{finish=resolve;}));s.state.resultSelection=['a','b'];
  const run=s.ctx.centerAllTemplates();await s.ctx.centerAllTemplates();assert.equal(s.calls.length,1);
  finish({centered:false,skipped:true});await new Promise(resolve=>setImmediate(resolve));
  assert.equal(s.calls.length,2);finish({centered:false,skipped:true});await run;
@@ -44,7 +44,7 @@ test('controls disable for active jobs, missing outputs, drafts and batch work',
  }
 });
 test('visible progress tracks requests and finishes only after result refresh',async()=>{
- let finish,refresh;const s=setup(()=>new Promise(resolve=>{finish=resolve;}));
+ let finish,refresh;const s=setup(()=>new Promise(resolve=>{finish=resolve;}));s.state.resultSelection=['a','b'];
  s.ctx.loadJob=()=>new Promise(resolve=>{refresh=resolve;});
  const run=s.ctx.centerAllTemplates();
  assert.equal(s.node('batch-center-progress-panel').hidden,false);
@@ -60,4 +60,16 @@ test('visible progress tracks requests and finishes only after result refresh',a
  assert.equal(s.node('batch-center-progress').value,100);
  assert.equal(s.node('batch-center-progress-value').textContent,'100%');
  assert.equal(s.node('batch-center-progress-title').textContent,'居中完成');
+});
+
+test('selection limits centering and an empty selection does nothing',async()=>{
+ const s=setup();await s.ctx.centerAllTemplates();assert.equal(s.calls.length,1);assert.match(s.calls[0][0],/center\/a$/);
+ s.state.resultSelection=[];await s.ctx.centerAllTemplates();assert.equal(s.calls.length,1);s.ctx.updateBatchCenterControls();assert.equal(s.node('batch-center-button').disabled,true);
+});
+
+test('centering cannot race a rerun submission or a newer accepted attempt',()=>{
+ const s=setup();s.state.rerunSubmissions=new Set(['job1:a']);s.ctx.updateBatchCenterControls();assert.equal(s.node('batch-center-button').disabled,true);
+ s.state.rerunSubmissions.clear();s.state.currentJob.templates[0].attemptId=1;
+ s.state.rerunProgress={jobId:'job1',targets:new Map([['a',{attempt:2}]])};
+ s.ctx.updateBatchCenterControls();assert.equal(s.node('batch-center-button').disabled,true);
 });

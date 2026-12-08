@@ -191,7 +191,7 @@ class ConsumptionTransferEstimationTests(unittest.TestCase):
         self.assertEqual(serialized["recommendation"]["status"], "transfer_estimate_close")
         self.assertFalse(serialized["recommendation"]["empirically_validated_for_scope"])
 
-    def test_processed_parameters_are_prediction_and_board_anchor_not_observed(self):
+    def test_exact_online_parameters_are_prediction_and_board_anchor(self):
         level = _level()
         manifest = {**_manifest(), "source_template_id": "lessThr0010",
                     "output_template_id": "aipuzzlelessThr0010s5", "source_sha256": level.sha256}
@@ -207,7 +207,7 @@ class ConsumptionTransferEstimationTests(unittest.TestCase):
             return {"rows": [{"status": "ready", "source_template_id": source,
                               "config_source_template_id": source,
                               "output_template_id": manifest["output_template_id"],
-                              "level_ids": [], "online_positions": [334],
+                              "level_ids": ["online334"], "online_positions": [334],
                               "before_dup": ["9|1|100|9" if processed else "12|1|100|6"] * 10,
                               "recommended_dup": ["9|1|100|5" if processed else "12|1|100|4"] * 10,
                               "strategy_group_id": "1003", "random_seed_group_id": 0}],
@@ -232,19 +232,17 @@ class ConsumptionTransferEstimationTests(unittest.TestCase):
                 auto_first_duplicate_max=True)
         first = result["rows"][0]["duplicates"][0]
         self.assertEqual(first["original_dup"], "12|1|100|6")
-        self.assertEqual(first["recommended_dup"], "9|1|100|9")
-        self.assertEqual(first["consumption_anchor"]["kind"], "processed_source_assumed_equal_online")
-        self.assertFalse(first["consumption_anchor"]["observed"])
-        self.assertEqual(first["consumption_anchor"]["source_dup"], "9|1|100|9")
-        self.assertTrue(all((p.a, p.seed, p.b) == (9, "1", 9) for p in calls))
+        self.assertEqual(first["recommended_dup"], "12|1|100|6")
+        self.assertEqual(first["consumption_anchor"]["source_dup"], "12|1|100|6")
+        self.assertTrue(all((p.a, p.seed, p.b) == (12, "1", 6) for p in calls))
         self.assertEqual((candidate_calls[0].a, candidate_calls[0].seed, candidate_calls[0].b),
-                         (9, "1", 9))
+                         (12, "1", 6))
         self.assertEqual(first["search_evidence"]["enumeration_policy"],
                          "source_parameters_then_decrements")
         automatic_first = automatic["rows"][0]["duplicates"][0]
-        self.assertEqual(automatic["rows"][0]["first_duplicate_adjustment"]["automatic_bounds"]["a_max"], 6)
-        self.assertLessEqual(int(automatic_first["recommended_dup"].split('|')[0]), 6)
-        self.assertEqual(automatic_first["search_evidence"]["parameter_bounds"]["a"], [4, 6])
+        self.assertEqual(automatic["rows"][0]["first_duplicate_adjustment"]["automatic_bounds"]["a_max"], 9)
+        self.assertLessEqual(int(automatic_first["recommended_dup"].split('|')[0]), 9)
+        self.assertEqual(automatic_first["search_evidence"]["parameter_bounds"]["a"], [4, 9])
         self.assertFalse(result["auto_first_duplicate_max"])
         self.assertTrue(automatic["auto_first_duplicate_max"])
 

@@ -150,7 +150,7 @@ def parse_entries(text: str, upload_ids: Iterable[str] = ()) -> list[Entry]:
     return out
 
 
-def resolve_level_ids(entries: list[Entry], config_text: str) -> list[Entry]:
+def resolve_level_groups(entries: list[Entry], config_text: str) -> list[list[Entry]]:
     """Resolve exact LevelId first; template-only inputs keep recommendation semantics."""
     requested = {entry.template_id for entry in entries if not entry.level_id}
     records = list(csv.reader(config_text.splitlines()))
@@ -164,7 +164,7 @@ def resolve_level_ids(entries: list[Entry], config_text: str) -> list[Entry]:
     selected = [row for row in records[header_index + 1:]
                 if len(row) > level_column and row[level_column].strip() in requested]
     if not selected:
-        return entries
+        return [[entry] for entry in entries]
     import io
     output = io.StringIO()
     writer = csv.writer(output)
@@ -177,12 +177,16 @@ def resolve_level_ids(entries: list[Entry], config_text: str) -> list[Entry]:
     for entry in entries:
         matches = by_level.get(entry.template_id) if not entry.level_id else None
         if not matches:
-            result.append(entry)
+            result.append([entry])
         elif entry.parameters is None:
             if any(row.parameters is None for row in matches):
                 raise ValueError(f'{entry.template_id} 在 config_level 中没有有效副本参数，请检查配置。')
-            result.extend(matches)
+            result.append(matches)
         else:
             reference = next((row for row in matches if row.duplicate == entry.duplicate), matches[0])
-            result.append(replace(reference, duplicate=entry.duplicate, parameters=entry.parameters))
+            result.append([replace(reference, duplicate=entry.duplicate, parameters=entry.parameters)])
     return result
+
+
+def resolve_level_ids(entries: list[Entry], config_text: str) -> list[Entry]:
+    return [entry for group in resolve_level_groups(entries, config_text) for entry in group]

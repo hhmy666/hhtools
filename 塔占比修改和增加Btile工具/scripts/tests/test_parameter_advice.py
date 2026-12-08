@@ -93,7 +93,7 @@ class VerifiedParameterAdviceTests(unittest.TestCase):
         doc = source(['BBBAAA'], extra_a=3, extra_b=6)
         # The former homogeneous-type failure is now permitted. This manual
         # suffix instead leaves A8/B7, so divisibility genuinely blocks it.
-        result = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions(.20, (1,)))
+        result = plan_tower_distribution(doc, inspect_template(doc), DistributionOptions(.20, (1,), replenish_type='A'))
         self.assertFalse(result.ok)
         self.assertEqual(result.code, 'final_type_counts_not_multiple_of_three')
         advice = ' '.join(result.recommendations)

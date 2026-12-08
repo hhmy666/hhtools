@@ -56,6 +56,21 @@ def verify_tower_removal_seed(source_bytes, seed_bytes, source_sha256, new_id):
     return VerificationReport({'source_sha256':source_sha256,'manual_recovery':True},(),())
 
 
+def verify_source_clone_seed(source_bytes, seed_bytes, source_sha256, new_id):
+    """Independently certify a rename-only seed, retaining every original record."""
+    from .protobuf_wire import replace_length_delimited
+    if sha256(source_bytes).hexdigest()!=source_sha256:
+        raise ValueError('原模板微调源文件摘要不匹配')
+    source,seed=decode_template(source_bytes),decode_template(seed_bytes)
+    if not isinstance(new_id,str) or not new_id or new_id==source.template_id or seed.template_id!=new_id:
+        raise ValueError('原模板微调模板ID不符合计划')
+    expected=tuple(replace_length_delimited(field,new_id.encode('utf-8')) if i==source.template_id_field_index else field.raw
+                   for i,field in enumerate(source.fields))
+    if expected!=tuple(field.raw for field in seed.fields):
+        raise ValueError('原模板微调种子包含白名单外改动')
+    return VerificationReport({'source_sha256':source_sha256,'source_clone':True},(),())
+
+
 def _positions(tiles):
     return Counter((t.x, t.y, t.z) for t in tiles)
 
@@ -80,7 +95,7 @@ def _layers(tiles):
 
 def _source_origins(source,plan):
     """Independent occurrence lineage, with no call to a generator/rewriter."""
-    from .manual_edit import ManualEditPlan,TowerRemovalPlan
+    from .manual_edit import ManualEditPlan,TowerRemovalPlan,SourceClonePlan
     from .translation import TranslationPlan
     from .increase import IncreasePlan
     from .ordinary_add import OrdinaryAddPlan
@@ -93,6 +108,8 @@ def _source_origins(source,plan):
     if type(plan) is TowerRemovalPlan:
         anchors={(s.x,s.y) for s in source.stacks}
         return [t.index for t in source.tiles if (t.x,t.y) not in anchors]
+    if type(plan) is SourceClonePlan:
+        return list(range(len(source.tiles)))
     if type(plan) is RewritePlan:
         return list(range(len(source.tiles)))
     if type(plan) is IncreasePlan:
@@ -401,7 +418,8 @@ def verify_output(source_bytes: bytes, output_bytes: bytes, combined_plan, expec
     legacy = distribution.removed_counts is None and distribution.final_counts is None
     wanted_kind = -10 if distribution.move_type == 'A' else -11 if distribution.move_type == 'B' else None
     ids = distribution.replenishment_ids
-    mixed = dopt.replenish_type in ('majority_A', 'majority_B', 'preserve')
+    fill = distribution.move_type if dopt.replenish_type == 'auto' else dopt.replenish_type
+    mixed = fill in ('majority_A', 'majority_B') or dopt.replenish_type == 'preserve'
     if ids is not None:
         if (type(ids) is not tuple or len(ids) != len(moved)
                 or any(type(i) is not int or i not in (-10,-11) for i in ids) or not mixed or legacy):
@@ -455,17 +473,17 @@ def verify_output(source_bytes: bytes, output_bytes: bytes, combined_plan, expec
         error('move_type', '计划补牌类型不合法或与历史搬移类型不符', distribution.move_type, tuple(sorted(kinds)))
     if moved:
         a, b = src_counts[-10], src_counts[-11]
-        preferred = -10 if not b or (a and a < b) else -11 if not a or b < a else None
+        preferred = 'A' if not b or (a and a < b) else 'B' if not a or b < a else None
         if dopt.replenish_type != 'auto' and distribution.move_type != dopt.replenish_type:
             error('replenish_type', '实际补牌类型与用户指定的A/B类型不符', dopt.replenish_type, distribution.move_type)
-        if dopt.replenish_type == 'auto' and preferred is not None and wanted_kind != preferred:
+        if dopt.replenish_type == 'auto' and preferred is not None and fill not in (preferred, 'majority_' + preferred):
             error('move_type_priority', '补牌应使用源模板唯一类型或数量较少的一类', a, b)
         if mixed:
-            if dopt.replenish_type == 'preserve':
+            if fill == 'preserve':
                 if any(wanted_ids[i] != source.tiles[i].tile_id for i in moved):
                     error('preserve_type', '与原搬出牌类型一致模式改变了搬移牌类型')
             else:
-                other = -11 if dopt.replenish_type == 'majority_A' else -10
+                other = -11 if fill == 'majority_A' else -10
                 base = src_counts[other] - removed[1 if other == -11 else 0]
                 if added[other] != (-base) % 3:
                     error('majority_type_count', '以指定类型为主时少数补位应只补足最终三倍数', added[other], (-base)%3)

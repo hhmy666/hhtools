@@ -39,6 +39,7 @@ function fixture({mode = "automatic", customEditor = false, layer = 20, tower = 
   field("tower-mode", mode);
   Object.keys(overrides).forEach((id) => field(`override-ratio-${id}`, overrides[id].ratio * 100, "parameter-override-editor"));
   const towerInput = field("tower-a-0", tower, "advanced-tower-card");
+  towerInput.dataset = {towerFile: "a"};
   let focused = "";
   const form = {};
   const context = {

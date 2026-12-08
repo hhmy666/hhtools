@@ -69,8 +69,13 @@ class ImportSourcePreviewTests(ApiContractCase):
         self.assertEqual(payload['source']['towers'], [])
         self.assertIsNone(payload['output'])
         self.assertEqual(existing[0], 200)
-        for key in ('source', 'output', 'changed_count', 'editor'):
+        for key in ('source', 'changed_count', 'editor'):
             self.assertEqual(payload[key], existing[2][key])
+        self.assertTrue(existing[2]['source_edit'])
+        clone_tiles=existing[2]['output']['tiles']
+        self.assertEqual([tile['source_index'] for tile in clone_tiles], [tile['index'] for tile in payload['source']['tiles']])
+        self.assertEqual([{key:value for key,value in tile.items() if key != 'source_index'} for tile in clone_tiles], payload['source']['tiles'])
+        self.assertIsNone(existing[2]['artifact_id'])
         self.assertEqual(self.runtime_files(), before)
         unchanged = self.request('GET', '/api/jobs/' + result['job_id'])[2]
         self.assertEqual(unchanged['revision'], result['revision'])

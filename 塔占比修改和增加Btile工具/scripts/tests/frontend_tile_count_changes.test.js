@@ -36,6 +36,8 @@ function renderResults(template) {
     TERMINAL_TEMPLATE_STATES: new Set(["verified", "failed", "no_op", "interrupted"]),
   };
   sandbox.runInNewContext(appSource.slice(appSource.indexOf("function renderParameterAdvice("), appSource.indexOf("async function loadJob(")), context);
+  context.state = {pinnedResults:{}};
+  context.reconcileResultRows = (_job, rows) => { node("result-table-body").innerHTML=rows.map(row=>row.markup).join(""); };
   context.renderJobResults(vm.normalizeJob({job_id: "counts", status: "succeeded", templates: [template], artifacts: template.artifacts}));
   return node("result-table-body").innerHTML;
 }

@@ -115,7 +115,7 @@ test("review export does not export copied targets as predictions and preserves 
   download();
   assert.equal(csv.rows[0][csv.headers.indexOf("预期人均消耗_估算")], "");
   assert.equal(csv.rows[0][csv.headers.indexOf("目标偏差比例")], "");
-  assert.equal(csv.rows[0][csv.headers.indexOf("对应CSV模板ID")], "mxd0003");
+  assert.equal(csv.rows[0][csv.headers.indexOf("线上原模板ID")], "mxd0003");
   assert.equal(csv.rows[0][csv.headers.indexOf("加工源首副本上限")], 5);
   assert.equal(csv.rows[0][csv.headers.indexOf("原DupPara")], "12|1|100|6");
   assert.equal(csv.rows[0][csv.headers.indexOf("搜索源参数")], "9|3|100|9");

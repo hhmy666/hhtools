@@ -369,7 +369,7 @@ class ParameterFlow:
             raise ValueError('output ID mismatch')
         from .rewrite import RewritePlan
         plan = _unpack(record['plan'])
-        from .manual_edit import initial_plan, ManualEditPlan, TowerRemovalPlan
+        from .manual_edit import initial_plan, ManualEditPlan, TowerRemovalPlan, SourceClonePlan
         from .translation import TranslationPlan
         cursor=plan;edited=False
         while type(cursor) in (ManualEditPlan,TranslationPlan):
@@ -378,7 +378,7 @@ class ParameterFlow:
         plan = initial_plan(plan)
         operation = 'reduce'
         template_mode = 'reduce'
-        if type(plan) not in (RewritePlan,TowerRemovalPlan):
+        if type(plan) not in (RewritePlan,TowerRemovalPlan,SourceClonePlan):
             from .increase import IncreasePlan
             from .ordinary_add import OrdinaryAddPlan
             if type(plan) not in (IncreasePlan, OrdinaryAddPlan):

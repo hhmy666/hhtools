@@ -29,7 +29,7 @@ from .rewrite import RewritePlan
 from .increase import IncreasePlan, TowerAddition
 from .ordinary_add import OrdinaryAddPlan, OrdinaryAddition
 from .translation import TranslationPlan
-from .manual_edit import ManualEditPlan, ManualTile, TowerRemovalPlan, initial_plan
+from .manual_edit import ManualEditPlan, ManualTile, TowerRemovalPlan, SourceClonePlan, initial_plan
 from .template_reader import decode_template
 from .verification import verify_output
 
@@ -40,8 +40,9 @@ KEY_PATTERN = re.compile(r'tpl-[0-9a-f]{32}\Z')
 ARTIFACT_PATTERN = re.compile(r'art-[0-9a-f]{32}\Z')
 _PLAN_TYPES = {cls.__name__: cls for cls in (RewritePlan, DistributionOptions, DistributionPlan,
               Placement, PlacementOptions, PlacementPlan, LayerCapacity, InspectionIssue,
-              IncreasePlan, TowerAddition, OrdinaryAddPlan, OrdinaryAddition, TranslationPlan, ManualEditPlan, ManualTile, TowerRemovalPlan)}
+              IncreasePlan, TowerAddition, OrdinaryAddPlan, OrdinaryAddition, TranslationPlan, ManualEditPlan, ManualTile, TowerRemovalPlan, SourceClonePlan)}
 _ROOT_LOCKS = {}
+_JOB_LOCKS = {}
 _ROOT_LOCKS_GUARD = threading.Lock()
 VERIFIED_STATES = frozenset(('verified', 'exported', 'succeeded'))
 
@@ -489,7 +490,8 @@ class AnalysisJob:
         self.repository = repository
         self.job_id = state['job_id']
         self._state = state
-        self.lock = repository.lock
+        with _ROOT_LOCKS_GUARD:
+            self.lock = _JOB_LOCKS.setdefault((repository._identity, self.job_id), threading.RLock())
 
     @property
     def directory(self):
@@ -573,8 +575,14 @@ class AnalysisJob:
                 row['naming'] = audit_json(naming)
             self._save(state)
 
-    def read_source(self, key):
-        return self._checked_source(key, self._row(key))
+    def read_source(self, key, *, snapshot=None):
+        """Check source bytes against the current row or an already validated job snapshot."""
+        if snapshot is None:
+            with self.lock:
+                row = deepcopy(self._row(key))
+        else:
+            row = snapshot['templates'][key]
+        return self._checked_source(key, row)
 
     def _checked_source(self, key, row):
         raw = read_regular(self.directory/'templates'/key/'source.bytes')
@@ -611,58 +619,70 @@ class AnalysisJob:
             return artifact
 
     def register_output(self, key, output_bytes, plan, new_id, *, undo_previous=None):
-        """Return artifact metadata or None; only this template fails on rejection."""
+        """Verify immutable bytes without blocking unrelated manifest updates.
+
+        Publication compares this template's attempt and predecessor again; a
+        stale computation can never grant a capability to a newer attempt.
+        """
+        from .cancellation import check_cancelled, SearchCancelled
         with self.lock:
-            row = self._row(key)
-            temp = None
-            verification = None
-            try:
-                if undo_previous is not None:
-                    predecessor = (self._state['artifacts'].get(undo_previous)
-                                   or self._state['history_artifacts'].get(undo_previous))
-                    if (not predecessor or predecessor.get('template_key') != key
-                            or predecessor.get('attempt_id') != row['attempt_id']
-                            or predecessor.get('source_sha256') != row['source_sha256']):
-                        raise ValueError('invalid undo predecessor')
-                validate_template_id(new_id, row['source_template_id'])
-                if type(output_bytes) is not bytes or type(plan) not in (RewritePlan, IncreasePlan, OrdinaryAddPlan, TranslationPlan, ManualEditPlan):
-                    raise ValueError('immutable output bytes and typed rewrite plan required')
-                for artifact in self.artifact_records():
-                    if artifact['template_key'] != key and artifact['new_id'].casefold() == new_id.casefold():
-                        raise ValueError('batch output name conflict')
-                source = self.read_source(key)
-                directory = safe_directory(self.directory/'templates'/key/'outputs', create=True)
-                artifact_id = 'art-' + secrets.token_hex(16)
-                destination = directory/(artifact_id+'.bytes')
-                temp = prepare_file(destination, output_bytes, self.repository.file_ops)
-                self.repository.file_ops.checkpoint('registration_readback', temp)
-                reread = read_regular(temp)
-                verification = verify_output(source, reread, plan, new_id)
-                if digest(reread) != digest(output_bytes) or not verification.ok:
-                    raise ValueError('readback verification failed')
-                packed = _pack(plan)
-                # Prove the persisted representation can itself verify after restart.
-                if not verify_output(source, reread, _unpack(packed), new_id).ok:
-                    raise ValueError('persisted plan cannot verify output')
-                temp.set_readonly()
-                def unchanged_output():
-                    checked = read_regular(temp)
-                    if digest(checked) != digest(reread) or not verify_output(self.read_source(key), checked, plan, new_id).ok:
-                        raise ValueError('verified temporary artifact changed before commit')
-                commit_file(temp, destination, self.repository.file_ops, before_replace=unchanged_output)
-                artifact = {'id': artifact_id, 'template_key': key, 'new_id': new_id,
-                            'filename': new_id+'_m.bytes', 'relative_path': str(destination.relative_to(self.directory)),
-                            'sha256': digest(reread), 'size': len(reread), 'verified': True,
-                            'source_sha256': digest(source), 'plan': packed, 'attempt_id': row['attempt_id'],
-                            'undo_previous': undo_previous}
+            row = deepcopy(self._row(key))
+            source = self.read_source(key, snapshot=self._state)
+            if undo_previous is not None:
+                predecessor = (self._state['artifacts'].get(undo_previous)
+                               or self._state['history_artifacts'].get(undo_previous))
+                if (not predecessor or predecessor.get('template_key') != key
+                        or predecessor.get('attempt_id') != row['attempt_id']
+                        or predecessor.get('source_sha256') != row['source_sha256']):
+                    return None
+        temp = None
+        verification = None
+        try:
+            check_cancelled()
+            validate_template_id(new_id, row['source_template_id'])
+            if type(output_bytes) is not bytes or type(plan) not in (RewritePlan, IncreasePlan, OrdinaryAddPlan, TranslationPlan, ManualEditPlan):
+                raise ValueError('immutable output bytes and typed rewrite plan required')
+            directory = safe_directory(self.directory/'templates'/key/'outputs', create=True)
+            artifact_id = 'art-' + secrets.token_hex(16)
+            destination = directory/(artifact_id+'.bytes')
+            temp = prepare_file(destination, output_bytes, self.repository.file_ops)
+            self.repository.file_ops.checkpoint('registration_readback', temp)
+            reread = read_regular(temp)
+            verification = verify_output(source, reread, plan, new_id)
+            if digest(reread) != digest(output_bytes) or not verification.ok:
+                raise ValueError('readback verification failed')
+            packed = _pack(plan)
+            if not verify_output(source, reread, _unpack(packed), new_id).ok:
+                raise ValueError('persisted plan cannot verify output')
+            temp.set_readonly()
+            check_cancelled()
+            def unchanged_output():
+                # Identical immutable bytes retain both independent checks.
+                if (digest(read_regular(temp)) != digest(reread)
+                        or digest(self._checked_source(key, row)) != digest(source)):
+                    raise ValueError('verified temporary artifact changed before commit')
+            commit_file(temp, destination, self.repository.file_ops, before_replace=unchanged_output)
+            artifact = {'id': artifact_id, 'template_key': key, 'new_id': new_id,
+                        'filename': new_id+'_m.bytes', 'relative_path': str(destination.relative_to(self.directory)),
+                        'sha256': digest(reread), 'size': len(reread), 'verified': True,
+                        'source_sha256': digest(source), 'plan': packed, 'attempt_id': row['attempt_id'],
+                        'undo_previous': undo_previous}
+            with self.lock:
                 state = self.snapshot(); current = state['templates'][key]
+                if (current['attempt_id'] != row['attempt_id']
+                        or current['output_artifacts'] != row['output_artifacts']):
+                    return None
+                for other in state['artifacts'].values():
+                    if other['template_key'] != key and other['new_id'].casefold() == new_id.casefold():
+                        raise ValueError('batch output name conflict')
+                check_cancelled()
                 previous_summary = deepcopy(current.get('plan_summary') or {})
                 option_plan = initial_plan(plan)
                 if type(option_plan) is OrdinaryAddPlan:
                     plan_options = {'mode':'ordinary_add', 'ordinary_add':option_plan.options}
                 elif type(option_plan) is IncreasePlan:
                     plan_options = {'mode':'increase', 'increase':option_plan.options}
-                elif type(option_plan) is TowerRemovalPlan:
+                elif type(option_plan) in (TowerRemovalPlan,SourceClonePlan):
                     plan_options = deepcopy(current.get('options') or {})
                 else:
                     plan_options = {'distribution':option_plan.distribution_options,'placement':option_plan.placement_options}
@@ -677,20 +697,26 @@ class AnalysisJob:
                 state['artifacts'][artifact_id] = artifact
                 self._save(state)
                 return deepcopy(artifact)
-            except Exception as exc:
+        except SearchCancelled:
+            raise
+        except Exception as exc:
+            with self.lock:
                 state = self.snapshot(); current = state['templates'][key]
+                if (current['attempt_id'] != row['attempt_id']
+                        or current['output_artifacts'] != row['output_artifacts']):
+                    return None
                 current.update(status='failed', stage='verification', error={'code': 'output_verification_failed',
                                'stage': 'verification', 'message': str(exc), 'recommendations': ['检查生成计划和输出后单独重跑该模板']})
                 current['verification'] = audit_json(verification)
                 self._save(state)
                 return None
-            finally:
-                discard_temp(temp)
+        finally:
+            discard_temp(temp)
 
-    def artifact_records(self):
+    def artifact_records(self, *, snapshot=None):
         """Metadata only. Consumers must call read_artifact before using bytes."""
         with self.lock:
-            state = self.snapshot()
+            state = self.snapshot() if snapshot is None else snapshot
             return tuple(deepcopy(state['artifacts'][artifact_id]) for row in state['templates'].values()
                          if row['status'] in VERIFIED_STATES for artifact_id in row['output_artifacts']
                          if artifact_id in state['artifacts'])
@@ -701,16 +727,19 @@ class AnalysisJob:
     def undo_predecessor(self, current_id):
         """Only resolve the server-recorded direct predecessor of a live capability."""
         with self.lock:
-            self.read_artifact(current_id)
-            current = self._state['artifacts'][current_id]
+            state = self.snapshot()
+            current = state['artifacts'].get(current_id)
+            if current is None:
+                raise KeyError('artifact_not_found')
             previous_id = current.get('undo_previous')
             if previous_id is None:
                 return None
-            raw = self._read_artifact(previous_id, undo_current=current_id)
-            record = self._state['history_artifacts'][previous_id]
-            if type(record.get('plan_summary', {})) is not dict:
-                raise ValueError('invalid undo summary')
-            return deepcopy(record), raw
+        self._read_artifact(current_id, checked_state=state)
+        raw = self._read_artifact(previous_id, undo_current=current_id, checked_state=state)
+        record = state['history_artifacts'][previous_id]
+        if type(record.get('plan_summary', {})) is not dict:
+            raise ValueError('invalid undo summary')
+        return deepcopy(record), raw
 
     def can_undo(self, current_id):
         try:
@@ -754,14 +783,16 @@ class AnalysisJob:
             if (record['id'] != artifact_id or record['relative_path'] != expected_path or record.get('verified') is not True
                     or record['filename'] != record['new_id']+'_m.bytes' or not allowed):
                 raise ValueError('invalid artifact manifest')
-            raw = read_regular(self.directory/expected_path)
-            source = self._checked_source(key, row)
-            if digest(raw) != record['sha256'] or digest(source) != record['source_sha256'] or len(raw) != record['size']:
-                raise ValueError('artifact SHA or size mismatch')
-            report = verify_output(source, raw, _unpack(record['plan']), record['new_id'])
-            if not report.ok:
-                raise ValueError('artifact independent verification failed')
-            return raw
+            record = deepcopy(record)
+            row = deepcopy(row)
+        raw = read_regular(self.directory/expected_path)
+        source = self._checked_source(key, row)
+        if digest(raw) != record['sha256'] or digest(source) != record['source_sha256'] or len(raw) != record['size']:
+            raise ValueError('artifact SHA or size mismatch')
+        report = verify_output(source, raw, _unpack(record['plan']), record['new_id'])
+        if not report.ok:
+            raise ValueError('artifact independent verification failed')
+        return raw
 
     def save_backup(self, raw, metadata):
         directory = safe_directory(self.directory/'backups'/('backup-'+secrets.token_hex(16)), create=True)

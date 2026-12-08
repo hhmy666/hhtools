@@ -12,7 +12,7 @@ from .path_binding import TEMPLATE_SUFFIX, TILE_SUFFIX, validate_binding
 
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parents[2] / "运行数据" / "settings.json"
 _STORED_FIELDS = ("tile_root", "template_root", "tile_confirmed", "template_confirmed",
-                  "export_root", "naming_rule", "increase_naming_rule", "default_sync_targets", "config_root")
+                  "export_root", "naming_rule", "increase_naming_rule", "default_sync_targets", "config_root", "generation_concurrency")
 
 
 @dataclass
@@ -26,6 +26,7 @@ class LocalSettings:
     increase_naming_rule: str = "moreT{原模板ID}"
     default_sync_targets: list = field(default_factory=list)
     config_root: str = ""
+    generation_concurrency: Union[int, str] = 'auto'
     load_error: str = field(default="", init=False, repr=False)
 
     @property
@@ -36,6 +37,9 @@ class LocalSettings:
 
 
 def _validate_fields(settings: LocalSettings) -> None:
+    value = settings.generation_concurrency
+    if value != "auto" and (type(value) is not int or not 1 <= value <= 8):
+        raise ValueError("generation_concurrency must be auto or an integer from 1 to 8")
     targets = settings.default_sync_targets
     if (type(targets) is not list or any(type(t) is not str or t not in ('tile', 'template') for t in targets)
             or len(set(targets)) != len(targets)):

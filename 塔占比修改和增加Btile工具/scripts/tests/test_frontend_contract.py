@@ -326,6 +326,7 @@ class FrontendContractTests(unittest.TestCase):
         source = self.dom.by_id("source-repository")
         self.assertIsNotNone(source)
         self.assertEqual({node.attrs.get("value") for node in source.children}, {"tile", "template"})
+        self.assertEqual([node.attrs.get("value") for node in source.children if "selected" in node.attrs], ["template"])
         entries = card.descendants(lambda node: "data-import-workspace-mode" in node.attrs and "hidden" not in node.attrs)
         self.assertEqual([node.text for node in entries], ["去增加塔", "去减少塔"])
         self.assertEqual([node.attrs.get("data-import-workspace-mode") for node in entries],

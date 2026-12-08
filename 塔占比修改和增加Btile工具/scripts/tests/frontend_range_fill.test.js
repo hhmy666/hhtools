@@ -156,7 +156,7 @@ test("switching template editors preserves each range and fill type; reset clear
   view.context.CSS = {escape: (value) => value};
   view.node("parameter-override-editor").querySelector = () => ({value: ""});
   view.context.state.importedFiles = [{fileId: "a", templateId: "a"}, {fileId: "b", templateId: "b"}];
-  view.load("showBatchEditor", "setOverrideMode");
+  view.load("collectDefaults", "showBatchEditor", "setOverrideMode");
   view.context.setOverrideMode("a", "custom");
   assert.equal(view.context.state.overrides.a.min_ratio, .05);
   assert.equal(view.context.state.overrides.a.replenish_type, "auto");

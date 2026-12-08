@@ -91,12 +91,15 @@ from services.parameter_recommendation_service import (  # noqa: E402
 from services.consumption_calibration_service import (  # noqa: E402
     MAX_HISTORY_BYTES,
     calibrate_consumption_parameters as build_consumption_calibration,
+    preview_consumption_levels,
+    parse_consumption_history,
     match_calibration_templates,
 )
 from services.calibration_config_write_service import (  # noqa: E402
     write_calibration_config,
 )
 from services.desktop_service import open_directory  # noqa: E402
+from services.calibration_control import CalibrationCancellation, CalibrationCancelled  # noqa: E402
 from services.player_consumption_estimate import DEFAULT_PLAYER_TRIALS  # noqa: E402
 from services.profile_service import Profile, ProfileService  # noqa: E402
 from services.selection_service import (  # noqa: E402
@@ -1080,13 +1083,21 @@ class ConsumptionCalibrationRecord:
     completed_at: str | None = None
     completed_monotonic: float | None = None
     result: dict[str, Any] | None = None
+    completed_rows: list[dict[str, Any]] = field(default_factory=list)
+    partial_metadata: dict[str, Any] = field(default_factory=dict)
     error: dict[str, Any] | None = None
     fallback_confirmation: dict[str, Any] | None = None
     fallback_decision: bool | None = None
     fallback_decided: threading.Event = field(default_factory=threading.Event)
+    cancellation: CalibrationCancellation = field(default_factory=CalibrationCancellation)
 
-    def summary(self) -> dict[str, Any]:
-        return copy.deepcopy({
+    def summary(self, *, after_row: int = 0) -> dict[str, Any]:
+        return copy.deepcopy(self.snapshot(after_row=after_row))
+
+    def snapshot(self, *, after_row: int = 0) -> dict[str, Any]:
+        # Published rows/results are immutable. Freeze only the changing outer
+        # containers under the application lock; copy/encode the payload outside.
+        return {
             "job_id": self.job_id,
             "status": self.status,
             "created_at": self.created_at,
@@ -1097,11 +1108,17 @@ class ConsumptionCalibrationRecord:
                 - self.created_monotonic,
                 3,
             ),
-            "progress": self.progress,
+            "progress": dict(self.progress),
             "result": self.result,
+            "completed_row_count": len(self.completed_rows),
+            "partial_result": {
+                **self.partial_metadata,
+                "rows": self.completed_rows[after_row:],
+                "is_partial": True,
+            } if self.completed_rows else None,
             "error": self.error,
             "fallback_confirmation": self.fallback_confirmation,
-        })
+        }
 
 
 class AppState:
@@ -1116,6 +1133,7 @@ class AppState:
         self.parameter_selections: dict[str, dict[str, Any]] = {}
         self.consumption_calibration_jobs: dict[str, ConsumptionCalibrationRecord] = {}
         self.calibration_contexts: dict[str, dict[str, Any]] = {}
+        self.calibration_seed_usage: dict[tuple[str, str, str, int], set[str]] = {}
         self.generation_recommendation_undos: dict[str, dict[str, Any]] = {}
         self.generation_preflight_undos: dict[str, dict[str, Any]] = {}
         self.player_preview_lock = threading.Lock()
@@ -3727,18 +3745,21 @@ class AppState:
             values = payload.get("template_ids")
             if not isinstance(values, list) or not values:
                 raise InputValidationError("请至少输入一个已导出的 aipuzzle 模板 ID")
+            profile = self.profile()
             manifests = [
-                load_export_manifest(self.profile(), str(value).strip()) for value in values
+                load_export_manifest(profile, str(value).strip(), allow_board_comparison=True)
+                for value in values
             ]
         elif source == "files":
             values = payload.get("files")
             if not isinstance(values, list) or not values:
                 raise InputValidationError("请至少上传一个已导出的 _m.bytes")
+            profile = self.profile()
             for raw in values:
                 if not isinstance(raw, Mapping):
                     raise InputValidationError("上传文件项格式错误")
                 name, data = _decode_file(raw)
-                manifests.append(load_uploaded_export_manifest(self.profile(), name, data))
+                manifests.append(load_uploaded_export_manifest(profile, name, data))
         else:
             raise InputValidationError("未知的新模板导入方式")
         selection_id = f"params_{uuid.uuid4().hex}"
@@ -3760,6 +3781,7 @@ class AppState:
                     "output_template_id": item["output_template_id"],
                     "signature": item.get("signature"),
                     "replacement_count": len(item.get("replacements", [])),
+                    "replacement_evidence_source": item.get("replacement_evidence_source", "export_record"),
                 }
                 for item in manifests
             ],
@@ -3836,9 +3858,20 @@ class AppState:
                 )
 
         return self._bind_calibration_context(profile, {
-            **build_consumption_calibration(profile, manifests, **kwargs, confirm_seed_fallback=confirm_fallback),
+            **build_consumption_calibration(profile, manifests, **kwargs, confirm_seed_fallback=confirm_fallback,
+                record_seed_usage=self._calibration_seed_recorder(result_context["selection_id"], exclude_used=kwargs.get("previous_calibration_row") is not None)),
             **result_context,
         })
+
+    def _calibration_seed_recorder(self, selection_id: str, *, exclude_used: bool = False):
+        def record(output_id: str, level_id: str, duplicate: int, seeds: list[str]) -> None:
+            key = (selection_id, output_id, level_id, duplicate)
+            with self.lock:
+                used = self.calibration_seed_usage.setdefault(key, set())
+                if exclude_used and used.intersection(seeds):
+                    raise InputValidationError("另一项重算已使用这些 Seed，原结果已保留，请等待该任务完成后重试。")
+                used.update(seeds)
+        return record
 
     def _bind_calibration_context(
         self, profile: Profile, result: Mapping[str, Any]
@@ -3854,7 +3887,10 @@ class AppState:
             "config_set_id": str(result.get("config_set_id", "")),
         }
         with self.lock:
-            self.calibration_contexts[context_id] = context
+            self.calibration_contexts[context_id] = {
+                **context, "selection_id": result.get("selection_id"),
+                "rows": copy.deepcopy(result.get("rows", [])),
+            }
         return {
             **result,
             "calibration_context": dict(context),
@@ -3874,8 +3910,20 @@ class AppState:
         if not isinstance(history_file, Mapping):
             raise InputValidationError("请上传历史副本数据 CSV")
         _name, data = _decode_csv_upload(history_file)
+        profile, manifests, kwargs, _context = self._prepare_consumption_calibration(payload)
+        sets = discover_config_sets(profile.ulinkconfig_root or "")
+        config_id = kwargs["config_set_id"] or next((item["id"] for item in sets if item["id"] == "csv"), sets[0]["id"])
+        history, _warnings = parse_consumption_history(data)
+        positions = [row.level_index for row in history if row.level_index is not None]
+        catalog = build_parameter_recommendations(
+            profile, [], config_set_id=config_id,
+            level_start=kwargs["level_start"] or (min(positions) if positions else 1),
+            level_end=kwargs["level_end"] or (max(positions) if positions else 2_147_483_647),
+            strategy="fidelity", config_level_data=kwargs["config_level_data"], config_level_filename=kwargs["config_level_filename"],
+        )
         return match_calibration_templates(
             selection["manifests"], history_data=data,
+            available_template_ids=catalog["online_template_ids"] or catalog["config_template_ids"],
             template_name_prefix=payload.get("template_name_prefix", ""),
             template_name_suffix=payload.get("template_name_suffix", ""),
             template_name_prefixes=payload.get("template_name_prefixes"),
@@ -3957,8 +4005,31 @@ class AppState:
             template_name_prefixes=payload.get("template_name_prefixes"),
             template_name_suffixes=payload.get("template_name_suffixes"),
             template_name_overrides=payload.get("template_name_overrides"),
+            history_parameter_choices=payload.get("history_parameter_choices"),
         )
-        return self.profile(), selection["manifests"], kwargs, {
+        profile = self.profile()
+        if kwargs["focus_output_template_id"]:
+            context_id = str(payload.get("recalculation_context_id") or "")
+            with self.lock:
+                context = self.calibration_contexts.get(context_id)
+                root = str(Path(profile.ulinkconfig_root).expanduser().resolve(strict=False)) if profile.ulinkconfig_root else None
+                if (context is None or context.get("selection_id") != selection_id
+                        or context["profile_id"] != profile.profile_id or context["ulinkconfig_root"] != root
+                        or context["config_set_id"] != kwargs["config_set_id"]):
+                    raise InputValidationError("重算来源或配置环境已变化，请重新载入本关草案")
+                previous = next((row for row in context["rows"]
+                    if row["output_template_id"] == kwargs["focus_output_template_id"]
+                    and (row.get("history_level_id") or "") == (kwargs["focus_history_level_id"] or "")), None)
+                if previous is None:
+                    raise InputValidationError("原审阅结果中没有这个关卡，请重新载入草案")
+                kwargs["previous_calibration_row"] = copy.deepcopy(previous)
+                kwargs["used_seed_history"] = {
+                    str(index): sorted(self.calibration_seed_usage.get((selection_id, previous["output_template_id"], previous.get("history_level_id") or "", index), set()))
+                    for index in range(1, 11)
+                }
+            kwargs["focus_duplicate_index"] = payload.get("focus_duplicate_index")
+            kwargs["duplicate_max"] = payload.get("duplicate_max")
+        return profile, selection["manifests"], kwargs, {
             "selection_id": selection_id,
             "source_export_id": selection.get("source_export_id"),
             "source_job_id": selection.get("source_job_id"),
@@ -3987,7 +4058,7 @@ class AppState:
             for existing in self.consumption_calibration_jobs.values():
                 if (
                     existing.request_fingerprint == fingerprint
-                    and existing.status in {"queued", "running", "awaiting_confirmation"}
+                    and existing.status in {"queued", "running", "awaiting_confirmation", "cancelling"}
                 ):
                     return existing.summary()
             job_id = f"calibration_{uuid.uuid4().hex}"
@@ -4005,7 +4076,7 @@ class AppState:
                     "duplicate_index": None,
                     "duplicate_total": 10,
                     "duplicate_completed": 0,
-                    "duplicate_total_all": total * 10,
+                    "duplicate_total_all": total * (1 if kwargs.get("focus_duplicate_index") else 10),
                     "candidate_completed": 0,
                     "candidate_total": 0,
                 },
@@ -4020,12 +4091,15 @@ class AppState:
         ).start()
         return initial
 
-    def consumption_calibration_job(self, job_id: str) -> dict[str, Any]:
+    def consumption_calibration_job(self, job_id: str, *, after_row: int = 0) -> dict[str, Any]:
+        if type(after_row) is not int or after_row < 0:
+            raise InputValidationError("已读取的校准结果数必须是非负整数")
         with self.lock:
             record = self.consumption_calibration_jobs.get(job_id)
             if record is None:
                 raise InputValidationError("校准任务不存在或会话已失效，请重新生成")
-            return record.summary()
+            snapshot = record.snapshot(after_row=after_row)
+        return copy.deepcopy(snapshot)
 
     def decide_calibration_fallback(self, job_id: str, proceed: Any) -> dict[str, Any]:
         if not isinstance(proceed, bool):
@@ -4041,6 +4115,19 @@ class AppState:
                 record.fallback_decided.set()
             return record.summary()
 
+    def cancel_consumption_calibration(self, job_id: str) -> dict[str, Any]:
+        with self.lock:
+            record = self.consumption_calibration_jobs.get(job_id)
+            if record is None:
+                raise InputValidationError("校准任务不存在或会话已失效")
+            if record.status in {"queued", "running", "awaiting_confirmation", "cancelling"}:
+                record.cancellation.cancel()
+                record.status = "cancelling"
+                record.fallback_confirmation = None
+                record.fallback_decided.set()
+                record.progress.update(phase="cancelling", message="正在终止模拟，保留已完成结果…")
+            return record.summary()
+
     def _run_consumption_calibration(
         self,
         job_id: str,
@@ -4051,35 +4138,54 @@ class AppState:
     ) -> None:
         with self.lock:
             record = self.consumption_calibration_jobs[job_id]
-            record.status = "running"
+            if not record.cancellation.requested.is_set():
+                record.status = "running"
             record.started_at = _now()
 
         def progress(value: dict[str, Any]) -> None:
+            record.cancellation.check()
             with self.lock:
                 record.progress.update(value)
 
+        def publish_result(value: dict[str, Any]) -> None:
+            # Each row has already completed all ten duplicates and joint selection.
+            snapshot = copy.deepcopy(value)
+            with self.lock:
+                record.completed_rows.append(snapshot["row"])
+                record.partial_metadata = {**snapshot["metadata"], **result_context}
+
         def confirm_fallback(template_id: str, duplicate_index: int, reason: str) -> None:
+            record.cancellation.check()
             with self.lock:
                 if record.fallback_decision is True:
                     return
                 record.fallback_confirmation = {
                     "template_id": template_id,
+                    "current_template": record.progress.get("current_template") or template_id,
                     "duplicate_index": duplicate_index,
                     "reason": reason,
                 }
                 record.status = "awaiting_confirmation"
-            record.fallback_decided.wait(timeout=300)
+                current_template = record.fallback_confirmation["current_template"]
+            print(f"校准 {job_id} 等待确认，{current_template} · 副本 {duplicate_index} · {reason}", file=sys.stderr, flush=True)
+            record.fallback_decided.wait()
+            record.cancellation.check()
             with self.lock:
                 if record.fallback_decision is not True:
                     record.fallback_confirmation = None
                     raise CalibrationFallbackCancelled()
 
         try:
+            record.cancellation.check()
             result = build_consumption_calibration(
                 profile, manifests, **kwargs, progress_callback=progress,
                 confirm_seed_fallback=confirm_fallback,
+                result_callback=publish_result,
+                record_seed_usage=self._calibration_seed_recorder(result_context["selection_id"], exclude_used=kwargs.get("previous_calibration_row") is not None),
+                cancellation=record.cancellation,
             )
             with self.lock:
+                record.cancellation.check()
                 record.result = self._bind_calibration_context(
                     profile, {**result, **result_context}
                 )
@@ -4092,18 +4198,31 @@ class AppState:
                     "template_completed": record.progress["template_total"],
                     "duplicate_completed": record.progress["duplicate_total_all"],
                 })
-        except CalibrationFallbackCancelled:
+        except (CalibrationFallbackCancelled, CalibrationCancelled):
+            record.cancellation.cancel()
+            record.cancellation.drain()
             with self.lock:
                 record.status = "cancelled"
                 record.fallback_confirmation = None
                 record.completed_at = _now()
                 record.completed_monotonic = time.monotonic()
+                record.progress.update(phase="cancelled", message="模拟已终止，已完成结果已保留")
+                if record.completed_rows:
+                    record.result = self._bind_calibration_context(profile, {
+                        **record.partial_metadata, "rows": record.completed_rows,
+                        "is_partial": False, "cancelled": True,
+                    })
         except Exception as exc:
+            record.cancellation.cancel()
+            record.cancellation.drain()
             with self.lock:
                 record.status = "failed"
                 record.error = _error_payload(exc)
                 record.completed_at = _now()
                 record.completed_monotonic = time.monotonic()
+                current_template = record.progress.get("current_template") or "准备阶段"
+                detail = record.error["message"]
+            print(f"校准 {job_id} 失败，{current_template} · {detail}", file=sys.stderr, flush=True)
 
     def write_consumption_calibration_config(
         self, payload: Mapping[str, Any], *, preview: bool = False,
@@ -4490,9 +4609,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                 job_id = path.removeprefix(
                     "/api/v1/parameters/consumption-calibration-jobs/"
                 ).strip("/")
+                offset = parse_qs(parsed.query).get("after_row", ["0"])[0]
+                if not re.fullmatch(r"[0-9]+", offset):
+                    raise InputValidationError("已读取的校准结果数必须是非负整数")
                 self._send_json({
                     "ok": True,
-                    **self.app.consumption_calibration_job(job_id),
+                    **self.app.consumption_calibration_job(job_id, after_row=int(offset)),
                 })
                 return
             self._send_json(
@@ -4704,8 +4826,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                     }
                 )
                 return
+            if path == "/api/v1/parameters/preview-consumption-levels":
+                profile, manifests, kwargs, _context = self.app._prepare_consumption_calibration(body)
+                self._send_json({"ok": True, **preview_consumption_levels(profile, manifests, **kwargs)})
+                return
             if path == "/api/v1/parameters/match-consumption-templates":
                 self._send_json({"ok": True, **self.app.match_consumption_templates(body)})
+                return
+            if path.startswith("/api/v1/parameters/consumption-calibration-jobs/") and path.endswith("/cancel"):
+                job_id = path.removeprefix("/api/v1/parameters/consumption-calibration-jobs/").removesuffix("/cancel")
+                self._send_json({"ok": True, **self.app.cancel_consumption_calibration(job_id)})
                 return
             if path.startswith("/api/v1/parameters/consumption-calibration-jobs/") and path.endswith("/fallback"):
                 job_id = path.removeprefix("/api/v1/parameters/consumption-calibration-jobs/").removesuffix("/fallback")

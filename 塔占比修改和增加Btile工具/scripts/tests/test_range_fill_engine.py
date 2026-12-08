@@ -51,7 +51,7 @@ class RangeDistributionTests(unittest.TestCase):
 
     def test_divisibility_cannot_silently_reduce_towers_below_minimum(self):
         doc = source(['BBBAAA'], extra_a=3, extra_b=6)
-        result = plan_tower_distribution(doc, inspect_template(doc), range_options(.2, min_ratio=.1))
+        result = plan_tower_distribution(doc, inspect_template(doc), range_options(.2, min_ratio=.1, replenish_type='A'))
         self.assertFalse(result.ok, result)
         self.assertEqual(result.code, 'tower_ratio_range_unattainable')
 

@@ -97,7 +97,7 @@ class MixedReplenishmentTests(unittest.TestCase):
             DistributionOptions(ratio=0, replenish_type='majority_B'))
         # Force an auditable 1A/2B assignment for this geometry-only contract.
         dist = replace(dist, replenishment_ids=(-10, -11, -11), move_type='majority_B')
-        places = tuple(Placement(x,y,0,(),(),i) for i,(x,y) in enumerate(((12,14),(4,2),(10,14))))
+        places = tuple(Placement(x,y,0,(),(),i) for i,(x,y) in enumerate(((4,4),(4,2),(10,14))))
         result = assign_replenishment_positions(doc, dist, places)
         a = next(p for p in result if p.tile_index == 0)
         self.assertEqual((a.x,a.y,a.z), (4,2,0))

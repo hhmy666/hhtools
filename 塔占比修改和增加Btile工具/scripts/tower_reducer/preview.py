@@ -3,6 +3,23 @@ from .template_reader import decode_template
 from .geometry import overlap_area
 
 
+def thumbnail(raw):
+    """Only the real geometry consumed by the shared list renderer."""
+    document = decode_template(raw)
+    stacks = {(s.x, s.y): s.index for s in document.stacks}
+    counts = {}
+    for tile in document.tiles:
+        xy = (tile.x, tile.y)
+        counts[xy] = counts.get(xy, 0) + 1
+    return {'template_id': document.template_id,
+            'tiles': [{'index': t.index, 'x': t.x, 'y': t.y, 'z': t.z,
+                       'tile_id': t.tile_id, 'tower_index': stacks.get((t.x, t.y))}
+                      for t in document.tiles],
+            'towers': [{'index': s.index, 'x': s.x, 'y': s.y,
+                        'direction': s.direction, 'count': counts.get((s.x, s.y), 0)}
+                       for s in document.stacks]}
+
+
 def comparison(source_bytes, output_bytes=None, *, original_z_offset=0, original_xy_offset=(0, 0), output_origins=None, original_quarter_turns=0):
     """Compare actual edits, optionally normalizing verified non-tower numbering.
 

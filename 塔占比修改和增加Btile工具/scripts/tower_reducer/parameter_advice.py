@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 from time import monotonic
 
+from .cancellation import check_cancelled
 from .distribution import DistributionOptions, plan_tower_distribution
 from .inspection import inspect_template
 from .placement import PlacementOptions, SearchBudget, SearchLimit, plan_joint_layout
@@ -26,6 +27,7 @@ class AdviceBudget(SearchBudget):
         self.deadline = monotonic() + seconds
 
     def use(self):
+        check_cancelled()
         if monotonic() >= self.deadline:
             raise SearchLimit('advice time budget exhausted')
         super().use()
@@ -56,6 +58,7 @@ def _layout_candidates(options, needed, strategy):
 
 def verified_parameter_advice(raw, distribution_options, placement_options, new_id,
                              *, max_states=120000, max_seconds=8):
+    check_cancelled()
     document = decode_template(raw)
     inspection = inspect_template(document)
     original = {**asdict(distribution_options), **asdict(placement_options)}
@@ -64,21 +67,34 @@ def verified_parameter_advice(raw, distribution_options, placement_options, new_
     baseline = plan_tower_distribution(document, inspection, distribution_options)
     ratio_ceiling = baseline.final_ratio if baseline.ok else distribution_options.ratio
     distribution_candidates = [distribution_options]
+    zero_tower_grouping = (distribution_options.ratio == 0 and not baseline.ok
+                           and baseline.code == 'final_type_counts_not_multiple_of_three')
     # A manually entered height can violate symmetry or final A/B divisibility.
     # Correct the exact heights, then test geometry and rewritten bytes before
     # suggesting them. Merely adding layers cannot fix a count/type mismatch.
-    if not baseline.ok and distribution_options.retained_counts is not None:
+    if zero_tower_grouping:
+        # With a zero cap, tower retention cannot fix A/B grouping. Only
+        # alternatives that change how moved tiles are replenished can.
+        distribution_candidates = [
+            replace(distribution_options, replenish_type=kind)
+            for kind in ('auto', 'majority_A', 'majority_B')
+            if kind != distribution_options.replenish_type
+        ]
+    elif not baseline.ok and distribution_options.retained_counts is not None:
         automatic = plan_tower_distribution(document, inspection,
                                              replace(distribution_options, retained_counts=None))
         if automatic.ok:
             distribution_candidates = [replace(distribution_options, retained_counts=automatic.retained_counts)]
             baseline = automatic
+    distribution_candidates = [candidate for candidate in distribution_candidates
+                               if plan_tower_distribution(document, inspection, candidate).ok]
     seen, schemes = set(), []
     checks = 0
     limited = False
 
     def trial(dopt, popt, budget):
         nonlocal checks, limited
+        check_cancelled()
         parameters = {**asdict(dopt), **asdict(popt)}
         parameters['retained_counts'] = (None if dopt.retained_counts is None else list(dopt.retained_counts))
         fingerprint = repr(parameters)
@@ -88,7 +104,7 @@ def verified_parameter_advice(raw, distribution_options, placement_options, new_
         budget.use()
         checks += 1
         if (dopt.ratio > distribution_options.ratio or dopt.min_ratio != distribution_options.min_ratio
-                or dopt.replenish_type != distribution_options.replenish_type):
+                or (not zero_tower_grouping and dopt.replenish_type != distribution_options.replenish_type)):
             return None
         distribution = plan_tower_distribution(document, inspection, dopt)
         if not distribution.ok or distribution.final_ratio > ratio_ceiling + 1e-12:
@@ -149,6 +165,7 @@ def verified_parameter_advice(raw, distribution_options, placement_options, new_
             if not found and distribution_options.retained_counts is None:
                 retained_seen = set()
                 for step in range(int(round(distribution_options.ratio * 1000)) - 1, -1, -1):
+                    check_cancelled()
                     if (step / 1000 < distribution_options.min_ratio
                             or (distribution_options.min_ratio > 0
                                 and step / 1000 == distribution_options.min_ratio)):

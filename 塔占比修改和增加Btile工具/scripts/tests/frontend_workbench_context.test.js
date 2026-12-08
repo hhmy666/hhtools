@@ -78,7 +78,7 @@ function setup(request = async () => ({})) {
       querySelector: selector => selector === '[data-flow]:not([hidden])' ? {dataset: {flow: step}} : null,
       querySelectorAll: selector => selector === '[data-tower-file]' ? towerInputs : []},
     window: {TowerReducerViewModel: VM, TowerIncrease: INCREASE, TowerOrdinaryAdd: ORDINARY,
-      TowerReducerBatchImport: batchImport, clearTimeout() {},
+      TowerReducerBatchImport: batchImport, clearTimeout() {}, setTimeout() {},
       localStorage: {getItem: key => storage.get(key) || '',
         setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)}},
   };
@@ -99,6 +99,7 @@ function setup(request = async () => ({})) {
   context.routeTo = () => {};
   context.showStep = value => { step = String(value); };
   node('source-repository').value = 'tile';
+  node('source-repository').options = [{value:'template', defaultSelected:true}, {value:'tile', defaultSelected:false}];
   node('export-naming-rule').value = 'lessT{原模板ID}';
   node('tower-mode').value = 'auto';
   node('placement-strategy').value = 'top_first';
@@ -128,6 +129,53 @@ async function importFile(harness, id) {
   await context.importTemplates({preventDefault() {}, currentTarget: {}});
   assert.equal(state.importId, `import-${id}`, 'the new import must complete before checking preserved state');
 }
+
+test('configuration summary counts occupied non-tower layers, including when layer numbers have gaps', () => {
+  const {context, node} = setup();
+  const response = imported('sample', [9, 9, 9, 9, 9]);
+  Object.assign(response.files[0].inspection, {
+    total_tiles: 99, a_count: 99, non_tower_layers: [0, 1, 3, 5, 6],
+  });
+  context.renderConfigurationList(VM.normalizeImported(response).files);
+  assert.match(node('template-config-list').innerHTML, /99 张 · A 99 \/ B 0 · 5 堆塔 · 非塔5层<\/span>/);
+});
+
+test('single-template retention overrides the batch setting in the generation request', async () => {
+  let submitted;
+  const harness = setup(async (_url, request) => {
+    submitted = request.json;
+    return {job_id: 'accepted'};
+  });
+  const {context, state, node} = harness;
+  seedTower(harness, [6, 9]);
+  const other = VM.normalizeImported(imported('other', [12])).files[0];
+  state.importedFiles.push(other);
+  context.renderConfigurationList(state.importedFiles);
+  state.overrides['file-tower'] = {};
+  state.activeOverride = 'file-tower';
+  node('override-retained-counts').querySelectorAll = () => [{valueAsNumber: 3}, {valueAsNumber: 6}];
+  node('override-tower-mode').value = 'advanced';
+  context.updateOverrideTowerRetention();
+  assert.equal(node('override-retained-counts').hidden, false);
+  assert.deepEqual(plain(context.collectOverrides()['file-tower'].retained_counts), [3, 6]);
+  assert.equal(context.collectOverrides()['file-other'], undefined);
+
+  node('tower-mode').value = 'advanced';
+  node('override-tower-mode').value = 'automatic';
+  context.updateOverrideTowerRetention();
+  assert.equal(node('override-retained-counts').hidden, true);
+  await context.createJob({preventDefault() {}, currentTarget: {}});
+  assert.equal(submitted.overrides['file-tower'].retained_counts, null);
+  assert.deepEqual(plain(submitted.overrides['file-other'].retained_counts), [12]);
+});
+
+test('a fresh workbench uses the template repository and a returning workbench restores the chosen source', () => {
+  const {context, node} = setup();
+  assert.equal(context.switchWorkbench('ordinary'), true);
+  assert.equal(node('source-repository').value, 'template');
+  assert.equal(context.switchWorkbench('tower'), true);
+  assert.equal(node('source-repository').value, 'tile');
+});
 
 test('opening cross-workbench history never saves a mixed job identity in the previous workbench', async () => {
   const harness = setup(async () => job('ordinary-job', 'ordinary_add'));
@@ -228,4 +276,111 @@ test('opening a running history job resumes polling after disconnection', async 
   assert.equal(await context.loadJob('active'), true);
   assert.equal(polls, 1);
   assert.equal(state.pollFailures, 0);
+});
+
+test('opening a history row supersedes an in-flight poll without leaving the row loading', async () => {
+  const pending = new Map();
+  const {context, state, node} = setup((url, options) => new Promise(resolve => pending.set(url, {resolve, options})));
+  state.currentJobId = 'running';
+  state.currentJob = VM.normalizeJob({...job('running', 'reduce'), status: 'running'});
+  state.bootstrap = {recent_jobs: [{job_id: 'chosen', status: 'succeeded'}]};
+  context.setServiceStatus = () => {};
+  state.pollController = new AbortController();
+  const poll = context.loadJob('running', false, true);
+  const opened = context.loadJob('chosen');
+  assert.equal(pending.get('/api/jobs/running').options.signal.aborted, true);
+  assert.match(node('history-table-body').innerHTML, /正在打开…/);
+  pending.get('/api/jobs/running').resolve(job('running', 'reduce'));
+  assert.equal(await poll, false);
+  pending.get('/api/jobs/chosen').resolve(job('chosen', 'reduce'));
+  assert.equal(await opened, true);
+  assert.equal(state.currentJobId, 'chosen');
+  assert.equal(state.pendingJobId, '');
+});
+
+test('a blocked workbench switch makes the history row available again', async () => {
+  const {context, state, node} = setup(async () => job('ordinary', 'ordinary_add'));
+  state.bootstrap = {recent_jobs: [{job_id: 'ordinary', status: 'succeeded'}]};
+  state.importBusy = true;
+  assert.equal(await context.loadJob('ordinary'), false);
+  assert.equal(state.pendingJobId, '');
+  assert.match(node('history-table-body').innerHTML, /查看任务/);
+  assert.doesNotMatch(node('history-table-body').innerHTML, /正在打开…/);
+});
+
+test('rerun progress accumulates accepted submissions for different rows', () => {
+  const {context, state} = setup();
+  context.trackRerunSubmission('same-job', 'first', 2);
+  context.trackRerunSubmission('same-job', 'second', 3);
+  assert.deepEqual([...state.rerunProgress.targets.keys()], ['first', 'second']);
+  assert.equal(state.rerunProgress.targets.get('first').attempt, 2);
+  context.trackRerunSubmission('same-job', 'first', 4);
+  assert.equal(state.rerunProgress.targets.size, 2);
+  assert.equal(state.rerunProgress.targets.get('first').attempt, 4);
+});
+
+test('configuration rollback restores values and per-template overrides together', () => {
+  const {context, state, node} = setup();
+  node('target-ratio').value = '20';
+  state.overrides = {one: {ratio: .1, retained_counts: [3]}};
+  context.document.querySelectorAll = selector => selector === '#configuration-form input, #configuration-form select' ? [node('target-ratio')] : [];
+  const saved = context.captureConfiguration();
+  node('target-ratio').value = '0';
+  state.overrides.one.ratio = 0;
+  context.restoreConfiguration(saved);
+  assert.equal(node('target-ratio').value, '20');
+  assert.equal(state.overrides.one.ratio, .1);
+  assert.deepEqual(plain(state.overrides.one.retained_counts), [3]);
+});
+
+test('returning to configuration leaves uniform rows controlled by batch defaults', async () => {
+  const harness=setup(async()=>imported('tower',[3]));
+  const {context,state,node}=harness;
+  seedTower(harness,[3]);
+  state.currentJobId='old';
+  state.currentJob={id:'old',templates:[{key:'one',templateId:'tower',parameters:{ratio:0,min_ratio:0,replenish_type:'auto',strategy:'top_first',max_tiles_per_layer:20,max_added_layers:3,min_added_layers:0,seed:1,retained_counts:null}}]};
+  await context.returnToConfiguration();
+  assert.deepEqual(plain(state.overrides),{});
+  node('target-ratio').value='10';
+  assert.equal(context.collectDefaults().ratio,.1);
+  assert.deepEqual(plain(context.collectOverrides()),{});
+});
+
+test('late return-configuration response cannot overwrite a switched job', async () => {
+  let finish;
+  const {context,state}=setup(()=>new Promise(resolve=>{finish=resolve;}));
+  state.currentJobId='old';state.currentJob={id:'old',templates:[]};
+  const pending=context.returnToConfiguration();
+  state.currentJobId='new';state.requestGeneration++;
+  finish(imported('stale'));
+  await pending;
+  assert.equal(state.importId,'');
+  assert.equal(state.configurationReturn,null);
+});
+
+test('immediate return after submission loads the job and restores its actual batch default', async () => {
+  const full=job('new','reduce');
+  full.parameters={ratio:.2,min_ratio:0,replenish_type:'auto',strategy:'top_first',max_tiles_per_layer:20,max_added_layers:3,min_added_layers:0,seed:1,retained_counts:null};
+  const row=full.templates['tpl-new'];row.source_template_id='tower';row.parameters={...full.parameters,ratio:.15};
+  const requests=[];
+  const {context,state,node}=setup(async url=>{requests.push(url);return url.endsWith('/import')?imported('tower',[3]):full;});
+  state.currentJobId='new';state.currentJob={id:'new',templates:[]};
+  await context.returnToConfiguration();
+  assert.deepEqual(requests,['/api/jobs/new','/api/jobs/new/import']);
+  assert.equal(node('target-ratio').value,'20');
+  assert.deepEqual(plain(state.overrides['file-tower']),{ratio:.15});
+});
+
+test('returning to configuration reads the original snapshots without stopping generation or cancelling polling',async()=>{
+  const calls=[];
+  const h=setup(async(url,options)=>{calls.push([url,options]);return imported('tower');});
+  seedTower(h,[5,5]);
+  h.state.currentJob=h.context.normalizeJob(job('current','reduce'));
+  h.state.currentJob.status='running';h.state.currentJobId='current';h.state.pollTimer=43;
+  h.context.renderConfigurationList=()=>{};
+  await h.context.returnToConfiguration();
+  assert.deepEqual(calls.map(row=>row[0]),['/api/jobs/current/import']);
+  assert.equal(h.state.currentJob.status,'running');
+  assert.equal(h.state.pollTimer,43);
+  assert.equal(h.node('return-generation-button').hidden,false);
 });

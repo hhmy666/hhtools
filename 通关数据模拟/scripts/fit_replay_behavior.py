@@ -20,11 +20,19 @@ else:
     from mature_cohorts import mature_level_range
 
 STEP = re.compile(r"(\d+)#(\d+)(?::\d+(?:-\d+)*)?\Z")
+CLICK_PATTERN_SUFFIX = re.compile(r"((?:^|\|)\d+#1:\d+)_[^|]*")
 # UserActionRecorder writes runtime asset IDs, not the bot's enum.
 PROPS = frozenset({502, 503, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515, 516, 517})
 AUTOMATIC_SPACE = frozenset({601, 708, 801})
 REVIVAL_ACTIONS = frozenset({507, 509, 510, 511, 512, 513, 514})
 QUANTILES = (.10, .25, .50, .75, .90, .95, .99)
+
+
+def normalize_replay(replay: str | None) -> str:
+    """Keep the original action and tile number, dropping optional click pattern metadata."""
+    if not replay:
+        return ""
+    return CLICK_PATTERN_SUFFIX.sub(r"\1", replay) if "_" in replay else replay
 
 
 def count(row, name):
@@ -100,7 +108,7 @@ def fit(paths, level_min=300, level_max=1500):
                 level = count(row, "level_index")
                 if not level_min <= level <= level_max:
                     continue
-                raw = row.get("replay_info") or ""
+                raw = normalize_replay(row.get("replay_info"))
                 bag = row.get("bag_tile_change_curve") or ""
                 surface_text = row.get("surface_normal_tile_change_curve") or ""
                 if not raw or not bag.isascii() or not bag.isdecimal():

@@ -11,6 +11,7 @@ from hashlib import sha256
 from typing import Dict, Optional, Tuple
 from time import monotonic
 
+from .cancellation import SearchCancelled, cancellation_scope, check_cancelled
 from .geometry import footprint, overlap_area, overlap_profile, symmetry_orbit, within_bounds
 from .increase_geometry import SHIFTS, rectangle, separated
 
@@ -134,6 +135,7 @@ class SearchBudget:
     deadline: Optional[float] = None
 
     def use(self):
+        check_cancelled()
         if self.deadline is not None and monotonic() >= self.deadline:
             raise SearchLimit('placement search time budget exhausted')
         self.remaining -= 1
@@ -173,6 +175,7 @@ def _upper_valid(state, target, added, partial=False):
     """Only affected original upper Tiles are revalidated; no history rewrite."""
     lower = state.layers.get(target, []) + list(added)
     for point in state.layers.get(target + 1, []):
+        check_cancelled()
         if any(overlap_area(point, new) for new in added):
             signature = overlap_profile(point, lower)
             allowed = _allowed(state, target+1, signature)
@@ -195,6 +198,7 @@ def enumerate_legal_positions(state, target_layer, profile=None, *, provisional=
     ``profile`` is one exact overlap signature, or None to enumerate all legal
     signatures. The representative's orbit contains every destination point.
     """
+    check_cancelled()
     rejected = Counter()
     candidates, seen = [], set()
     below = target_layer < min(state.layers)
@@ -207,6 +211,7 @@ def enumerate_legal_positions(state, target_layer, profile=None, *, provisional=
     inherited = (_inherited_units(state, target_layer) if not bottom and target_layer > max(state.layers)
                  else {state.stacking_unit} if below and state.stacking_unit in (1,2) else set())
     for y in range(2, 17):
+        check_cancelled()
         for x in range(2, 15):
             orbit = symmetry_orbit((x, y), state.axes, state.symmetry)
             if orbit in seen:
@@ -273,6 +278,7 @@ def _choose_orbits(candidates, count, budget, accept=None):
     budget; exhaustion is exposed as search_limit, never capacity=0. The fixed
     safety region provides at most 195 candidate anchors regardless of options.
     """
+    check_cancelled()
     if count == 0:
         return []
     if count < 0 or not candidates:
@@ -285,7 +291,9 @@ def _choose_orbits(candidates, count, budget, accept=None):
     def search(mask, remaining, chosen):
         budget.use()
         if remaining == 0:
-            return chosen if accept is None or accept(chosen) else None
+            accepted = accept is None or accept(chosen)
+            check_cancelled()
+            return chosen if accepted else None
         key = (mask, remaining)
         if not mask or (accept is None and key in failed):
             return None
@@ -698,6 +706,7 @@ def _search_directional(state, needed, options, budget, *, bands=None):
         splits.sort(key=lambda n:(abs(needed-2*n),n>needed//2,n))
     allocations=[(0,0)] if options.min_added_layers == 0 else []
     for total in range(max(1,options.min_added_layers),min(needed,options.max_added_layers)+1):
+        check_cancelled()
         if options.strategy=='top_first':
             allocations.append((0,total))
         elif options.strategy=='bottom_first':
@@ -796,6 +805,7 @@ def _parameter_advice(state, needed, options, budget):
         last_checked = None
         try:
             for value in range(start, stop+1):
+                check_cancelled()
                 trial = _search_strategy(state, needed, replace(options, **{name:value}), budget)
                 checks.append((name, value, len(trial[0])))
                 last_checked = value
@@ -835,10 +845,12 @@ def assign_replenishment_positions(document, distribution, placements):
     originals = [t for t in document.tiles if t.tile_id == other and (t.x,t.y) not in anchors]
     if not originals:
         return None if other in ids else tuple(placements)
-    def near(p):
-        return any((p.x-t.x)**2 + (p.y-t.y)**2 + (p.z-t.z)**2 <= 8 for t in originals)
+    def nearest_distance_squared(p):
+        return min((p.x-t.x)**2 + (p.y-t.y)**2 + (p.z-t.z)**2 for t in originals)
     minor_indices = [i for i, tile_id in zip(sorted(distribution.moved_tile_indices), ids) if tile_id == other]
-    near_places = [p for p in placements if near(p)]
+    near_places = sorted(((nearest_distance_squared(p), p) for p in placements),
+                         key=lambda item: item[0])
+    near_places = [p for distance, p in near_places if distance <= 8]
     if len(near_places) < len(minor_indices):
         return None
     selected = near_places[:len(minor_indices)]
@@ -896,6 +908,7 @@ def _search_minority_prefix(state, needed, options, budget):
 
 def plan_placements(document, inspection, distribution, options=PlacementOptions(), *, include_advice=True, search_budget=None):
     """Pair sorted moved Tile indices to destinations; return auditable failure."""
+    check_cancelled()
     needed = getattr(distribution, 'move_count', 0)
     def failure(code, message, planned=0, layers=(), recommendations=(), evidence=()):
         rejected = Counter()
@@ -948,9 +961,12 @@ def plan_placements(document, inspection, distribution, options=PlacementOptions
         elif tile.index not in moved:
             towers[tile.z].append((tile.x, tile.y))
     ordinary=[tile for tile in document.tiles if tile.index not in tower_indices]
-    source_full_cover=tuple((lower.index,upper.index,lower.x,lower.y,lower.z,upper.z)
-        for lower in ordinary for upper in ordinary
-        if upper.z==lower.z+1 and (upper.x,upper.y)==(lower.x,lower.y))
+    source_full_cover=[]
+    for lower in ordinary:
+        check_cancelled()
+        source_full_cover.extend((lower.index,upper.index,lower.x,lower.y,lower.z,upper.z)
+            for upper in ordinary
+            if upper.z==lower.z+1 and (upper.x,upper.y)==(lower.x,lower.y))
     points = [p for layer in layers.values() for p in layer]
     axes = (min(x for x,y in points)+max(x for x,y in points), min(y for x,y in points)+max(y for x,y in points))
     profiles = {z: tuple(sorted({overlap_profile(p, layers.get(z-1, [])) for p in points}))
@@ -1088,6 +1104,7 @@ def plan_joint_layout(document, inspection, distribution_options, placement_opti
     Automatic heights are solver output, not user overrides. First-pass
     successes retain the incumbent output. Search limits do not prove no-solution.
     """
+    check_cancelled()
     from .distribution import plan_tower_distribution, iter_tower_distributions
     budget = search_budget if search_budget is not None else SearchBudget(200000, monotonic() + 8)
     initial = plan_tower_distribution(document, inspection, distribution_options)

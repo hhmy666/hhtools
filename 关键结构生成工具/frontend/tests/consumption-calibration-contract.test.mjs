@@ -46,8 +46,8 @@ test("manual targets support all ten duplicates and joint Seed search", () => {
   const requestStart = app.indexOf("async function consumptionCalibrationRequestBody");
   const requestEnd = app.indexOf("async function runConsumptionCalibration", requestStart);
   const requestSource = app.slice(requestStart, requestEnd);
-  assert.ok(!requestSource.includes("level_start"));
-  assert.ok(!requestSource.includes("level_end"));
+  assert.ok(requestSource.includes("level_start"));
+  assert.ok(requestSource.includes("level_end"));
 });
 
 test("calibration boundary keeps only its concise heading", () => {

@@ -421,7 +421,7 @@
               <div class="section-number">01</div><div class="section-title-row"><div><h3 id="parameter-source-title">选择新模板</h3><span id="parameter-source-copy">模板 ID 从当前输出目录查找</span></div></div>
               <div class="segmented-control" role="tablist" aria-label="新模板来源"><button type="button" class="is-selected" data-param-source="output_ids">输入模板 ID</button><button type="button" data-param-source="files">上传模板文件</button><button type="button" id="recent-export-tab" data-param-source="recent_export" disabled>沿用刚才导出的模板</button></div>
               <div class="parameter-source-panel is-active" data-param-source-panel="output_ids"><textarea class="resize-none" id="parameter-template-ids" rows="4" placeholder="每行一个 aipuzzle 模板 ID"></textarea></div>
-              <div class="parameter-source-panel" data-param-source-panel="files"><label class="drop-zone compact-drop" for="parameter-files"><svg><use href="#i-upload" /></svg><strong>拖入已导出的 _m.bytes</strong><span>必须能与输出目录内的导出记录校验一致</span></label><input class="sr-only" id="parameter-files" type="file" accept="_m.bytes,.bytes" multiple /><div class="file-list" id="parameter-file-list"></div></div>
+              <div class="parameter-source-panel" data-param-source-panel="files"><label class="drop-zone compact-drop" for="parameter-files"><svg><use href="#i-upload" /></svg><strong>拖入已导出的 _m.bytes</strong><span>可上传任意位置的副本，内容须与输出目录中的模板一致</span></label><input class="sr-only" id="parameter-files" type="file" accept="_m.bytes,.bytes" multiple /><div class="file-list" id="parameter-file-list"></div></div>
               <div class="parameter-source-panel" data-param-source-panel="recent_export"><div class="inline-success"><svg><use href="#i-check" /></svg><span id="recent-export-copy">完成验证导出后可直接沿用。</span></div></div>
               <button class="primary-button parameter-primary-action" id="resolve-parameter-templates" type="button" disabled>确认新模板</button><div class="resolved-template-list" id="resolved-parameter-templates"></div>
             </section>
@@ -440,7 +440,7 @@
               <section class="parameter-settings parameter-index-settings porcelain-card">
                 <div class="section-number">02</div><div class="section-title-row"><div><h3>查询原模板参数</h3><span>自动检索目录内所有可用 config_level</span></div></div>
                 <div class="path-banner"><svg><use href="#i-folder" /></svg><div><span>ulinkconfig 目录</span><strong id="unlaunched-ulink-path-label">首次使用时请选择</strong></div><button class="text-button" id="choose-unlaunched-ulink-path" type="button">选择目录</button></div>
-                <p class="parameter-index-note">不查询 config_level_list。导出的新模板会先通过导出记录解析原模板 ID，再匹配 <code>config_level.TemplateId</code>；同一 ID 命中多条时全部保留并标记重复。</p>
+                <p class="parameter-index-note">不查询 config_level_list。新模板会先核验原模板 ID，再匹配 <code>config_level.TemplateId</code>；同一 ID 命中多条时全部保留并标记重复。</p>
               </section>
                 <section class="parameter-results porcelain-card is-hidden" id="unlaunched-parameter-results">
                   <div class="section-title-row"><div><span class="eyebrow">RESULT</span><h3>未上线模板现有参数</h3><span id="unlaunched-result-summary"></span></div></div>
@@ -462,7 +462,7 @@
               <div class="section-title-row"><div><h3>选择新模板</h3><span>支持输入 ID、上传文件或沿用刚才导出的模板</span></div></div>
               <div class="segmented-control" role="tablist" aria-label="校准模板来源"><button type="button" class="is-selected" data-calibration-source="output_ids">输入模板 ID</button><button type="button" data-calibration-source="files">上传模板文件</button><button type="button" id="calibration-recent-export-tab" data-calibration-source="recent_export" disabled>沿用刚才导出的模板</button></div>
               <div class="calibration-source-panel is-active" data-calibration-source-panel="output_ids"><textarea class="resize-none" id="calibration-template-ids" rows="4" placeholder="每行一个 aipuzzle 模板 ID"></textarea></div>
-              <div class="calibration-source-panel" data-calibration-source-panel="files"><label class="drop-zone compact-drop" for="calibration-template-files"><svg><use href="#i-upload" /></svg><strong>拖入已导出的 _m.bytes</strong><span>模板须有对应导出记录</span></label><input class="sr-only" id="calibration-template-files" type="file" accept="_m.bytes,.bytes" multiple /><div class="file-list" id="calibration-template-file-list"></div></div>
+              <div class="calibration-source-panel" data-calibration-source-panel="files"><label class="drop-zone compact-drop" for="calibration-template-files"><svg><use href="#i-upload" /></svg><strong>拖入已导出的 _m.bytes</strong><span>可上传任意位置的副本，内容须与输出目录中的模板一致</span></label><input class="sr-only" id="calibration-template-files" type="file" accept="_m.bytes,.bytes" multiple /><div class="file-list" id="calibration-template-file-list"></div></div>
               <div class="calibration-source-panel" data-calibration-source-panel="recent_export"><div class="inline-success"><svg><use href="#i-check" /></svg><span id="calibration-recent-export-copy">完成验证导出后可直接沿用。</span></div></div>
               <button class="primary-button full-width" id="resolve-calibration-templates" type="button" disabled>确认校准模板</button>
               <div class="resolved-template-list" id="resolved-calibration-templates"></div>
@@ -492,9 +492,15 @@
                     </div>
                     <input id="consumption-template-suffix" type="text" maxlength="3095" placeholder="其他后缀，用逗号分隔" aria-label="其他后缀" aria-describedby="calibration-name-match-help" />
                   </fieldset>
-                  <small id="calibration-name-match-help">可多选或补充其他前后缀。工具逐一尝试组合，仍未匹配或命中多个 CSV 模板时，可在下方单独调整。</small>
+                  <small id="calibration-name-match-help">可多选或补充其他前后缀。工具逐一尝试组合，仍未匹配或命中多个线上原模板时，可在下方单独调整。</small>
                   <div class="calibration-match-status" id="calibration-name-match-status"><div class="calibration-name-summary" role="status">上传 CSV 并确认模板后自动匹配，无需填写前后缀。</div></div>
                 </div>
+                <div class="calibration-range-controls">
+                  <div><label for="consumption-level-start">线上关卡位置起点（可选）</label><input id="consumption-level-start" type="number" min="1" step="1" placeholder="默认使用 CSV 区间" /></div>
+                  <div><label for="consumption-level-end">线上关卡位置终点（可选）</label><input id="consumption-level-end" type="number" min="1" step="1" placeholder="默认使用 CSV 区间" /></div>
+                  <button class="secondary-button" id="preview-consumption-levels" type="button">核对关卡与参数</button>
+                </div>
+                <div id="calibration-level-preview" class="is-hidden"></div>
                 <div class="calibration-controls">
                   <div><label for="consumption-target-mode">消耗目标</label><select id="consumption-target-mode"><option value="source">原模板各副本实际值（默认）</option><option value="manual">手动输入各副本目标</option></select></div>
                   <div><label for="consumption-strategy-source">结构降难策略 ID</label><select id="consumption-strategy-source"><option value="source" selected>和原关卡一致</option><option value="1003">1003</option><option value="1004">1004</option></select></div>
@@ -504,15 +510,15 @@
                 </div>
               </div>
               <fieldset class="calibration-targets is-hidden" id="consumption-manual-targets"><legend>各副本目标消耗</legend><div class="calibration-target-grid"><label><span>Dup 1</span><input type="number" min="0" step="0.01" data-consumption-target="1" /></label><label><span>Dup 2</span><input type="number" min="0" step="0.01" data-consumption-target="2" /></label><label><span>Dup 3</span><input type="number" min="0" step="0.01" data-consumption-target="3" /></label><label><span>Dup 4</span><input type="number" min="0" step="0.01" data-consumption-target="4" /></label><label><span>Dup 5</span><input type="number" min="0" step="0.01" data-consumption-target="5" /></label><label><span>Dup 6</span><input type="number" min="0" step="0.01" data-consumption-target="6" /></label><label><span>Dup 7</span><input type="number" min="0" step="0.01" data-consumption-target="7" /></label><label><span>Dup 8</span><input type="number" min="0" step="0.01" data-consumption-target="8" /></label><label><span>Dup 9</span><input type="number" min="0" step="0.01" data-consumption-target="9" /></label><label><span>Dup 10</span><input type="number" min="0" step="0.01" data-consumption-target="10" /></label></div><small>留空副本沿用原模板实际值。</small></fieldset>
-              <div class="calibration-cap-options" role="group" aria-label="首副本上限扣减">
-                <label class="calibration-auto-cap"><input id="consumption-auto-first-max" type="checkbox" aria-describedby="consumption-auto-first-max-help" /><span>按实际结构块种类数扣减首副本上限<small id="consumption-auto-first-max-help">A、B 分别扣减各自实际替换的种类数。</small></span></label>
+              <div class="calibration-cap-options" role="group" aria-label="各副本上限扣减">
+                <label class="calibration-auto-cap"><input id="consumption-auto-first-max" type="checkbox" aria-describedby="consumption-auto-first-max-help" /><span>按实际结构块种类数扣减各副本上限<small id="consumption-auto-first-max-help">A、B 分别扣减各自实际替换的种类数。</small></span></label>
                 <div class="calibration-fixed-cap">
-                  <label class="calibration-auto-cap"><input id="consumption-fixed-first-max" type="checkbox" aria-describedby="consumption-first-max-deduction-help" /><span>按指定结构块种类数扣减首副本上限<small id="consumption-first-max-deduction-help">仅对发生替换的 A 或 B 扣减。</small></span></label>
+                  <label class="calibration-auto-cap"><input id="consumption-fixed-first-max" type="checkbox" aria-describedby="consumption-first-max-deduction-help" /><span>按指定结构块种类数扣减各副本上限<small id="consumption-first-max-deduction-help">仅对发生替换的 A 或 B 扣减。</small></span></label>
                   <input id="consumption-first-max-deduction-count" type="number" min="1" max="12" step="1" value="2" aria-label="指定扣减种类数" disabled />
                 </div>
-                <small class="calibration-cap-help">两种方式任选其一，扣减最低到 A 4 种、B 3 种。</small>
+                <small class="calibration-cap-help">应用于每个副本，仅扣减发生替换的 A/B；最低到 A 4 种、B 3 种。</small>
               </div>
-              <div class="calibration-action-row"><p id="consumption-seed-note">优先按 A/B 上限，从 Seed 0–31 中筛出最多 3 个实跑，保留 Lucky。</p><button class="primary-button" id="run-consumption-calibration" type="button" disabled>生成审阅草案<svg><use href="#i-arrow" /></svg></button></div>
+              <div class="calibration-action-row"><p id="consumption-seed-note">优先按 A/B 上限，每档从 Seed 0–31 中实跑至少 10 个，保留原 Seed 和 Lucky。完成一关即展示。</p><div class="calibration-run-actions"><button class="danger-button is-hidden" id="cancel-consumption-calibration" type="button" disabled>终止模拟</button><button class="primary-button" id="run-consumption-calibration" type="button" disabled>生成审阅草案<svg><use href="#i-arrow" /></svg></button></div></div>
               <div class="calibration-job-progress is-hidden" id="consumption-calibration-progress" role="status" aria-live="polite"><div class="calibration-job-summary"><strong id="calibration-progress-message"></strong><span id="calibration-progress-count"></span></div><progress id="calibration-progress-bar" max="100" aria-label="校准副本处理进度"></progress><p id="calibration-progress-detail"></p></div>
               <section class="calibration-result is-hidden" id="consumption-calibration-result">
                 <div class="calibration-result-head"><div><h4>校准审阅表</h4><div class="calibration-summary" id="consumption-calibration-summary" role="status" aria-live="polite"></div></div><div class="calibration-export-actions"><button class="secondary-button" id="download-calibration-review" type="button">导出审阅 CSV</button><button class="secondary-button" id="download-calibration-draft" type="button">导出 DupPara 草案</button><button class="primary-button" id="write-calibration-config" type="button">一键写入配置</button></div></div>
@@ -555,6 +561,23 @@
         <h2 id="confirm-title">终止当前任务？</h2>
         <p id="confirm-copy">已完成结果会保留，当前正在计算的部分会在下一个安全检查点停止。</p>
         <div class="confirm-actions"><button class="secondary-button" id="confirm-safe" value="cancel">继续运行</button><button class="danger-button" id="confirm-action" value="confirm">确认终止</button></div>
+      </form>
+    </dialog>
+
+    <dialog class="confirm-dialog calibration-conflict-dialog" id="calibration-conflict-dialog" aria-labelledby="calibration-conflict-title">
+      <form method="dialog" class="confirm-shell">
+        <h2 id="calibration-conflict-title">选择历史副本参数</h2>
+        <p>同一关卡副本有多套参数。选定后，使用这套参数对应的消耗作为目标。</p>
+        <div class="calibration-conflict-list" id="calibration-conflict-list"></div>
+        <div class="confirm-actions"><button class="secondary-button" value="cancel">返回调整</button><button class="primary-button" value="apply">应用选择</button></div>
+      </form>
+    </dialog>
+
+    <dialog class="confirm-dialog" id="calibration-fallback-dialog" aria-labelledby="calibration-fallback-title" aria-describedby="calibration-fallback-copy">
+      <form method="dialog" class="confirm-shell">
+        <h2 id="calibration-fallback-title">等待确认仿真方式</h2>
+        <p id="calibration-fallback-copy"></p>
+        <div class="confirm-actions"><button class="secondary-button" value="cancel" autofocus>终止校准</button><button class="primary-button" value="continue">用简化模拟继续</button></div>
       </form>
     </dialog>
 
@@ -713,7 +736,7 @@
 
             <section class="help-topic" id="help-parameters" data-help-topic data-help-aliases="DupPara 副本参数 梯度 Seed RandomSeed Luck TowerLucky">
               <div class="help-topic-heading"><span class="help-kicker">继续与校准</span><h3>快速复用或重建 DupPara1–10</h3><p>用于按确定规则生成十档副本参数；这是参数梯度方案，不是消耗复刻。</p></div>
-              <div class="help-section" data-help-section="使用场景与步骤"><h4>什么时候使用</h4><p>想保留原配置走势或用固定节奏重建时使用；要拟合原关卡人均消耗时，应改用“目标消耗校准”。</p><ol class="help-steps"><li>输入新模板 ID、上传已导出模板，或沿用刚才导出的模板。</li><li>线上模板索引需选择关卡范围；未上线索引通过导出记录追溯原模板。</li><li>先使用默认“保真副本参数”；只有明确要重做走势时才选择五种重建方案。</li><li>核对新旧 DupPara1–10，再导出推荐 CSV。</li></ol></div>
+              <div class="help-section" data-help-section="使用场景与步骤"><h4>什么时候使用</h4><p>想保留原配置走势或用固定节奏重建时使用；要拟合原关卡人均消耗时，应改用“目标消耗校准”。</p><ol class="help-steps"><li>输入新模板 ID、上传已导出模板，或沿用刚才导出的模板。可上传其他文件夹中的副本，内容须与输出目录的同名模板一致。缺少导出记录时，工具会与仓库原模板逐牌核验 A/B 替换。</li><li>线上模板索引需选择关卡范围，未上线索引直接按核验后的原模板 ID 查询。</li><li>先使用默认“保真副本参数”；只有明确要重做走势时才选择五种重建方案。</li><li>核对新旧 DupPara1–10，再导出推荐 CSV。</li></ol></div>
               <div class="help-section help-priority-panel is-must" data-help-section="必须理解：六种参数方案" data-help-level="must" data-help-target="help-parameters-gradient">
                 <div class="help-section-label">必须理解</div><h4>保真方案与五种重建梯度</h4>
                 <div class="help-table-wrap"><table class="help-table help-parameter-rules"><thead><tr><th>方案</th><th>保留什么</th><th>改变什么</th><th>首次降低</th><th>之后间隔</th><th>默认底线</th><th>主要风险</th></tr></thead><tbody>
@@ -727,16 +750,16 @@
                 <p>重建梯度不会把原本已低于 A=4 / B=3 的值抬高；如有模板实测或经验底线证据，以该模板证据为准。底线不是所有模板的硬规则。</p>
               </div>
               <div class="help-section help-example" data-help-section="动态示例：8|0|100|6"><h4>十档变化预览</h4><div class="help-example-controls"><label for="help-gradient-example-mode">示例方案</label><select id="help-gradient-example-mode"><option value="balanced" selected>通用递减</option><option value="flat">保持一致</option><option value="aggressive">每个副本递减</option><option value="steady">每 2 个副本递减</option><option value="gentle">每 3 个副本递减</option></select></div><p>假设调整后的 Dup1 为 8|0|100|6，下方只简写 A/B；实际输出会逐档保留原 Seed 与 Luck。</p><output id="help-gradient-example-output" aria-live="polite">8/6 → 7/6 → 7/5 → 6/5 → 6/4 → 5/4 → 5/3 → 4/3 → 4/3 → 4/3</output></div>
-              <details class="help-details" data-help-section="按需查看：两种索引来源" data-help-level="optional"><summary><span class="help-disclosure-kind">按需查看</span>线上与未上线模板如何追溯</summary><div><p><strong>线上关卡模板索引：</strong>关联 config_level_list 与 config_level，在所选关卡范围查找原模板位置。</p><p><strong>未上线模板参数索引：</strong>通过导出记录找到原模板 ID，再查询全部可用 config_level；多行命中会全部保留并标记重复。</p></div></details>
+              <details class="help-details" data-help-section="按需查看：两种索引来源" data-help-level="optional"><summary><span class="help-disclosure-kind">按需查看</span>线上与未上线模板如何追溯</summary><div><p><strong>线上关卡模板索引：</strong>关联 config_level_list 与 config_level，在所选关卡范围查找原模板位置。</p><p><strong>未上线模板参数索引：</strong>按核验后的原模板 ID 查询全部可用 config_level，多行命中会全部保留并标记重复。</p></div></details>
               <div class="help-chapter-terms"><strong>本节名词</strong><span>DupPara = A 种类数 | RandomSeed | TowerLucky | B 种类数；Seed 是随机种子，Luck 是塔幸运值。</span></div>
             </section>
 
             <section class="help-topic" id="help-calibration" data-help-topic data-help-aliases="消耗 拟合 Seed 随机种子 StrategyGroupId 策略组 1003 1004">
               <div class="help-topic-heading"><span class="help-kicker">继续与校准</span><h3>按原关卡消耗拟合十档参数</h3><p>给定原关卡 Dup1–10 的实际消耗，为每个新模板搜索完整的十档 A/B 与 Seed；没有精确命中时也输出当前搜索空间最接近值。</p></div>
-              <div class="help-section" data-help-section="校准准备与步骤"><h4>开始前需要什么</h4><ul><li>新模板：输入 ID、上传 _m.bytes 或沿用刚导出的模板。</li><li>历史 CSV 至少包含模板 ID、副本号、进入人数和人均消耗。副本参数可省略，StrategyGroupId 非必需。</li><li>config_level.csv 可选上传，只覆盖本次计算；不上传时读取当前 ulinkconfig。</li></ul><h4>怎么操作</h4><ol class="help-steps"><li>确认新模板与原模板对应关系。</li><li>在第一行上传历史副本 CSV；如需覆盖本次配置来源，在旁边上传 config_level.csv。</li><li><span>等历史 CSV 自动匹配。命名混用时可勾选多个批量前后缀，或用逗号补充其他选项。若仍未匹配或命中多个 CSV 模板，在该行用鼠标划选名字开头或结尾，再点“设为前缀”或“设为后缀”。核对剩下的 CSV 模板名后，点“匹配此模板”。例如从 aipuzzlelessThr0044v2s5 去掉 aipuzzlelessT 和 v2s5，剩下 hr0044。点“恢复批量匹配”可撤销该行的单独设置。</span></li><li>匹配完成后，选择消耗目标、结构降难策略、Seed 方案和每组参数的模拟局数。每档优先采用符合梯度的 A/B 上限，从 Seed 0–31 中筛出最多 3 个候选实跑。默认每组 100 局，可设为 100–20,000 局；提高局数能减少抽样波动，也会延长耗时。工具用同一批玩家风格跑原盘和候选，再按预测消耗与目标的差距选择 Seed。</li><li>结构降难策略 ID 从“和原关卡一致、1003、1004”下拉选择；是否把策略后的盘面纳入仿真由“结构策略仿真”单独决定。</li><li>首次无法完成整盘仿真时，核对提示里的模板、副本和原因，再确认使用简化模拟继续，或取消本次任务。</li><li>生成后逐模板审阅十档参数、目标偏差、仿真距离和备选，再选择新关卡 ID 命名方式。自定义命名可以填写前缀、后缀或两者，重名会依次追加 v2、v3。填写批量描述后，所有新增行使用同一个 Des；留空写入时保留来源描述。</li></ol></div>
-              <div class="help-section" data-help-section="首副本上限扣减"><h4>首副本上限扣减</h4><p>默认不启用，两种方式二选一：可按实际替换种类数扣减，也可为整批指定同一个扣减数。只在发生替换的一侧扣减，A 最低减到 4，B 最低减到 3。例如只替换 B，指定扣减 2 种时，原参数 6|0|100|6 的首副本上限为 6|0|100|4。</p></div>
-              <div class="help-section" data-help-section="新关卡 ID 与批量描述"><h4>命名和写入</h4><p>审阅后选择四种命名方式之一：newv1 + 原关卡 ID、newv1 + 新模板 ID、原模板 ID 加自定义前后缀、原关卡 ID 加自定义前后缀。自定义至少填写前缀或后缀一项；名称与现有配置或本批其他行冲突时追加 v2、v3。导出草案和写入共用命名设置；预览不预留名称，正式写入按最新配置分配。重复执行新增写入可能再生成新版本。</p><p>“重算本关”只更新该关结果并保持浏览位置，状态显示在本关按钮，不显示整批重算进度。</p></div>
-              <div class="help-section" data-help-section="同模板多关卡"><h4>同模板多关卡</h4><p>同一个模板出现在多个关卡时，按 CSV 的关卡 ID 分别计算和导出。每档优先使用 CSV 给出的原副本参数。参数缺失时用对应关卡的本地配置补齐；无法确定配置的项目在运行记录中说明并跳过，不影响其他项目。CSV 有参数时优先逐行使用，模板相同也不合并不同关卡 ID。</p></div>
+              <div class="help-section" data-help-section="校准准备与步骤"><h4>开始前需要什么</h4><ul><li>新模板：输入 ID、上传 _m.bytes 或沿用刚导出的模板。</li><li>历史 CSV 至少包含原关卡 ID、模板 ID、副本号、进入人数和人均消耗。副本参数可省略或为 all_para，按确切关卡 ID 从 config_level 补齐。旧 CSV 缺少关卡 ID 时，仅在区间内唯一对应一个关卡时使用。</li><li>config_level.csv 可选上传，只覆盖本次计算；不上传时读取当前 ulinkconfig。</li></ul><h4>怎么操作</h4><ol class="help-steps"><li>确认新模板与原模板对应关系。可上传其他文件夹中的相同副本。缺少导出记录时，工具会逐牌核验 A/B 替换，缺失的求解证据会在结果中标注。</li><li>在第一行上传历史副本 CSV；如需覆盖本次配置来源，在旁边上传 config_level.csv。</li><li><span>核对区间内的线上原模板；默认区间取自历史 CSV。命名混用时可勾选多个批量前后缀，或用逗号补充其他选项。若仍未匹配或命中多个线上原模板，在该行用鼠标划选名字开头或结尾，再点“设为前缀”或“设为后缀”。核对剩下的线上原模板名后，点“匹配此模板”。例如从 aipuzzlelessThr0044v2s5 去掉 aipuzzlelessT 和 v2s5，剩下 hr0044。点“恢复批量匹配”可撤销该行的单独设置。</span></li><li>匹配完成后，选择消耗目标、结构降难策略、Seed 方案和每组参数的模拟局数。每档优先采用符合梯度的 A/B 上限，从 Seed 0–31 中筛出至少 10 个候选实跑，并额外保留原 Seed。原盘与候选使用常驻进程池，跨副本连续派发独立计算；模型与配置在进程内缓存，模拟局数和模型保持一致。每完成一个关卡的十档计算就立即追加结果，可在后台继续计算时查看，已有表格位置保持不变；整批完成后可导出参数并写入配置。点击“终止模拟”会停止本任务的剩余计算，已完成的关卡结果保留并可导出；正在计算但尚未完成十档的关卡不会作为完整结果展示。默认每组 100 局，可设为 100–20,000 局；提高局数能减少抽样波动，也会延长耗时。工具用同一批玩家风格跑原盘和候选，再按预测消耗与目标的差距选择 Seed。</li><li>结构降难策略 ID 从“和原关卡一致、1003、1004”下拉选择；是否把策略后的盘面纳入仿真由“结构策略仿真”单独决定。</li><li>首次无法完成整盘仿真时，核对提示里的模板、副本和原因，再确认使用简化模拟继续，或取消本次任务。</li><li>生成后逐模板审阅十档参数、目标偏差、仿真距离和备选，再选择新关卡 ID 命名方式。自定义命名可以填写前缀、后缀或两者，重名会依次追加 v2、v3。填写批量描述后，所有新增行使用同一个 Des；留空写入时保留来源描述。</li></ol></div>
+              <div class="help-section" data-help-section="各副本上限扣减"><h4>各副本上限扣减</h4><p>默认不启用，两种方式二选一：可按实际替换种类数扣减，也可为整批指定同一个扣减数。逐一应用于 DupPara1–10，只在发生替换的一侧扣减，A 最低减到 4，B 最低减到 3。例如只替换 B，指定扣减 2 种时，某档原参数 6|0|100|6 的上限为 6|0|100|4；下一档若为 6|1|100|4，则上限为 6|1|100|3。</p></div>
+              <div class="help-section" data-help-section="新关卡 ID 与批量描述"><h4>命名和写入</h4><p>审阅后选择四种命名方式之一：newv1 + 原关卡 ID、newv1 + 新模板 ID、原模板 ID 加自定义前后缀、原关卡 ID 加自定义前后缀。自定义至少填写前缀或后缀一项；名称与现有配置或本批其他行冲突时追加 v2、v3。导出草案和写入共用命名设置；预览不预留名称，正式写入按最新配置分配。重复执行新增写入可能再生成新版本。</p><p>“重算本关”重新模拟该关十档副本；每行的“重算副本”只更新这一档，其余结果保留。可手动提高或降低上限，最高到该副本的原关卡配置，A/B 扣减下限继续生效。重算会跳过本关本副本此前实跑或提交过的 Seed，剩余不足十个时只跑剩余值；Seed 0–31 全用完会提示并保留原结果。重算保持浏览位置，不显示整批重算进度。</p></div>
+              <div class="help-section" data-help-section="同模板多关卡"><h4>同模板多关卡</h4><p>新模板先索引线上原模板，再按 config_level_list 的选定区间确定关卡 ID。同一个模板出现在多个关卡时，各关卡独立计算和导出。每档优先使用 CSV 给出的原副本参数。参数缺失或为 all_para 时，按确切关卡 ID 从 config_level 补齐。可在“核对关卡与参数”中查看来源与消耗目标。同一关卡副本有多套历史参数时，可选定一套或随机选取，消耗目标只取所选参数的记录。CSV 有参数时优先逐行使用，模板相同也不合并不同关卡 ID。配置了新版随机种子组（randomSeed_groupID 大于 0）的关卡会跳过，其他关卡继续。</p></div>
               <div class="help-section help-priority-panel is-must" data-help-section="必须理解：搜索目标与副本权重" data-help-level="must" data-help-target="help-calibration-objective"><div class="help-section-label">必须理解</div><h4>十个副本都输出，但优先保证前四档</h4><p>整体拟合采用 D1=4、D2=4、D3=2、D4=2、D5–D10=1 的目标权重。D1、D2 最重要，D3、D4 次之；权重只影响“更接近”的排序，不保证上线消耗精确达成。</p><div class="help-state-list"><div><strong>完整输出</strong><span>输入和配置完整的每个关卡项目输出 DupPara1–10（含 Seed）；无法命中目标时标出最接近值和复核提示。输入不全或计算失败的项目单独说明，其他结果照常计算和导出。</span></div><div><strong>Seed 作用</strong><span>Seed 0–31 参与同参数盘面选择与风险校验；不能仅凭 Seed 判断上线消耗。“在已观测 Seed 中搜索”会让历史已观测 Seed 与原 Seed 共同参与主推荐。</span></div><div><strong>结构策略</strong><span>选择“和原关卡一致”时逐模板读取 config_level.StrategyGroupId；选择 1003 或 1004 时，本次固定使用所选策略。</span></div><div><strong>Lucky</strong><span>每个副本保持原值。</span></div></div></div>
               <details class="help-details" data-help-section="技术口径：策略组如何进入仿真" data-help-level="technical"><summary><span class="help-disclosure-kind">技术口径</span>策略组如何进入十档仿真</summary><div><p>每个副本都读取自己的 InstanceIdN；配置为空、0 或数量为 0 时不应用。模式 1 按配置顺序尝试并补位，模式 2 使用可复现的本地随机次序；最终生效数可能少于请求数。是否从 Dup3 开始降难由当前策略组的实际十档配置决定，不是通用规则。工具先生成该档降难后的 modifiedTemplate，再使用该档 DupPara 与 Seed 生成完整盘面并仿真。</p></div></details>
               <div class="help-section" data-help-section="校准结果怎么看"><h4>结果怎么看</h4><ul>

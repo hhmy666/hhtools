@@ -7,6 +7,65 @@ from test_simulation import FixedDraw, state_for
 
 
 class ReplayCheckTest(unittest.TestCase):
+    def test_click_pattern_suffix_preserves_reconstructed_actions(self):
+        from replay_check import reconstruct_replay
+
+        old = "9979#1:1|348#1:2|249#1:3"
+        mixed = "9979#1:1_300|348#1:2|249#1:3_769"
+
+        def replay_results(replay):
+            board = state_for((300, 300, 300), (0,) * 3, ((),) * 3)
+            following_actions = []
+            prefix = verify_prefix(board.fork(), None, replay, "120", "2-1-0", capture=False,
+                                   observe=lambda _, __, following: following_actions.append(following))
+            steps = []
+            result = reconstruct_replay(board, None, replay, "120", "2-1-0",
+                                        observe=lambda step, _: steps.append(step))
+            self.assertEqual((prefix.status, prefix.verified), ("complete", 3))
+            self.assertEqual((result.status, result.verified), ("complete", 3))
+            return following_actions, steps
+
+        self.assertEqual(replay_results(old), replay_results(mixed))
+
+    def test_click_pattern_suffix_preserves_aid_observations(self):
+        from audit_tray_pressure import aligned_actions
+        from fit_revive_choices import _reported_decisions
+
+        old = "9979#1:12|0#509:1-2|348#1:13"
+        mixed = "9979#1:12_300|0#509:1-2|348#1:13_300"
+        self.assertEqual(aligned_actions(mixed, "77"), aligned_actions(old, "77"))
+        self.assertEqual(list(_reported_decisions(mixed, "77", "fail")),
+                         [(False, True), (True, False)])
+        self.assertIsNone(aligned_actions("9979#1:12_300|0#509:1-2_300|348#1:13", "77"))
+
+    def test_csv_readers_treat_both_replay_formats_as_the_same_sample(self):
+        import csv
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from cost_model import cell, read_matches
+        from fit_replay_behavior import fit, normalize_replay
+
+        old = "9979#1:12|348#1:13|100#502:12|249#1:14"
+        mixed = "9979#1:12_300|348#1:13|100#502:12|249#1:14_769"
+        self.assertEqual(normalize_replay(mixed), old)
+        row = {
+            "product": "tile01g", "user_id": "sample", "event_time": "1",
+            "level_index": "400", "level_id": "test-stage", "level_status": "pass",
+            "prop_use_count": "0", "bag_tile_change_curve": "122", "replay_info": old,
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "replay.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(row))
+                writer.writeheader()
+                writer.writerow(dict(row, replay_info=mixed))
+                writer.writerow(row)
+            audit = fit([path])["audit"]
+            self.assertEqual((audit["used_rows"], audit["duplicates"], audit.get("malformed_replay", 0)), (1, 1, 0))
+            samples = read_matches([path], {cell(row): (900, 1)}, minimum_replays=1)
+            self.assertEqual(samples, [(cell(row), (1.0, 0, 1, 1, 0), 900, 1 / 3, 1)])
+
     def test_recovery_only_counts_resolved_first_danger_episode(self):
         from audit_tray_sequences import Recovery
 

@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Dict, Tuple
 
+from .cancellation import check_cancelled
 from .models import TemplateDocument, Tile
 
 
@@ -88,6 +89,7 @@ def _profiles(tiles: Tuple[Tile, ...]) -> Tuple[Tuple[Profile, ...], Dict[int, T
     per_layer = {}
     issues = []
     for z in sorted(by_z):
+        check_cancelled()
         if z == 0:
             continue
         lower_layer = by_z.get(z - 1, ())
@@ -96,6 +98,7 @@ def _profiles(tiles: Tuple[Tile, ...]) -> Tuple[Tuple[Profile, ...], Dict[int, T
                                           "原有非塔层未接触紧邻下层，原样保留", (z, tuple(t.index for t in by_z[z]))))
         signatures = set()
         for upper in by_z[z]:
+            check_cancelled()
             offsets = tuple(sorted(
                 ((lower.x - upper.x, lower.y - upper.y)
                  for lower in lower_layer if _overlaps(lower, upper)),
@@ -113,6 +116,7 @@ def _profiles(tiles: Tuple[Tile, ...]) -> Tuple[Tuple[Profile, ...], Dict[int, T
 
 def inspect_template(document: TemplateDocument) -> TemplateInspection:
     """Summarize the source; unsafe existing anchors are reported, not rewritten."""
+    check_cancelled()
     issues = []
     if document.width is None or document.height is None:
         issues.append(InspectionIssue("missing_board_dimensions", "error",
@@ -143,6 +147,7 @@ def inspect_template(document: TemplateDocument) -> TemplateInspection:
 
     stacks = []
     for stack in document.stacks:
+        check_cancelled()
         members = sorted(tower_by_anchor[(stack.x, stack.y)], key=lambda tile: (tile.z, tile.index))
         levels = tuple(tile.z for tile in members)
         stacks.append(StackInspection((stack.x, stack.y), len(members), levels,
@@ -174,7 +179,9 @@ def inspect_template(document: TemplateDocument) -> TemplateInspection:
     for tile in document.tiles:
         all_by_z[tile.z].append(tile)
     for z, layer in all_by_z.items():
+        check_cancelled()
         for left_index, left in enumerate(layer):
+            check_cancelled()
             for right in layer[left_index + 1:]:
                 if _overlaps(left, right):
                     issues.append(InspectionIssue("same_layer_overlap", "warning", "原有同层Tile重叠，保留原状；补牌不得新增重叠",

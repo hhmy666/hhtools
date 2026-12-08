@@ -6,6 +6,7 @@ uses 2/10. Both complete unfolded rectangles are checked independently.
 from collections import Counter
 from itertools import product
 
+from .cancellation import check_cancelled
 from .geometry import within_bounds
 
 VECTORS = ((0,-1),(-1,0),(0,1),(1,0))
@@ -89,6 +90,7 @@ def tower_fits(x,y,count,direction,points,width,height,gap=0):
     if not within_bounds((x,y),(width,height)):
         return False
     for shift in (0,)+SHIFTS:
+        check_cancelled()
         rect=rectangle(x,y,count,direction,shift)
         if not inside(rect,width,height) or any(not separated(rect,rectangle(*p,shift=shift),gap) for p in points):
             return False
@@ -102,6 +104,7 @@ def towers_separate(a,b,spacing=0):
 
 
 def candidates(document,options,translation):
+    check_cancelled()
     points=source_points(document,translation)
     axes,names=symmetry(document,*translation)
     regions=options['regions']
@@ -121,6 +124,7 @@ def candidates(document,options,translation):
     groups={}
     for x,y in product(range(2,min(14,document.width-2)+1),
                        range(2,min(16,document.height-2)+1)):
+        check_cancelled()
         group=orbit((x,y),axes,names)
         if group in groups: continue
         if not all(('auto' in regions or set(region(px,py))&set(regions)) and

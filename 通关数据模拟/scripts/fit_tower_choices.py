@@ -21,7 +21,7 @@ from pathlib import Path
 from random import Random
 from tempfile import NamedTemporaryFile
 
-from fit_replay_behavior import STEP
+from fit_replay_behavior import STEP, normalize_replay
 from fuuu import CONFIG, enrich
 from scenario_inputs import Entry, Parameters
 from sources import default_repository, model_path, read_template, repository_directory
@@ -183,7 +183,7 @@ def collect(replay_paths, repository, reference):
             for row in csv.DictReader(stream):
                 stats["input_rows"] += 1
                 player = (row["product"], row["user_id"])
-                raw = row["replay_info"]
+                raw = normalize_replay(row["replay_info"])
                 key = (player, row["level_id"], row["level_start_time"], raw)
                 if key in seen:
                     stats["duplicate"] += 1
@@ -231,6 +231,7 @@ def collect(replay_paths, repository, reference):
                 entry, note = enrich(Entry(template, duplicate, params, level_id=level_id, level_index=level_index))
                 if note:
                     stats["default_fuuu"] += 1
+                row["replay_info"] = raw
                 choices, verified, status = _verified_choices(
                     row, data, entry, fuuu.get(entry.fuuu, default_factors), tower_enabled, hidden_type, stages, reference,
                 )

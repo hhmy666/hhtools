@@ -8,7 +8,7 @@ from pathlib import Path
 from random import Random
 
 from app import player_model
-from fit_replay_behavior import STEP
+from fit_replay_behavior import STEP, normalize_replay
 from fit_revive_choices import _reported_decisions
 from replay_check import replay_cases
 from scenario_inputs import Entry, Parameters
@@ -17,7 +17,7 @@ from sources import default_repository, read_template, repository_directory
 
 
 def aligned_actions(replay, bag):
-    steps = [STEP.fullmatch(part) for part in replay.split('|')]
+    steps = [STEP.fullmatch(part) for part in normalize_replay(replay).split('|')]
     if any(step is None for step in steps) or not bag.isascii() or not bag.isdecimal():
         return None
     actions = [step[2] for step in steps]

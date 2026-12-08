@@ -10,6 +10,7 @@ from .geometry import overlap_area, overlap_profile, symmetry_orbit, within_boun
 from .increase_geometry import SHIFTS, rectangle, separated
 from .inspection import inspect_template
 from .placement import Placement, SearchBudget, SearchLimit, _choose_orbits
+from .cancellation import check_cancelled
 from .protobuf_wire import encode_int32, encode_varint, replace_length_delimited
 from .template_reader import decode_template
 
@@ -159,6 +160,7 @@ def _styles_valid(layers,added,units,original_layers,side):
         added_by_z[z].append((x,y))
     direction=1 if side=='bottom' else -1
     for z,points in added_by_z.items():
+        check_cancelled()
         adjacent=layers.get(z+direction,())
         profiles=[overlap_profile(p,adjacent) for p in points]
         new_units={area for profile in profiles for area in profile}
@@ -169,6 +171,7 @@ def _styles_valid(layers,added,units,original_layers,side):
         if len(reference_units)==1 and not new_units.issubset(reference_units):
             return False
     for z,points in layers.items():
+        check_cancelled()
         lower=layers.get(z-1,())
         if not lower:
             continue
@@ -182,6 +185,7 @@ def _styles_valid(layers,added,units,original_layers,side):
                     return False
             elif az==z-1:
                 for upper in points:
+                    check_cancelled()
                     if overlap_area((x,y),upper):
                         profile=overlap_profile(upper,lower)
                         if 4 in profile or (units and not set(profile).issubset(units)):
@@ -193,6 +197,7 @@ def _styles_valid(layers,added,units,original_layers,side):
 
 
 def _candidates(document,layers,z,side,axes,symmetries,towers,units):
+    check_cancelled()
     adjacent=layers.get(z+(1 if side=='bottom' else -1),())
     reference_units={area for p in layers.get(z,()) for area in overlap_profile(p,adjacent) if area in (1,2)}
     direction=1 if side=='bottom' else -1
@@ -200,6 +205,7 @@ def _candidates(document,layers,z,side,axes,symmetries,towers,units):
     groups={}
     seen=set()
     for y in range(2,17):
+        check_cancelled()
         for x in range(2,15):
             orbit=symmetry_orbit((x,y),axes,symmetries)
             if orbit in seen:
@@ -245,7 +251,9 @@ def _choose_covering(candidates,count,upper,budget,accept):
         if not reachable>>left&1: return None
         if not uncovered:
             if left==0:
-                return chosen if accept(chosen) else None
+                accepted = accept(chosen)
+                check_cancelled()
+                return chosen if accepted else None
             rest=[c for i,c in enumerate(candidates) if mask>>i&1]
             extra=_choose_orbits(rest,left,budget,lambda tail:accept(chosen+tail))
             return None if extra is None else chosen+extra
@@ -412,6 +420,7 @@ def _error(code,message):
 
 def build_ordinary_add(source_bytes,options,new_id, *, deadline=None):
     try:
+        check_cancelled()
         options=normalize_ordinary_add_options(options)
         document=decode_template(source_bytes)
         if not isinstance(new_id,str) or not new_id or new_id==document.template_id:

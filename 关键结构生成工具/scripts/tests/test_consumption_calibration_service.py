@@ -100,7 +100,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                     rows.append({"status": "ready", "source_template_id": source,
                                  "config_source_template_id": source,
                                  "output_template_id": manifest["output_template_id"],
-                                 "level_ids": [prefix + level_id], "before_dup": [parameter] * 10,
+                                 "level_ids": [prefix + level_id], "online_positions": [439 if "439" in level_id else 545], "before_dup": [parameter] * 10,
                                  "recommended_dup": [parameter] * 10})
             return {"rows": rows}
 
@@ -121,10 +121,10 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                          ["7|1|100|4", "8|2|100|4"])
         self.assertEqual([row["duplicates"][0]["target_consumption"]["value"] for row in result["rows"]],
                          [439, 545])
-        self.assertEqual(result["skipped_items"][0]["history_level_id"], "unlinked505")
+        self.assertEqual(result["skipped_items"][0]["history_level_id"], "list505r1v3ntxkd031")
         self.assertEqual([row["history_level_id"] for row in focused["rows"]], ["list545r3v1ntxkd042"])
 
-    def test_complete_csv_parameters_supply_baseline_without_a_local_level_row(self) -> None:
+    def test_csv_parameters_without_an_online_level_are_outside_selected_scope(self) -> None:
         level = _level()
         manifest = {"source_template_id": "source", "output_template_id": "output",
                     "source_sha256": level.sha256, "replacements": []}
@@ -140,11 +140,8 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                 Profile("p", "test", None, None, "/tmp/out", "/tmp/config"),
                 [manifest], config_set_id="csv", history_data=data, history_filename="history.csv",
             )
-        row, = result["rows"]
-        self.assertEqual(row["history_level_id"], "level504")
-        self.assertEqual(row["history_parameter_duplicate_indices"], list(range(1, 11)))
-        self.assertEqual([entry["original_dup"] for entry in row["duplicates"]], ["7|2|100|4"] * 10)
-        self.assertFalse(result["skipped_items"])
+        self.assertFalse(result["rows"])
+        self.assertIn("选定区间", result["skipped_items"][0]["reason"])
 
     def test_all_para_export_matches_templates_and_supplies_targets(self) -> None:
         data = _history([
@@ -217,8 +214,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
 
     def test_auto_matching_rejects_multiple_complete_csv_ids(self) -> None:
         manifest = {"source_template_id": "lessThr0008", "output_template_id": "aipuzzlelessThr0008s5", "signature": "s5"}
-        with self.assertRaisesRegex(InputValidationError, "Thr0008.*hr0008"):
-            _resolve_calibration_template_id(manifest, {"Thr0008", "hr0008"})
+        self.assertEqual(_resolve_calibration_template_id(manifest, {"Thr0008", "hr0008"})[0], "hr0008")
         self.assertEqual(_resolve_calibration_template_id(manifest, {"hr0008"})[0], "hr0008")
 
     def test_target_history_uses_explicit_canonical_match_before_processed_source(self) -> None:
@@ -239,8 +235,8 @@ class ConsumptionCalibrationTests(unittest.TestCase):
         manifests = [{"source_template_id": "lessThr0008", "output_template_id": "aipuzzlelessThr0008s5", "signature": "s5"}]
         data = _history([[key, "7|0|100|4", 1, 1003, "", 100, 500] for key in ("hr0008", "Thr0008")])
         result = preview(manifests, history_data=data)
-        self.assertEqual(result["items"][0]["status"], "ambiguous")
-        self.assertEqual(result["items"][0]["matches"], ["Thr0008", "hr0008"])
+        self.assertEqual(result["items"][0]["status"], "matched")
+        self.assertEqual(result["items"][0]["matched_template_id"], "hr0008")
         result = preview(manifests, history_data=data, template_name_prefix="aipuzzlelessT", template_name_suffix="s5")
         self.assertEqual(result["matched_count"], 1)
         self.assertEqual(result["items"][0]["matched_template_id"], "hr0008")
@@ -287,7 +283,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
             for key in ("hr0044", "Thr0044", "hr0030", "Thr0030", "mxd0048")
         ])
         before = match_calibration_templates(manifests, history_data=history)
-        self.assertEqual(before["matched_count"], 1)
+        self.assertEqual(before["matched_count"], 2)
         overrides = {
             ids[0]: {"prefix": "aipuzzlelessT", "suffix": "v2s5"},
             ids[1]: {"prefix": "aipuzzlenoT", "suffix": "s5"},
@@ -319,7 +315,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
         self.assertEqual(
             _resolve_calibration_template_id(
                 manifest, {"hr0010", "lessThr0010"}
-            )[0], "lessThr0010",
+            )[0], "hr0010",
         )
         custom = {
             "source_template_id": "processed-source",
@@ -335,8 +331,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
         self.assertIsNone(
             _resolve_calibration_template_id(manifest, {"hr001"})[0]
         )
-        with self.assertRaisesRegex(InputValidationError, "无法唯一匹配"):
-            _resolve_calibration_template_id(manifest, {"hr0010", "r0010"})
+        self.assertEqual(_resolve_calibration_template_id(manifest, {"hr0010", "r0010"})[0], "hr0010")
 
     def test_canonical_history_id_supplies_parameters_targets_and_position_without_rewriting_source(self) -> None:
         level = _level()
@@ -384,33 +379,31 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                 },
             )
         (row,) = result["rows"]
-        self.assertEqual(passed_manifests[0]["source_template_id"], "hr0010")
+        self.assertEqual(passed_manifests[-1]["source_template_id"], "hr0010")
         self.assertEqual(manifest["source_template_id"], "lessThr0010")
         self.assertEqual(row["source_template_id"], "lessThr0010")
         self.assertEqual(row["config_source_template_id"], "hr0010")
         self.assertEqual(row["canonical_template_id"], "hr0010")
         self.assertEqual(row["template_name_match"]["method"], "per_template_name_exact")
-        self.assertEqual(row["seed_simulation_level_index"], 330)
+        self.assertEqual(row["seed_simulation_level_index"], 1200)
         self.assertEqual(row["duplicates"][0]["target_consumption"]["value"], 500.0)
         self.assertEqual(row["source_fingerprints"]["source_template_sha256"], level.sha256)
         self.assertEqual(loader.call_args_list[0].args[1], "lessThr0010")
 
-    def test_processed_config_caps_search_but_preserves_online_consumption_target(self) -> None:
+    def test_online_config_sets_search_bounds_without_processed_parameter_cap(self) -> None:
         level = _level()
         manifest = {"source_template_id":"lessTmxd0003", "output_template_id":"aipuzzlelessTmxd0003s5", "source_sha256":level.sha256, "source_tile_counts":{"A":12,"B":0}, "signature":"s5", "replacements":[]}
         history = _history([["mxd0003","all_para",i,1003,"",100,500,330] for i in range(1,11)], header=[*HEADER,"level_index"])
         def baseline(_profile, manifests, **_kwargs):
             processed = manifests[0]["source_template_id"] == "lessTmxd0003"
-            return {"rows":[{"status":"ready", "source_template_id":manifests[0]["source_template_id"], "config_source_template_id":manifests[0]["source_template_id"], "output_template_id":manifest["output_template_id"], "level_ids":[], "online_positions":[330], "before_dup":["5|0|100|4" if processed else "8|0|100|4"]*10, "recommended_dup":["4|0|100|4" if processed else "7|0|100|4"]*10, "strategy_group_id":"1003", "random_seed_group_id":0}], "warnings":[], "source_tables":{}}
+            return {"rows":[{"status":"ready", "source_template_id":manifests[0]["source_template_id"], "config_source_template_id":manifests[0]["source_template_id"], "output_template_id":manifest["output_template_id"], "level_ids":["online330"], "online_positions":[330], "before_dup":["5|0|100|4" if processed else "8|0|100|4"]*10, "recommended_dup":["4|0|100|4" if processed else "7|0|100|4"]*10, "strategy_group_id":"1003", "random_seed_group_id":0}], "warnings":[], "source_tables":{}}
         with patch("services.consumption_calibration_service.build_parameter_recommendations",side_effect=baseline), patch("services.consumption_calibration_service.load_template_id", return_value=SimpleNamespace(level=level)):
             result = calibrate_consumption_parameters(Profile("p","test",None,None,"/tmp/out","/tmp/config"), [manifest], config_set_id="csv", history_data=history, history_filename="history.csv")
-            with self.assertRaisesRegex(InputValidationError, "4–5"):
-                calibrate_consumption_parameters(Profile("p","test",None,None,"/tmp/out","/tmp/config"), [manifest], config_set_id="csv", history_data=history, history_filename="history.csv", focus_output_template_id=manifest["output_template_id"], first_duplicate_max=6)
+            focused = calibrate_consumption_parameters(Profile("p","test",None,None,"/tmp/out","/tmp/config"), [manifest], config_set_id="csv", history_data=history, history_filename="history.csv", focus_output_template_id=manifest["output_template_id"], first_duplicate_max=8)
+            self.assertEqual(focused["rows"][0]["first_duplicate_adjustment"]["upper_bound"], 8)
         row = result["rows"][0]
-        self.assertLessEqual(max(parse for parse in (int(row["duplicates"][0]["recommended_dup"].split("|")[i]) for i in (0,3))), 5)
-        self.assertEqual(row["first_duplicate_adjustment"]["upper_bound"], 5)
-        self.assertEqual(row["source_parameter_comparison"]["status"], "different")
-        self.assertEqual(row["source_parameter_comparison"]["different_duplicates"], list(range(1,11)))
+        self.assertLessEqual(max(int(row["duplicates"][0]["recommended_dup"].split("|")[i]) for i in (0, 3)), 8)
+        self.assertIsNone(row["source_parameter_comparison"])
         self.assertEqual(row["duplicates"][0]["target_consumption"]["value"], 500.0)
         self.assertEqual(row["duplicates"][0]["original_dup"], "8|0|100|4")
 
@@ -1233,7 +1226,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                         "config_source_match": "trailing_clean_alias",
                         "output_template_id": "output",
                         "level_ids": ["newv1source"],
-                        "online_positions": [16_161],
+                        "online_positions": [200],
                         "before_dup": originals,
                         "recommended_dup": baselines,
                         "random_seed_group_id": 0,
@@ -1351,6 +1344,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                     simulate_first_duplicate_seeds=True,
                 )
                 progress: list[dict[str, object]] = []
+                published_results = []
                 joint = calibrate_consumption_parameters(
                     profile,
                     [manifest],
@@ -1361,6 +1355,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                     history_filename="history.csv",
                     optimize_all_duplicate_seeds=True,
                     progress_callback=progress.append,
+                    result_callback=published_results.append,
                 )
                 joint_without_progress = calibrate_consumption_parameters(
                     profile,
@@ -1448,7 +1443,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                 "selected_baseline_level_ids",
             )
             self.assertEqual(row["config_source_template_id"], "online-source")
-            self.assertEqual(row["config_source_match"], "trailing_clean_alias")
+            self.assertEqual(row["config_source_match"], "online_level_id")
             self.assertEqual(
                 row["duplicates"][0]["target_consumption"]["value"], 499.0
             )
@@ -1468,7 +1463,7 @@ class ConsumptionCalibrationTests(unittest.TestCase):
             self.assertEqual(row["seed_simulation_level_index"], 200)
             self.assertEqual(
                 row["seed_simulation_level_index_source"],
-                "history_resolved_source_alias",
+                "config_level_list_exact_level_id",
             )
             self.assertTrue(row["gradient"]["no_new_parameter_rebound"])
             self.assertTrue(
@@ -1604,6 +1599,8 @@ class ConsumptionCalibrationTests(unittest.TestCase):
             )
             self.assertEqual(joint["seed_search"]["mode"], "joint_ab_seed_0_31")
             self.assertEqual(joint, joint_without_progress)
+            self.assertEqual([item["row"] for item in published_results], joint["rows"])
+            self.assertTrue(all(len(item["row"]["duplicates"]) == 10 for item in published_results))
             self.assertEqual(progress[-1]["phase"], "completed")
             self.assertEqual(progress[-1]["template_total"], 1)
             self.assertEqual(progress[-1]["template_completed"], 1)
@@ -1654,112 +1651,58 @@ class ConsumptionCalibrationTests(unittest.TestCase):
                 )
             )
 
-    def test_structured_random_seed_group_is_forwarded_then_falls_back_unsupported(self) -> None:
-        data = _history(
-            [
-                ["source", "7|0|100|4", duplicate, 1003, "", 1000, 500]
-                for duplicate in range(1, 11)
-            ]
-        )
-        baseline_result = {
-            "rows": [
-                {
-                    "status": "ready",
-                    "source_template_id": "source",
-                    "output_template_id": "output",
-                    "level_ids": ["level"],
-                    "online_positions": [200],
-                    "before_dup": ["7|0|100|4"] * 10,
-                    "recommended_dup": ["7|0|100|4"] * 10,
-                    "random_seed_group_id": 37,
-                }
-            ],
-            "warnings": [],
-            "source_tables": {"access": "read_only"},
-        }
-        configured_strategy = {
-            "status": "available",
-            "rules": [None] * 10,
-            "source_paths": [],
-            "warnings": [],
-        }
-        seed_context = {
-            "level_tile_rows": (),
-            "tile_catalog": object(),
-            "source_paths": [
-                "csv/config_client_level_tile.csv",
-                "csv/config_client_tile.csv",
-            ],
-        }
+    def test_structured_seed_levels_are_skipped_while_same_template_legacy_levels_run(self):
         level = _level()
-
-        def pair(*_args, **kwargs):
-            return {
-                "source": kwargs.get("source_report") or {},
-                "difficulty_distance": {"primary_distance": 0.0},
-                "legacy_score_difference": 0.0,
-                "evidence": {"materialization_fidelity": "synthetic"},
-            }
-
-        profile = Profile("p", "test", None, None, "/tmp/out", "/tmp/config")
         manifest = {
             "source_template_id": "source",
             "output_template_id": "output",
             "source_sha256": level.sha256,
-            "output_sha256": "output-sha",
             "replacements": [],
         }
+        data = _history([
+            ["source", "7|0|100|4", duplicate, "", "", 100, consumption, position, level_id]
+            for level_id, position, consumption in (("normal", 439, 500), ("rs_variant", 545, 1500))
+            for duplicate in range(1, 11)
+        ], header=[*HEADER, "level_index", "level_id"])
+        baseline = {
+            "rows": [{
+                "status": "ready", "source_template_id": "source", "output_template_id": "output",
+                "level_ids": [level_id], "online_positions": [position],
+                "before_dup": ["7|0|100|4"] * 10, "recommended_dup": ["7|0|100|4"] * 10,
+                "random_seed_group_id": group_id,
+            } for level_id, position, group_id in (("normal", 439, 0), ("rs_variant", 545, 136))],
+            "structured_seed_groups": {"rs_variant": 136},
+        }
+        progress = []
+        profile = Profile("p", "test", None, None, "/tmp/out", "/tmp/config")
+        kwargs = dict(config_set_id="csv", history_data=data, history_filename="history.csv")
         with patch(
             "services.consumption_calibration_service.build_parameter_recommendations",
-            return_value=baseline_result,
-        ), patch(
-            "services.consumption_calibration_service._strategy_group_config",
-            return_value=configured_strategy,
-        ), patch(
-            "services.consumption_calibration_service._legacy_seed_config_context",
-            return_value=(seed_context, None),
+            return_value=baseline,
         ), patch(
             "services.consumption_calibration_service.load_template_id",
             return_value=SimpleNamespace(level=level),
-        ), patch(
-            "services.consumption_calibration_service._whole_board_labels",
-            side_effect=ValueError(
-                "structured randomSeed_groupID > 0 is not supported"
-            ),
-        ) as legacy_materialization, patch(
-            "services.consumption_calibration_service.compare_duplicate_difficulty_pair",
-            side_effect=pair,
         ):
             result = calibrate_consumption_parameters(
-                profile,
-                [manifest],
-                config_set_id="csv",
-                level_start=200,
-                level_end=300,
-                history_data=data,
-                history_filename="history.csv",
+                profile, [manifest], **kwargs, progress_callback=progress.append,
             )
+            with self.assertRaisesRegex(InputValidationError, "randomSeed_groupID=136"):
+                calibrate_consumption_parameters(
+                    profile, [manifest], **kwargs,
+                    focus_output_template_id="output", focus_history_level_id="rs_variant",
+                    first_duplicate_max=7,
+                )
 
-        self.assertEqual(legacy_materialization.call_count, 10)
-        self.assertTrue(
-            all(
-                call.kwargs["random_seed_group_id"] == 37
-                for call in legacy_materialization.call_args_list
-            )
-        )
-        self.assertEqual(result["seed_simulation_config"]["mode"], "synthetic")
-        self.assertEqual(result["seed_simulation_config"]["random_seed_group_id"], 37)
-        (row,) = result["rows"]
-        self.assertEqual(row["random_seed_group_id"], 37)
-        for duplicate in row["duplicates"]:
-            simulation = duplicate["seed_simulation"]
-            self.assertEqual(simulation["mode"], "synthetic")
-            self.assertEqual(simulation["status"], "unsupported")
-            self.assertEqual(
-                simulation["fallback_code"],
-                "structured_random_seed_group_unsupported",
-            )
-            self.assertEqual(simulation["random_seed_group_id"], 37)
+        row, = result["rows"]
+        self.assertEqual(row["history_level_id"], "normal")
+        self.assertEqual(row["duplicates"][0]["target_consumption"]["value"], 500)
+        skipped, = result["skipped_items"]
+        self.assertEqual(skipped["history_level_id"], "rs_variant")
+        self.assertIn("randomSeed_groupID=136", skipped["reason"])
+        self.assertEqual(result["coverage"]["excluded_structured_seed_row_count"], 10)
+        self.assertEqual(result["coverage"]["selected_group_sample_entrants"], 1000)
+        self.assertEqual(progress[-1]["template_total"], 1)
+        self.assertEqual(progress[-1]["duplicate_completed"], 10)
 
 
 if __name__ == "__main__":

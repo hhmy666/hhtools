@@ -28,7 +28,7 @@ assert.ok(helpMarkup.includes('id="help-start-link"'), "help header must provide
 assert.ok(helpMarkup.includes("规则与证据"), "the rules group must use a clear section title");
 
 for (const requiredCopy of [
-  "StrategyGroupId 非必需",
+  "不要求历史 CSV 提供",
   "不推荐不等于禁止",
   "一键配置新参数",
   "目标消耗校准",

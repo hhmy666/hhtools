@@ -14,6 +14,7 @@
   <script src="/assets/parameter-config.js" defer></script>
   <script src="/assets/increase-ui.js" defer></script>
   <script src="/assets/ordinary-add-ui.js" defer></script>
+  <script src="/assets/batch-workspaces.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
@@ -45,10 +46,11 @@
 
     <main class="main-content" id="main-content">
       <details class="rerun-progress-panel card" id="rerun-progress-panel" hidden>
-        <summary><span id="rerun-progress-title">正在重新生成</span><strong id="rerun-progress-count" role="status">0 / 0</strong></summary>
+        <summary><span id="rerun-progress-title">正在重新生成</span><strong id="rerun-progress-count" role="status">0 / 0</strong><button class="row-action dismiss-progress" id="dismiss-rerun-progress" type="button" aria-label="关闭重新生成进度" hidden>关闭</button></summary>
         <div class="rerun-progress-body">
+          <p id="rerun-progress-templates" class="rerun-template-ids"></p>
           <progress id="rerun-progress-meter" aria-label="本次重新生成进度"></progress>
-          <p id="rerun-progress-note"></p>
+          <p id="rerun-progress-note"></p><div class="rerun-progress-actions"><button class="row-action" id="locate-rerun-template" type="button">定位到新生成模板</button><button class="row-action" data-stop-job type="button">终止生成</button></div>
         </div>
       </details>
       <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
@@ -78,7 +80,7 @@
                 <textarea id="template-ids" class="resize-none" rows="6" spellcheck="false" placeholder="每行一个模板 ID，例如：&#10;mxd0057v1&#10;hr0029&#10;hr0044" aria-describedby="template-ids-help"></textarea>
                 <div class="field-hint" id="template-ids-help"><span id="template-id-count">已输入 0 项</span><span>不需要 _m.bytes 后缀</span></div>
               </div>
-              <div class="source-choice field"><label for="source-repository">读取来源</label><select id="source-repository"><option value="tile">Tile 仓</option><option value="template">模板仓</option></select></div>
+              <div class="source-choice field"><label for="source-repository">读取来源</label><select id="source-repository"><option value="template" selected>模板仓</option><option value="tile">Tile 仓</option></select></div>
             </div>
             <div class="import-panel" id="import-files-panel" role="tabpanel" aria-labelledby="import-files-tab" hidden>
               <input class="visually-hidden-file" id="template-files" name="files" type="file" accept=".bytes" multiple aria-describedby="template-files-help">
@@ -115,7 +117,7 @@
               <h1 id="flow-two-title" tabindex="-1">配置塔保留与补牌规则</h1>
               <p>统一设置本批次参数，也可单独调整某个模板。</p>
             </div>
-            <button class="secondary-button" type="button" data-go-step="1">返回导入</button>
+            <div class="heading-actions"><button class="secondary-button" id="return-generation-button" type="button" hidden>返回生成页</button><button class="secondary-button" id="return-import-button" type="button" data-go-step="1">返回导入</button></div>
           </div>
 
           <form id="configuration-form" novalidate>
@@ -134,7 +136,7 @@
                   </div>
                   <div id="increase-parameter-fields" hidden></div>
                   <div class="form-grid" id="batch-parameter-fields">
-                    <div class="field"><label for="batch-replenish-type">非塔补牌类型</label><select id="batch-replenish-type" aria-describedby="batch-replenish-help"><option value="auto">自动（原规则）</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><p id="batch-replenish-help">以A/B为主时，少量另一类用于补齐最终三张成组，并邻近原非塔同类。</p></div>
+                    <div class="field"><label for="batch-replenish-type">非塔补牌类型</label><select id="batch-replenish-type"><option value="auto">自动（按三张成组）</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select></div>
                     <div class="field">
                       <label for="placement-strategy">补牌位置</label>
                       <select id="placement-strategy" name="placement_strategy">
@@ -186,6 +188,14 @@
                   <div id="tower-fields" class="tower-fields"><p class="empty-copy">暂无可配置的塔堆。</p></div>
                 </div>
                 <div class="generation-actions">
+                  <section class="card batch-execution-settings" aria-labelledby="batch-execution-title">
+                    <h2 class="card-title" id="batch-execution-title">分批与并行</h2>
+                    <div class="form-grid">
+                      <div class="field"><label for="workspace-batch-count-input">子批次数</label><input id="workspace-batch-count-input" type="number" min="1" step="1" value="" placeholder="自动" aria-describedby="workspace-split-summary"></div>
+                      <div class="field"><label for="generation-concurrency-input">同时运行批次数</label><select id="generation-concurrency-input" data-generation-concurrency aria-describedby="generation-concurrency-help"><option value="auto" selected>自动</option><option value="1">1批</option><option value="2">2批</option><option value="3">3批</option><option value="4">4批</option><option value="5">5批</option><option value="6">6批</option><option value="7">7批</option><option value="8">8批</option></select></div>
+                    </div>
+                    <p class="field-help" id="workspace-split-summary">导入模板后自动分批。</p><p class="field-help" id="generation-concurrency-help" data-execution-summary>全工具共用 · 超出并行名额的批次自动排队</p>
+                  </section>
                   <button class="primary-button" id="generate-button" type="submit">开始生成<svg aria-hidden="true"><use href="/assets/icons.svg#arrow"></use></svg></button>
                 </div>
               </div>
@@ -201,10 +211,22 @@
               <p id="export-availability-hint" role="status" aria-live="polite"></p>
             </div>
             <div class="heading-actions">
-              <button class="secondary-button" type="button" data-go-step="2">返回配置</button>
+              <button class="secondary-button" data-stop-job type="button" hidden>终止生成</button><button class="secondary-button" type="button" id="return-configuration-button">返回配置</button>
               <button class="primary-button" id="preview-export-button" type="submit" form="export-form" disabled>预览导出</button>
             </div>
           </div>
+
+          <section id="batch-workspace" class="batch-workspace" aria-label="分批生成工作台" hidden>
+            <section class="card workspace-overview" aria-labelledby="workspace-progress-title">
+              <div class="workspace-overview-heading"><div><h2 class="card-title" id="workspace-progress-title">全部批次总进度</h2><p id="workspace-total-count">正在准备全部模板…</p></div><span class="status-pill neutral" id="workspace-batch-count">共0批</span><strong id="workspace-total-percent">0%</strong></div>
+              <progress id="workspace-total-progress" max="100" value="0" aria-labelledby="workspace-progress-title"></progress>
+              <div class="workspace-overview-footer"><p id="workspace-total-status" role="status">正在准备批次…</p><div class="workspace-global-actions"><label for="workspace-concurrency">同时运行</label><select id="workspace-concurrency" data-generation-concurrency><option value="auto" selected>自动</option><option value="1">1批</option><option value="2">2批</option><option value="3">3批</option><option value="4">4批</option><option value="5">5批</option><option value="6">6批</option><option value="7">7批</option><option value="8">8批</option></select><button class="secondary-button" id="workspace-stop-all" type="button" disabled>终止全部批次</button><button class="secondary-button" id="workspace-download-all" type="button">下载全部批次 ZIP</button><button class="primary-button" id="workspace-export-all" type="button">导出全部批次</button></div></div>
+            </section>
+            <div class="batch-tabs" id="batch-tabs" role="tablist" aria-label="选择当前批次"></div>
+            <p class="batch-frame-label" id="batch-frame-label">各批独立计算，可切换查看。</p>
+            <p id="workspace-preparing" class="empty-copy" role="status">正在准备批次…</p>
+            <div class="batch-frames" id="batch-frames"></div>
+          </section>
 
           <div class="task-stack" id="task-panel">
             <div class="card task-card">
@@ -220,13 +242,13 @@
             <div class="result-summary" aria-label="生成结果汇总"><span>共 <strong id="metric-input">0</strong> 个模板</span><span id="metric-pass">0 个通过</span><span id="metric-fail">0 个失败</span><span id="metric-noop">0 个无需优化</span></div>
             <div class="result-selection-toolbar" aria-label="批量调整模板">
               <span id="result-selection-count" aria-live="polite">已选 0 个模板</span>
-              <div class="result-selection-actions"><button class="row-action" id="select-failed-templates" type="button">选择失败项</button><button class="row-action" id="clear-result-selection" type="button" disabled>清空选择</button><button class="secondary-button" id="batch-center-button" type="button" disabled>批量居中新模板</button><button class="secondary-button" id="batch-rerun-button" type="button" disabled>批量修改参数并重跑</button></div>
+              <div class="result-selection-actions"><button class="row-action" id="select-failed-templates" type="button">选择失败项</button><button class="row-action" id="clear-result-selection" type="button" disabled>清空选择</button><button class="secondary-button" id="batch-center-button" type="button" disabled>批量居中新模板</button><button class="secondary-button" id="batch-rerun-button" type="button" disabled>批量修改参数并重跑</button><button class="secondary-button" id="pin-selected-templates" type="button" disabled>批量置顶所选模板</button></div>
             </div>
-            <div id="batch-center-progress-panel" class="batch-center-progress" hidden>
-              <div class="import-progress-labels"><strong id="batch-center-progress-title">正在居中新模板</strong><strong id="batch-center-progress-value">0%</strong></div>
+            <details id="batch-center-progress-panel" class="batch-center-progress" hidden>
+              <summary><span class="import-progress-labels"><strong id="batch-center-progress-title">正在居中新模板</strong><strong id="batch-center-progress-value">0%</strong></span></summary>
               <progress id="batch-center-progress" max="100" value="0" aria-label="批量居中新模板进度"></progress>
               <p class="file-meta" id="batch-center-status" role="status" aria-live="polite"></p>
-            </div>
+            </details>
             <div class="table-scroll" role="region" aria-label="生成与验收明细表，可横向滚动" tabindex="0">
               <table class="result-table">
                 <thead><tr><th class="result-select-cell"><label class="visually-hidden" for="select-all-result-templates">选择全部可重跑模板</label><input id="select-all-result-templates" type="checkbox"></th><th>原模板 ID</th><th>新模板 ID</th><th>塔占比变化</th><th id="result-quantity-heading">挪动 Tile</th><th>验收状态</th><th>预览图</th><th>操作</th></tr></thead>
@@ -343,6 +365,7 @@
           <div><h1 id="history-title" tabindex="-1">运行记录</h1></div>
           <button class="secondary-button" id="refresh-history" type="button">刷新记录</button>
         </div>
+        <section class="card workspace-history" id="workspace-history" aria-labelledby="workspace-history-title" hidden><h2 class="card-title" id="workspace-history-title">分批生成记录</h2><div id="workspace-history-list"></div></section>
         <div class="card">
           <div class="card-heading"><h2 class="card-title">最近运行</h2></div>
           <div class="table-scroll" role="region" aria-label="运行记录表，可横向滚动" tabindex="0"><table><thead><tr><th>任务编号</th><th>最后更新时间</th><th>输入模板数</th><th>状态</th><th>操作</th></tr></thead><tbody id="history-table-body"><tr><td colspan="5" class="table-empty">暂无任务记录。</td></tr></tbody></table></div>
@@ -429,6 +452,15 @@
     <div class="dialog-actions"><button class="secondary-button" id="parameter-preview-cancel" type="button" data-close-dialog="parameter-preview-dialog">取消</button><button class="primary-button" id="parameter-confirm-write" type="button">确认追加</button></div>
   </dialog>
 
+  <dialog class="wide-dialog" id="workspace-export-dialog" aria-labelledby="workspace-export-title" aria-describedby="workspace-export-description">
+    <div class="dialog-header"><h2 id="workspace-export-title">导出全部批次</h2><button class="icon-button" type="button" data-close-dialog="workspace-export-dialog" aria-label="关闭全部批次导出"><svg aria-hidden="true"><use href="/assets/icons.svg#close"></use></svg></button></div>
+    <p id="workspace-export-description">统一导出各批已保存并通过验收的新模板，不受单批勾选影响；未保存草稿不在此范围。同名自动加v2、v3，不覆盖已有文件。</p>
+    <div class="field"><label for="workspace-export-directory">导出目录</label><input id="workspace-export-directory" type="text"></div>
+    <progress id="workspace-export-progress" max="100" value="0" aria-label="全部批次导出总进度" hidden></progress><p id="workspace-export-feedback" role="status">预览后可确认写入。</p>
+    <div id="workspace-export-list" class="workspace-export-list"></div>
+    <div class="dialog-actions"><button class="secondary-button" type="button" data-close-dialog="workspace-export-dialog">返回检查</button><button class="primary-button" id="workspace-export-confirm" type="button" disabled>确认导出全部批次</button></div>
+  </dialog>
+
   <dialog id="binding-dialog" aria-labelledby="binding-dialog-title" aria-describedby="binding-dialog-description">
     <div class="dialog-header"><div><p class="section-kicker">首次使用</p><h2 id="binding-dialog-title">确认模板库路径</h2></div></div>
     <p id="binding-dialog-description">工具已根据固定目录后缀自动发现路径。请确认当前项目的候选路径，或点「修改路径」选择目录。也可以稍后配置并直接上传模板文件。</p>
@@ -448,14 +480,21 @@
     </div>
   </dialog>
 
+  <dialog id="generation-choice-dialog" aria-labelledby="generation-choice-title" aria-describedby="generation-choice-description">
+    <div class="dialog-header"><h2 id="generation-choice-title">使用修改后的配置生成</h2><button class="icon-button" type="button" data-close-dialog="generation-choice-dialog" aria-label="撤回本次配置修改"><svg aria-hidden="true"><use href="/assets/icons.svg#close"></use></svg></button></div>
+    <p id="generation-choice-description">选择新建一批，或终止当前生成后新建一批。关闭此窗口会撤回本次配置修改。</p>
+    <div class="inline-feedback" id="generation-choice-feedback" role="status" hidden><span></span></div>
+    <div class="dialog-actions"><button class="secondary-button" type="button" data-generate-choice="new">新增生成</button><button class="primary-button" type="button" data-generate-choice="replace">终止当前生成并重新生成</button></div>
+  </dialog>
+
   <dialog class="wide-dialog" id="rerun-dialog" aria-labelledby="rerun-dialog-title" aria-describedby="rerun-dialog-description">
     <div class="dialog-header"><div><h2 id="rerun-dialog-title">调整参数并重新验收</h2></div><button class="icon-button" type="button" data-close-dialog="rerun-dialog" aria-label="关闭单模板重跑"><svg aria-hidden="true"><use href="/assets/icons.svg#close"></use></svg></button></div>
-    <p id="rerun-dialog-description">只重跑当前模板，其他模板不受影响。可填入已验收方案，也可手动调整。</p>
+    <div id="rerun-source-info" class="rerun-source-info" role="note"></div><p id="rerun-dialog-description">只重跑当前模板，其他模板不受影响。可填入已验收方案，也可手动调整。</p>
     <form id="rerun-form" novalidate>
       <input id="rerun-template-key" name="template_key" type="hidden">
       <div class="recommendation-box" id="rerun-recommendations">暂无参数建议。</div>
       <div class="form-grid">
-        <div class="field"><label for="rerun-replenish-type">非塔补牌类型</label><select id="rerun-replenish-type" aria-describedby="rerun-replenish-help"><option value="auto">自动</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><p id="rerun-replenish-help">“为主”会用少量另一类补齐三张成组，并邻近原非塔同类。</p><div id="rerun-replenish-guidance" class="replenish-guidance"></div></div>
+        <div class="field"><label for="rerun-replenish-type">非塔补牌类型</label><select id="rerun-replenish-type"><option value="auto">自动</option><option value="majority_A">以 A Tile 为主</option><option value="majority_B">以 B Tile 为主</option><option value="preserve">与原搬出牌类型一致</option><option value="A">全部补 A</option><option value="B">全部补 B</option></select><div id="rerun-replenish-guidance" class="replenish-guidance"></div></div>
         <div class="field"><label for="rerun-strategy">补牌位置策略</label><select id="rerun-strategy" aria-describedby="rerun-strategy-help"><option value="top_first">顶层优先</option><option value="bottom_first">底层优先</option><option value="balanced">五五开</option><option value="seeded_random">随机</option></select><p id="rerun-strategy-help">随机策略使用下方种子。</p></div>
         <div class="field"><label for="rerun-min-ratio">塔 Tile 占比下限</label><div class="input-suffix"><input id="rerun-min-ratio" type="number" min="0" max="100" step="0.1" aria-describedby="rerun-min-ratio-help"><span>%</span></div><p id="rerun-min-ratio-help">结果可等于下限；清空塔时上下限都填 0。</p></div>
         <div class="field"><label for="rerun-ratio">塔 Tile 占比上限</label><div class="input-suffix"><input id="rerun-ratio" type="number" min="0" max="100" step="0.1" aria-describedby="rerun-ratio-help"><span>%</span></div><p id="rerun-ratio-help">不能高于各原模板塔占比；0为去塔。</p></div>
@@ -543,5 +582,6 @@
     <p id="manual-layer-delete-description"></p>
     <div class="dialog-actions"><button class="secondary-button" type="button" data-close-dialog="manual-layer-delete-dialog">取消</button><button class="primary-button" id="manual-layer-delete-confirm" type="button">确认删除</button></div>
   </dialog>
+  <nav class="page-navigation" id="page-navigation" aria-label="生成列表快速滚动" hidden><button id="back-to-top" type="button" hidden>↑ 回顶</button><button id="go-to-bottom" type="button" hidden>↓ 去底</button></nav>
 </body>
 </html>

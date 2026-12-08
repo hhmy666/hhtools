@@ -17,6 +17,8 @@ import re
 import subprocess
 import sys
 import secrets
+import signal
+import threading
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,7 +45,7 @@ def choose_local_directory():
 TOOL_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_ROOT = TOOL_ROOT / "frontend"
 SERVICE_ID = "tile-family.tower-ratio-reducer-tool"
-APP_VERSION = "0.9.5"
+APP_VERSION = "0.9.6"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 LAST_PORT = 8775
@@ -70,8 +72,19 @@ class LocalServer(ThreadingHTTPServer):
             handler = handler_or_application
         elif handler_or_application is not None:
             application = handler_or_application
-        super().__init__(server_address, handler)
         self.application = application
+        self.workspace_service = None
+        self.workspace_application = None
+        self.workspace_service_lock = threading.Lock()
+        super().__init__(server_address, handler)
+
+    def server_close(self):
+        if self.workspace_service is not None:
+            self.workspace_service.close()
+        application = self.application
+        if application is not None and callable(getattr(application, 'close', None)):
+            application.close()
+        super().server_close()
 
 
 def create_server(address, application):
@@ -170,7 +183,36 @@ class RequestHandler(BaseHTTPRequestHandler):
         if app is None:
             raise ApiError(503, "service_not_ready", "本地服务尚未就绪")
         if path == "/api/bootstrap" and method == "GET":
-            return 200, app.bootstrap(), {}
+            payload = app.bootstrap()
+            payload['batch_workspaces'] = self._workspaces().list_recent()
+            return 200, payload, {}
+        if path == '/api/execution' and method == 'PUT':
+            return 200, app.update_execution(self._read_json()), {}
+        if path == '/api/execution' and method == 'GET':
+            return 200, app.execution_settings(), {}
+        if path == '/api/workspaces' and method == 'POST':
+            return 202, self._workspaces().create(self._read_json()), {}
+        if path == '/api/workspaces' and method == 'GET':
+            return 200, {'workspaces': self._workspaces().list_recent()}, {}
+        match = re.fullmatch(r'/api/workspaces/(workspace-[0-9a-f]{32})(?:/(jobs|export|download|stop))?', path)
+        if match:
+            workspace_id, operation = match.groups()
+            service = self._workspaces()
+            if operation is None and method == 'GET':
+                return 200, service.get(workspace_id), {}
+            if operation == 'jobs' and method == 'POST':
+                return 200, service.attach(workspace_id, self._read_json()), {}
+            if operation == 'stop' and method == 'POST':
+                return 202, service.stop(workspace_id, self._read_json()), {}
+            if operation == 'export' and method == 'POST':
+                return 200, service.export(workspace_id, self._read_json()), {}
+            if operation == 'download' and method == 'POST':
+                payload = self._read_json()
+                if (type(payload) is not dict or set(payload)-{'naming_rule'}
+                        or ('naming_rule' in payload and type(payload['naming_rule']) is not str)):
+                    raise ApiError(400, 'invalid_request', '全部批次下载仅支持可选的命名规则')
+                raw, filename, content_type = service.download(workspace_id, payload.get('naming_rule'))
+                return 200, raw, {'Content-Type': content_type, 'Content-Disposition': 'attachment; filename="' + filename + '"'}
         if path == "/api/settings" and method == "GET":
             return 200, app.get_settings(), {}
         if path == "/api/settings" and method == "PUT":
@@ -225,9 +267,18 @@ class RequestHandler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/api/jobs/(job-[0-9a-f]{32})", path)
         if match and method == "GET":
             return 200, app.job_payload(match.group(1)), {}
+        match = re.fullmatch(r"/api/jobs/(job-[0-9a-f]{32})/thumbnail/(tpl-[0-9a-f]{32})", path)
+        if match and method == 'GET':
+            return 200, app.template_thumbnail(match.group(1), match.group(2)), {}
         match = re.fullmatch(r"/api/jobs/(job-[0-9a-f]{32})/preview/(tpl-[0-9a-f]{32})", path)
         if match and method == "GET":
             return 200, app.template_preview(match.group(1), match.group(2)), {}
+        match = re.fullmatch(r"/api/jobs/(job-[0-9a-f]{32})/stop", path)
+        if match and method == 'POST':
+            return 202, app.stop_job(match.group(1), self._read_json()), {}
+        match = re.fullmatch(r"/api/jobs/(job-[0-9a-f]{32})/import", path)
+        if match and method == 'POST':
+            return 200, app.import_job_sources(match.group(1), self._read_json()), {}
         match = re.fullmatch(r"/api/jobs/(job-[0-9a-f]{32})/rerun/(tpl-[0-9a-f]{32})", path)
         if match and method == "POST":
             return 202, app.rerun(match.group(1), match.group(2), self._read_json()), {}
@@ -271,6 +322,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         if method not in ("GET", "POST", "PUT"):
             raise ApiError(405, "method_not_allowed", "该路径不支持此请求方法")
         raise ApiError(404, "not_found", "未找到该本地接口")
+
+    def _workspaces(self):
+        with self.server.workspace_service_lock:
+            if self.server.workspace_application is not self.application:
+                try:
+                    from scripts.tower_reducer.batch_workspace import BatchWorkspaces
+                except ImportError:
+                    from tower_reducer.batch_workspace import BatchWorkspaces
+                self.server.workspace_service = BatchWorkspaces(self.application)
+                self.server.workspace_application = self.application
+        return self.server.workspace_service
 
     def _content_length(self):
         ApiError, _ = _api_types()
@@ -363,11 +425,11 @@ class RequestHandler(BaseHTTPRequestHandler):
     def _security_headers(self):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
-                         "script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+                         "script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self'; frame-ancestors 'self'")
 
     def _respond(self, status, body, content_type, headers=None):
         try:
@@ -465,9 +527,15 @@ def main():
     print("本地服务已启动：{}".format(address), flush=True)
     if args.open:
         webbrowser.open(address)
+    def request_stop(_signum, _frame):
+        raise KeyboardInterrupt
+    previous_term_handler = signal.signal(signal.SIGTERM, request_stop)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
-    finally: server.server_close()
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try: server.server_close()
+        finally: signal.signal(signal.SIGTERM, previous_term_handler)
     return 0
 
 

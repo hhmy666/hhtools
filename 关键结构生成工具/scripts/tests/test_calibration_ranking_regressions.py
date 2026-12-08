@@ -134,7 +134,7 @@ class CalibrationRankingRegressions(unittest.TestCase):
                 "status": "ready", "source_template_id": source_id,
                 "config_source_template_id": source_id,
                 "output_template_id": manifest["output_template_id"],
-                "level_ids": [], "online_positions": [334],
+                "level_ids": ["online334"], "online_positions": [334],
                 "before_dup": ["9|3|100|9" if processed else "12|1|100|6"] * 10,
                 "recommended_dup": ["9|3|100|5" if processed else "12|1|100|4"] * 10,
                 "strategy_group_id": "1003", "random_seed_group_id": 0,
@@ -152,7 +152,7 @@ class CalibrationRankingRegressions(unittest.TestCase):
             )
         return result["rows"][0]["duplicates"]
 
-    def test_processed_bounds_and_secondary_are_used_by_the_complete_service(self):
+    def test_online_bounds_and_secondary_are_used_by_the_complete_service(self):
         def compare(_level, _replacements, **kwargs):
             candidate = kwargs["candidate_duplicate"]
             return {
@@ -164,7 +164,7 @@ class CalibrationRankingRegressions(unittest.TestCase):
 
         duplicates = self._calibrate_service(compare)
         self.assertEqual([item["recommended_dup"] for item in duplicates],
-                         ["9|3|100|9"] * 10)
+                         ["12|1|100|6"] * 10)
         self.assertEqual([item["original_dup"] for item in duplicates],
                          ["12|1|100|6"] * 10)
         self.assertEqual(duplicates[0]["target_consumption"]["value"], 500)
@@ -187,14 +187,14 @@ class CalibrationRankingRegressions(unittest.TestCase):
 
         duplicates = self._calibrate_service(compare, prediction=prediction)
         self.assertEqual([item["recommended_dup"] for item in duplicates],
-                         ["9|3|100|9"] * 10)
+                         ["12|1|100|6"] * 10)
 
     def test_service_does_not_reward_unavailable_first_two_simulations(self):
         for invalid in (None, float("nan"), float("inf"), True):
             with self.subTest(primary=invalid):
                 def compare(_level, _replacements, **kwargs):
                     missing = (kwargs["duplicate_index"] <= 2
-                               and kwargs["candidate_duplicate"].b == 5)
+                               and kwargs["candidate_duplicate"].b == 4)
                     return {
                         "source": {}, "difficulty_distance": {
                             "primary_distance": invalid if missing else 1.0,
@@ -203,7 +203,7 @@ class CalibrationRankingRegressions(unittest.TestCase):
                     }
                 duplicates = self._calibrate_service(compare)
                 self.assertEqual([item["recommended_dup"] for item in duplicates[:2]],
-                                 ["9|3|100|6"] * 2)
+                                 ["12|1|100|5"] * 2)
 
 
 if __name__ == "__main__":

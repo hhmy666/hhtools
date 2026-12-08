@@ -49,11 +49,25 @@ class AutomaticCalibrationTests(unittest.TestCase):
                 )
                 self.assertEqual(upper[0].render(), '6|0|100|4')
                 self.assertEqual(lower[0].render(), '6|0|100|3')
-                self.assertEqual(upper[1], original)
+                self.assertEqual(upper[1], DupParam(6, '0', 100, 4))
                 self.assertEqual(evidence['a_deduction_count'], 0)
                 self.assertEqual(evidence['b_deduction_count'], 2)
                 self.assertEqual(evidence['replaced_b_type_count'], actual_b_count)
 
+    def test_every_duplicate_is_deducted_independently_and_clamped_to_floors(self):
+        originals = [DupParam(a, str(i), 100, b) for i, (a, b) in enumerate(
+            [(15, 6), (14, 5), (14, 4), (13, 3), (11, 3), (10, 3), (8, 3), (6, 3), (5, 3), (4, 3)])]
+        baselines = [DupParam(max(1, p.a - 5), p.seed, p.luck, max(0, p.b - 4)) for p in originals]
+        upper, lower, evidence = _automatic_structure_search_bounds(
+            originals, baselines, 5, 4, specified_count=2)
+        self.assertEqual([(p.a, p.b) for p in upper],
+                         [(13, 4), (12, 3), (12, 3), (11, 3), (9, 3), (8, 3), (6, 3), (4, 3), (4, 3), (4, 3)])
+        self.assertTrue(all(p.a >= 4 and p.b >= 3 for p in lower))
+        self.assertEqual([p.seed for p in upper], [p.seed for p in originals])
+        self.assertEqual(len(evidence['duplicates']), 10)
+        self.assertEqual(evidence['scope'], 'all_duplicates')
+
+        original = DupParam(6, '0', 100, 6)
         upper, lower, _ = _automatic_structure_search_bounds(
             [original], [DupParam(1, '0', 100, 0)], 5, 6, specified_count=5,
         )
@@ -99,7 +113,7 @@ class AutomaticCalibrationTests(unittest.TestCase):
         baseline = {'rows':[{'status':'ready','source_template_id':'source',
             'config_source_template_id':'source','output_template_id':'output',
             'before_dup':['7|1|100|4']*10,'recommended_dup':['7|1|100|4']*10,
-            'online_positions':[250],'strategy_group_id':'1003','random_seed_group_id':0}],
+            'level_ids':['online250'],'online_positions':[250],'strategy_group_id':'1003','random_seed_group_id':0}],
             'warnings':[],'source_tables':{}}
         profile = Profile('p','test',None,None,'/tmp/out','/tmp/config')
         with patch.object(service,'build_parameter_recommendations',return_value=baseline), \

@@ -21,14 +21,19 @@ from services.parameter_recommendation_service import (  # noqa: E402
     build_parameter_recommendations,
     discover_config_sets,
     discover_unlaunched_config_sets,
+    load_export_manifest,
+    load_uploaded_export_manifest,
     lookup_unlaunched_template_parameters,
+    manifest_replacement_type_counts,
     recommend_dup_params,
     _resolve_config_source_template_id,
     validate_ulinkconfig_root,
 )
 from puzzle_core.config_io import loads_batch_request, resolve_batch_config  # noqa: E402
 from puzzle_core.errors import InputValidationError  # noqa: E402
+from puzzle_core.rewrite import rewrite_template  # noqa: E402
 from services.profile_service import Profile  # noqa: E402
+from tests.test_ui_service import _chain_source  # noqa: E402
 
 
 def _write_table(path: Path, header: list[str], rows: list[list[str]]) -> None:
@@ -41,6 +46,43 @@ def _write_table(path: Path, header: list[str], rows: list[list[str]]) -> None:
 
 
 class ParameterRecommendationTests(unittest.TestCase):
+    def test_selects_an_export_copy_without_a_manifest_after_board_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repository = root / "repository"
+            output = root / "output"
+            uploads = root / "uploads"
+            for directory in (repository, output, uploads):
+                directory.mkdir()
+            profile = Profile("test", "test", str(repository), str(repository), str(output))
+            source = _chain_source().level
+            (repository / "ui001_m.bytes").write_bytes(source.data)
+            template_id = "aipuzzleui001s5v2"
+            filename = f"{template_id}_m.bytes"
+            generated = rewrite_template(source, template_id, {0: -12, 1: -13})
+            (output / filename).write_bytes(generated)
+            uploaded = uploads / filename
+            uploaded.write_bytes(generated)
+
+            by_id = load_export_manifest(profile, template_id, allow_board_comparison=True)
+            by_upload = load_uploaded_export_manifest(profile, uploaded.name, uploaded.read_bytes())
+            self.assertEqual(by_id, by_upload)
+            self.assertEqual(by_id["source_template_id"], "ui001")
+            self.assertEqual(by_id["signature"], "s5")
+            self.assertEqual(by_id["replacement_evidence_source"], "board_comparison")
+            self.assertEqual(manifest_replacement_type_counts(by_id), (1, 1))
+            with self.assertRaisesRegex(InputValidationError, "缺少可验证的导出 manifest"):
+                load_export_manifest(profile, template_id)
+
+            other_board = rewrite_template(source, template_id, {2: -12})
+            with self.assertRaisesRegex(InputValidationError, "同名模板内容不一致"):
+                load_uploaded_export_manifest(profile, filename, other_board)
+
+            changed_geometry = rewrite_template(_chain_source(13).level, template_id, {0: -12})
+            (output / filename).write_bytes(changed_geometry)
+            with self.assertRaisesRegex(InputValidationError, "无法在模板仓库中唯一核验"):
+                load_uploaded_export_manifest(profile, filename, changed_geometry)
+
     def test_clean_source_uses_only_an_unambiguous_config_alias(self) -> None:
         self.assertEqual(
             _resolve_config_source_template_id(

@@ -19,13 +19,16 @@ table.
 
 from __future__ import annotations
 
+import copy
 import csv
 import hashlib
 import io
 import json
 import math
 import re
-from dataclasses import dataclass
+import secrets
+import threading
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,6 +52,8 @@ from puzzle_core.solver import STRUCTURE_TYPES, SolverLimits, analyze_puzzle
 from puzzle_core.search import STRUCTURE_ID_TO_TYPE
 
 from .import_service import load_template_id
+from .calibration_control import CalibrationCancellation
+from .calibration_recalculation import fresh_seed_values, manual_search_upper, used_seeds_by_duplicate
 from .parameter_recommendation_service import (
     DupParam,
     build_parameter_recommendations,
@@ -65,6 +70,7 @@ from .player_consumption_estimate import (
     load_player_consumption_estimator,
 )
 from .profile_service import Profile
+from .player_rollout_workers import submit_comparison
 
 
 MAX_HISTORY_BYTES = 24 * 1024 * 1024
@@ -79,6 +85,7 @@ DUPLICATE_OBJECTIVE_WEIGHTS = {
 }
 AB_PREFILTER_LIMIT_PER_DUPLICATE = 6
 SEED_PREFILTER_LIMIT_PER_AB = 2
+PLAYER_SEED_SHORTLIST_SIZE = 10
 DP_SHORTLIST_LIMIT_PER_DUPLICATE = 12
 STRUCTURE_CORRECTION_MODEL_PATH = (
     Path(__file__).resolve().parents[1]
@@ -536,6 +543,8 @@ def _consumption_prediction(
     if target_value is None:
         return unavailable(["source_target_unavailable" if target is None else "invalid_source_target"])
     reasons: list[str] = []
+    if manifest.get("replacement_evidence_source") == "board_comparison":
+        return unavailable(["export_structure_proof_unavailable"])
     if not isinstance(model, Mapping):
         reasons.append("model_unavailable")
     try:
@@ -870,6 +879,7 @@ def _prefilter_seed_candidates(
     candidates: Sequence[dict[str, Any]],
     *,
     original: DupParam,
+    player_ab: tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Let every Seed compete on the light board proxy, then bound full rollout."""
 
@@ -887,7 +897,8 @@ def _prefilter_seed_candidates(
                 _candidate_sort_key(item, reference=original),
             ),
         )
-        local = list(values[:SEED_PREFILTER_LIMIT_PER_AB])
+        limit = PLAYER_SEED_SHORTLIST_SIZE if key == player_ab else SEED_PREFILTER_LIMIT_PER_AB
+        local = list(values[:limit])
         original_seed = next(
             (
                 item
@@ -916,14 +927,17 @@ def _prefilter_seed_candidates(
             else [None, None]
         ),
         "seed_prefilter_limit_per_ab": SEED_PREFILTER_LIMIT_PER_AB,
+        "player_seed_shortlist_size": PLAYER_SEED_SHORTLIST_SIZE if player_ab else 0,
         "original_seed_anchor_policy": "when_present_in_requested_seed_set",
         "original_seed_anchored_ab_count": anchored_ab_count,
         "original_seed_available_for_every_selected_ab": (
             anchored_ab_count == len(grouped)
         ),
         "full_simulation_candidate_count": len(selected),
-        "full_simulation_upper_bound": len(grouped)
-        * (SEED_PREFILTER_LIMIT_PER_AB + 1),
+        "full_simulation_upper_bound": sum(
+            (PLAYER_SEED_SHORTLIST_SIZE if key == player_ab else SEED_PREFILTER_LIMIT_PER_AB) + 1
+            for key in grouped
+        ),
     }
 
 
@@ -938,17 +952,6 @@ def _fallback_code(reason: str | None) -> str | None:
         return None
     candidate = reason.partition(":")[0].strip()
     return candidate if re.fullmatch(r"[a-z0-9_]+", candidate) else None
-
-
-def _materialization_failure_reason(
-    error: Exception, *, random_seed_group_id: int
-) -> str:
-    if random_seed_group_id > 0:
-        return _fallback_reason(
-            "structured_random_seed_group_unsupported",
-            f"randomSeed_groupID={random_seed_group_id} 尚不支持本地重放",
-        )
-    return _fallback_reason("legacy_materialization_failed", str(error)[:160])
 
 
 @dataclass(frozen=True)
@@ -1707,6 +1710,14 @@ def _resolve_calibration_template_id(
             }
         normalized.append(custom_id)
     if not prefix and not suffix:
+        generated_source = strip_generated_suffix(output_name.removeprefix("aipuzzle")) or source_alias
+        for marker in ("noT", "lessT", "nt", "fixed"):
+            if generated_source.startswith(marker) and generated_source[len(marker):] in available:
+                candidate = generated_source[len(marker):]
+                return candidate, {
+                    **evidence, "status": "matched", "method": "processed_prefix_exact",
+                    "matched_template_id": candidate,
+                }
         for candidate in dict.fromkeys((source_id, source_alias)):
             if candidate in available:
                 return candidate, {
@@ -1745,6 +1756,7 @@ def match_calibration_templates(
     manifests: Sequence[Mapping[str, Any]],
     *,
     history_data: bytes,
+    available_template_ids: Sequence[str] | None = None,
     template_name_prefix: str = "",
     template_name_suffix: str = "",
     template_name_prefixes: list[str] | None = None,
@@ -1758,7 +1770,7 @@ def match_calibration_templates(
     suffixes = _normalize_batch_affixes(template_name_suffixes)
     name_overrides = _template_name_overrides(manifests, template_name_overrides)
     history, _warnings = parse_consumption_history(history_data)
-    available = {row.template_id for row in history}
+    available = set(available_template_ids) if available_template_ids is not None else {row.template_id for row in history}
     items = []
     for manifest in manifests:
         item = {"output_template_id": manifest.get("output_template_id"), "source_template_id": manifest.get("source_template_id")}
@@ -1854,40 +1866,6 @@ def _history_dup_parameters(history: Sequence[HistoryRow]) -> dict[int, DupParam
     return parameters
 
 
-def _processed_config_for_history(
-    choices: Sequence[Mapping[str, Any]],
-    history_level_id: str,
-    parameters: Mapping[int, DupParam],
-    *,
-    fixed_alias: bool,
-) -> Mapping[str, Any] | None:
-    if not choices:
-        return None
-    candidates = list(choices)
-    if history_level_id:
-        expected_ids = [history_level_id]
-        if fixed_alias:
-            expected_ids.append(f"fixed{history_level_id}")
-        for level_id in expected_ids:
-            exact = [row for row in candidates if level_id in row.get("level_ids", ())]
-            if exact:
-                candidates = exact
-                break
-    if parameters:
-        matching = [
-            row for row in candidates
-            if len(row["before_dup"]) == 10 and all(
-                row["before_dup"][index - 1] == parameter.render()
-                for index, parameter in parameters.items()
-            )
-        ]
-        if matching:
-            candidates = matching
-    if len({tuple(row["before_dup"]) for row in candidates}) == 1:
-        return candidates[0]
-    return None
-
-
 def _fidelity_for_csv_parameters(
     parameters: Sequence[DupParam],
     baseline_row: Mapping[str, Any],
@@ -1957,8 +1935,8 @@ def _automatic_structure_search_bounds(
 
     The mechanical fidelity value stays a displayed reference. It is not a
     lower bound for consumption fitting: 12 minus five types caps A at seven,
-    while A=5 must remain searchable. Later duplicates retain their source
-    upper bounds and the joint path still enforces the existing progression.
+    while A=5 must remain searchable. Apply the same deduction independently
+    to every duplicate before enforcing the existing joint progression.
     """
     upper = list(originals)
     lower = list(baselines)
@@ -1969,22 +1947,25 @@ def _automatic_structure_search_bounds(
     if specified_count is not None:
         a_deduction = specified_count if replaced_a_types else 0
         b_deduction = specified_count if replaced_b_types else 0
-    if a_deduction and first.a < 4:
-        raise InputValidationError(f"首副本原 A 种类数为 {first.a}，低于扣减下限 4")
-    if b_deduction and first.b < 3:
-        raise InputValidationError(f"首副本原 B 种类数为 {first.b}，低于扣减下限 3")
-    a_cap = max(4, first.a - a_deduction) if a_deduction else first.a
-    b_cap = max(3, first.b - b_deduction) if b_deduction else first.b
-    upper[0] = DupParam(a_cap, first.seed, first.luck, b_cap)
-    lower[0] = DupParam(4 if a_deduction else first.a, first.seed, first.luck,
-                        3 if b_deduction else first.b)
-    for index, (ceiling, base) in enumerate(zip(upper[1:], baselines[1:]), start=1):
+    duplicate_bounds = []
+    for index, (original, base) in enumerate(zip(originals, baselines, strict=True)):
+        if a_deduction and original.a < 4:
+            raise InputValidationError(f"副本 {index + 1} 原 A 种类数为 {original.a}，低于扣减下限 4")
+        if b_deduction and original.b < 3:
+            raise InputValidationError(f"副本 {index + 1} 原 B 种类数为 {original.b}，低于扣减下限 3")
+        a_cap = max(4, original.a - a_deduction) if a_deduction else original.a
+        b_cap = max(3, original.b - b_deduction) if b_deduction else original.b
+        upper[index] = DupParam(a_cap, original.seed, original.luck, b_cap)
         lower[index] = DupParam(
-            min(base.a, ceiling.a, 4) if a_deduction else base.a,
+            4 if a_deduction else base.a,
             base.seed, base.luck,
-            min(base.b, ceiling.b, 3) if b_deduction else base.b,
+            3 if b_deduction else base.b,
         )
+        duplicate_bounds.append({"duplicate_index": index + 1, "source_a": original.a,
+                                 "source_b": original.b, "a_max": a_cap, "b_max": b_cap})
     return upper, lower, {
+        "scope": "all_duplicates",
+        "duplicates": duplicate_bounds,
         "mode": "specified_structure_types" if specified_count is not None else "automatic_structure_types",
         "source_a": first.a, "source_b": first.b,
         "replaced_a_type_count": replaced_a_types,
@@ -1992,7 +1973,7 @@ def _automatic_structure_search_bounds(
         "a_deduction_count": a_deduction,
         "b_deduction_count": b_deduction,
         "specified_count": specified_count,
-        "a_max": a_cap, "b_max": b_cap,
+        "a_max": upper[0].a, "b_max": upper[0].b,
     }
 
 
@@ -2385,12 +2366,7 @@ def _synthetic_seed_metadata(
 ) -> dict[str, Any]:
     return {
         "mode": "synthetic",
-        "status": (
-            "unsupported"
-            if _fallback_code(reason)
-            == "structured_random_seed_group_unsupported"
-            else "fallback"
-        ),
+        "status": "fallback",
         "level_index": level_index,
         "pattern_pool": None,
         "configuration_fingerprint": None,
@@ -2739,6 +2715,166 @@ def _recommendation_issue_counts(
     return unqualified_count, outside_tolerance_count, evidence_demoted_count
 
 
+def _calibration_level_plan(
+    profile, manifests, history, *, config_set_id, level_start, level_end,
+    config_level_data=None, config_level_filename=None, prefix="", suffix="",
+    prefixes=(), suffixes=(), name_overrides=None, parameter_choices=None,
+    focus_output_id="", focus_level_id="",
+):
+    """Resolve calibration inputs by online level identity before simulation."""
+    if parameter_choices is not None and not isinstance(parameter_choices, Mapping):
+        raise InputValidationError("历史参数选择必须是对象")
+    choices = dict(parameter_choices or {})
+    if any(not isinstance(key, str) or not isinstance(value, str) for key, value in choices.items()):
+        raise InputValidationError("历史参数选择必须使用字符串键和值")
+    options = dict(
+        config_set_id=config_set_id, level_start=level_start, level_end=level_end,
+        strategy="fidelity", config_level_data=config_level_data,
+        config_level_filename=config_level_filename, filter_by_level_range=True,
+        split_by_level_id=True,
+        seed_group_lookup_level_ids=frozenset(row.level_id for row in history if row.level_id),
+    )
+    catalog = build_parameter_recommendations(profile, manifests, **options)
+    available = set(catalog.get("online_template_ids", ())) or set(catalog.get("config_template_ids", ())) or {row.template_id for row in history}
+    canonical_matches = {}
+    canonical_manifests = []
+    skipped = []
+    warnings = []
+
+    def skip(output_id, level_id, reason):
+        skipped.append({"output_template_id": output_id, "history_level_id": level_id, "reason": reason})
+
+    for manifest in manifests:
+        output_id = str(manifest["output_template_id"])
+        matched, evidence = _resolve_calibration_template_id(
+            manifest, available, prefix=prefix, suffix=suffix,
+            prefixes=prefixes, suffixes=suffixes,
+            name_override=(name_overrides or {}).get(output_id),
+        )
+        if matched is None and not prefix and not suffix and output_id not in (name_overrides or {}):
+            aliases = {row.get("config_source_template_id") for row in catalog.get("rows", []) if row["output_template_id"] == output_id and row.get("config_source_template_id")}
+            if len(aliases) == 1:
+                matched = next(iter(aliases))
+                evidence = {**evidence, "status": "matched", "method": "config_template_alias", "matched_template_id": matched}
+        canonical_matches[output_id] = (matched, evidence)
+        if matched is None:
+            skip(output_id, "", "无法确定线上原模板，请调整模板名前后缀")
+            continue
+        adjusted = {**manifest, "source_template_id": matched}
+        counts = source_tile_counts(profile, manifest)
+        if counts is not None:
+            adjusted["source_tile_counts"] = {"A": counts[0], "B": counts[1]}
+        canonical_manifests.append(adjusted)
+    baseline = build_parameter_recommendations(profile, canonical_manifests, **options) if canonical_manifests else catalog
+    structured = baseline.get("structured_seed_groups", {})
+    manifest_by_output = {str(item["output_template_id"]): item for item in manifests}
+    baselines = []
+    conflicts = {}
+    for config in baseline.get("rows", []):
+        output_id = str(config["output_template_id"])
+        if focus_output_id and output_id != focus_output_id:
+            continue
+        canonical_id = canonical_matches[output_id][0]
+        for level_id in config.get("level_ids", ()):
+            if focus_level_id and level_id != focus_level_id:
+                continue
+            if config.get("random_seed_group_id", 0) > 0 or level_id in structured:
+                skip(output_id, level_id, f"已配置新版随机种子组（randomSeed_groupID={structured.get(level_id) or config['random_seed_group_id']}），已跳过校准")
+                continue
+            if config.get("status") != "ready":
+                skip(output_id, level_id, config.get("message") or "原关卡配置不可用")
+                continue
+            level_history = [row for row in history if row.level_id == level_id]
+            if any(row.template_id != canonical_id for row in level_history):
+                warnings.append(f"{level_id} 的 CSV 模板名与当前配置不同，按确切关卡 ID 读取该关参数与目标")
+                level_history = [replace(row, template_id=canonical_id) for row in level_history]
+            # Old CSV exports may omit level_id. Accept them only when the
+            # range resolves exactly one level for this output/template.
+            if not level_history:
+                level_count = sum(len(row.get("level_ids", ())) for row in baseline.get("rows", []) if row["output_template_id"] == output_id)
+                if level_count == 1:
+                    level_history = [row for row in history if not row.level_id and row.template_id == canonical_id]
+            if not level_history:
+                skip(output_id, level_id, "上传 CSV 中没有这个关卡 ID 的副本消耗数据")
+                continue
+            resolved_history = []
+            for duplicate in range(1, 11):
+                rows = [row for row in level_history if row.duplicate_index == duplicate]
+                variants = sorted({row.parameter.render() for row in rows if row.parameter is not None})
+                key = json.dumps([level_id, duplicate], ensure_ascii=False, separators=(",", ":"))
+                selected = choices.get(key)
+                if len(variants) > 1:
+                    if selected == "random":
+                        selected = secrets.choice(variants)
+                        choices[key] = selected
+                    if selected not in variants:
+                        conflicts[key] = {
+                            "key": key, "level_id": level_id, "duplicate_index": duplicate,
+                            "options": [{"parameter": value,
+                                         "consumption": _weighted_average([row for row in rows if row.parameter and row.parameter.render() == value]),
+                                         "entrants": sum(row.entrants for row in rows if row.parameter and row.parameter.render() == value)} for value in variants],
+                        }
+                        continue
+                    rows = [row for row in rows if row.parameter and row.parameter.render() == selected]
+                resolved_history.extend(rows)
+            csv_parameters = _history_dup_parameters(resolved_history)
+            missing = sorted(set(range(1, 11)) - {row.duplicate_index for row in level_history})
+            if missing:
+                warnings.append(f"{level_id} 的副本 {'、'.join(map(str, missing))} 缺少消耗目标，将明确标为未预估")
+            baselines.append({
+                **config, "source_template_id": manifest_by_output[output_id]["source_template_id"],
+                "config_source_template_id": canonical_id, "config_source_match": "online_level_id",
+                "level_ids": [level_id], "history_level_id": level_id,
+                "baseline_resolution": {"status": "unique", "reason": "exact_online_level_id", "selected_level_ids": [level_id]},
+                "history_level_split": True, "target_history": resolved_history,
+                "target_history_template_id": canonical_id, "csv_parameters": csv_parameters,
+            })
+    for manifest in canonical_manifests:
+        output_id = manifest["output_template_id"]
+        if not any(row["output_template_id"] == output_id for row in baseline.get("rows", [])):
+            skip(output_id, "", "选定区间内没有使用此线上原模板的关卡，请检查关卡范围")
+    return {
+        "baseline_rows": baselines, "canonical_matches": canonical_matches,
+        "structured_seed_groups": structured, "skipped_items": skipped,
+        "warnings": warnings, "conflicts": list(conflicts.values()),
+        "parameter_choices": choices, "source_tables": baseline.get("source_tables", {}),
+    }
+
+
+def preview_consumption_levels(profile: Profile, manifests, **kwargs):
+    """Use the production resolver to preview inputs without playing any games."""
+    history, _, _ = _parse_consumption_history_with_coverage(kwargs["history_data"])
+    positions = [row.level_index for row in history if row.level_index is not None]
+    config_set_id = kwargs.get("config_set_id")
+    if not config_set_id:
+        sets = discover_config_sets(profile.ulinkconfig_root or "")
+        config_set_id = next((item["id"] for item in sets if item["id"] == "csv"), sets[0]["id"])
+    level_start = kwargs.get("level_start") or (min(positions) if positions else 1)
+    level_end = kwargs.get("level_end") or (max(positions) if positions else 2_147_483_647)
+    plan = _calibration_level_plan(
+        profile, manifests, history, config_set_id=config_set_id, level_start=level_start, level_end=level_end,
+        config_level_data=kwargs.get("config_level_data"), config_level_filename=kwargs.get("config_level_filename"),
+        prefix=_validate_template_name_affix(kwargs.get("template_name_prefix", "")).strip(),
+        suffix=_validate_template_name_affix(kwargs.get("template_name_suffix", "")).strip(),
+        prefixes=_normalize_batch_affixes(kwargs.get("template_name_prefixes")),
+        suffixes=_normalize_batch_affixes(kwargs.get("template_name_suffixes")),
+        name_overrides=_template_name_overrides(manifests, kwargs.get("template_name_overrides")),
+        parameter_choices=kwargs.get("history_parameter_choices"),
+        focus_output_id=kwargs.get("focus_output_template_id") or "", focus_level_id=kwargs.get("focus_history_level_id") or "",
+    )
+    return {
+        "items": [{"output_template_id": row["output_template_id"], "online_template_id": row["config_source_template_id"],
+                   "level_id": row["history_level_id"], "positions": row.get("online_positions", []),
+                   "duplicates": [{"duplicate_index": index, "parameter": row["csv_parameters"].get(index, parse_dup_param(value)).render(),
+                                   "parameter_source": "CSV" if index in row["csv_parameters"] else "config_level",
+                                   "target": _weighted_average([item for item in row["target_history"] if item.duplicate_index == index])}
+                                  for index, value in enumerate(row["before_dup"], start=1)]} for row in plan["baseline_rows"]],
+        "conflicts": plan["conflicts"], "parameter_choices": plan["parameter_choices"],
+        "skipped_items": plan["skipped_items"], "source_tables": plan["source_tables"],
+        "level_range": {"start": level_start, "end": level_end},
+    }
+
+
 def calibrate_consumption_parameters(
     profile: Profile,
     manifests: Sequence[Mapping[str, Any]],
@@ -2757,6 +2893,11 @@ def calibrate_consumption_parameters(
     focus_output_template_id: str | None = None,
     focus_history_level_id: str | None = None,
     first_duplicate_max: int | None = None,
+    focus_duplicate_index: int | None = None,
+    duplicate_max: int | None = None,
+    previous_calibration_row: Mapping[str, Any] | None = None,
+    used_seed_history: Mapping[str, Sequence[str]] | None = None,
+    record_seed_usage: Callable[[str, str, int, list[str]], None] | None = None,
     auto_first_duplicate_max: bool = False,
     first_duplicate_structure_deduction_count: int | None = None,
     simulate_first_duplicate_seeds: bool = False,
@@ -2768,8 +2909,11 @@ def calibrate_consumption_parameters(
     template_name_prefixes: list[str] | None = None,
     template_name_suffixes: list[str] | None = None,
     template_name_overrides: Mapping[str, Any] | None = None,
+    history_parameter_choices: Mapping[str, str] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     confirm_seed_fallback: Callable[[str, int, str], None] | None = None,
+    result_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancellation: CalibrationCancellation | None = None,
 ) -> dict[str, Any]:
     """Return reviewable DupPara1–10 paths without mutating configuration."""
 
@@ -2804,17 +2948,31 @@ def calibrate_consumption_parameters(
     focus_level_id = str(focus_history_level_id or "").strip()
     if focus_level_id and not focus_output_id:
         raise InputValidationError("按关卡重算时必须同时指定新模板 ID")
-    if focus_output_id:
-        if isinstance(first_duplicate_max, bool):
+    if focus_duplicate_index is not None:
+        if type(focus_duplicate_index) is not int or not 1 <= focus_duplicate_index <= 10:
+            raise InputValidationError("重算副本号必须是 1–10 的整数")
+        if not focus_output_id or previous_calibration_row is None:
+            raise InputValidationError("单副本重算必须指定原审阅结果")
+        if type(duplicate_max) is not int:
+            raise InputValidationError("副本最高参数必须是整数")
+    if previous_calibration_row is not None:
+        if (previous_calibration_row.get("output_template_id") != focus_output_id
+                or (previous_calibration_row.get("history_level_id") or "") != focus_level_id
+                or [item.get("duplicate_index") for item in previous_calibration_row.get("duplicates", [])] != list(range(1, 11))):
+            raise InputValidationError("重算结果与当前关卡不一致，请重新载入本关草案")
+    prior_seeds = used_seeds_by_duplicate(previous_calibration_row or {}, used_seed_history)
+    if previous_calibration_row is not None:
+        # Fail before any simulation is dispatched if one requested duplicate is exhausted.
+        for index in ([focus_duplicate_index] if focus_duplicate_index else range(1, 11)):
+            fresh_seed_values(prior_seeds.get(str(index), []), duplicate_index=index)
+    if focus_output_id and focus_duplicate_index is None:
+        if type(first_duplicate_max) is not int:
             raise InputValidationError("首副本最高参数必须是整数")
-        try:
-            first_duplicate_max = int(first_duplicate_max)  # type: ignore[arg-type]
-        except (TypeError, ValueError) as exc:
-            raise InputValidationError("首副本最高参数必须是整数") from exc
         if first_duplicate_max < 0:
             raise InputValidationError("首副本最高参数不能为负数")
-    elif first_duplicate_max is not None:
+    elif not focus_output_id and first_duplicate_max is not None:
         raise InputValidationError("指定首副本最高参数时必须同时指定新模板 ID")
+    active_duplicate_count = 1 if focus_duplicate_index else 10
     progress: dict[str, Any] = {
         "phase": "preparing",
         "message": "正在读取历史数据与保真参数",
@@ -2824,15 +2982,20 @@ def calibrate_consumption_parameters(
         "duplicate_index": None,
         "duplicate_total": 10,
         "duplicate_completed": 0,
-        "duplicate_total_all": len(manifests) * 10,
+        "duplicate_total_all": len(manifests) * active_duplicate_count,
         "candidate_completed": 0,
         "candidate_total": 0,
     }
 
+    progress_lock = threading.Lock()
+
     def report_progress(**changes: Any) -> None:
-        progress.update(changes)
-        if progress_callback is not None:
-            progress_callback(dict(progress))
+        if cancellation is not None:
+            cancellation.check()
+        with progress_lock:
+            progress.update(changes)
+            if progress_callback is not None:
+                progress_callback(dict(progress))
 
     report_progress()
     history, parse_warnings, history_coverage = (
@@ -2861,7 +3024,6 @@ def calibrate_consumption_parameters(
     if level_start < 1 or level_end < level_start:
         raise InputValidationError("历史数据中的关卡范围不合法")
 
-    association_history_index = _index_association_history(history)
     association_cache: dict[
         tuple[int, str, int, int, str], dict[str, Any]
     ] = {}
@@ -2894,191 +3056,45 @@ def calibrate_consumption_parameters(
                 )
             parsed_overrides[index] = target
 
-    history_template_ids = {row.template_id for row in history}
-    canonical_matches: dict[str, tuple[str | None, dict[str, Any]]] = {}
-    calibration_manifests: list[dict[str, Any]] = []
-    manifest_by_output = {
-        str(item.get("output_template_id", "")): item for item in manifests
-    }
-    for manifest in manifests:
-        output_id = str(manifest.get("output_template_id", ""))
-        canonical_id, match_evidence = _resolve_calibration_template_id(
-            manifest, history_template_ids,
-            prefix=template_name_prefix, suffix=template_name_suffix,
-            prefixes=prefixes, suffixes=suffixes,
-            name_override=name_overrides.get(output_id),
-        )
-        canonical_matches[output_id] = canonical_id, match_evidence
-        calibrated = dict(manifest)
-        actual_source_id = str(manifest.get("source_template_id", ""))
-        if canonical_id and canonical_id not in {
-            actual_source_id, actual_source_id.removesuffix("clean")
-        }:
-            counts = source_tile_counts(profile, manifest)
-            if counts is not None:
-                calibrated["source_tile_counts"] = {"A": counts[0], "B": counts[1]}
-            calibrated["source_template_id"] = canonical_id
-        calibration_manifests.append(calibrated)
-    baseline = build_parameter_recommendations(
-        profile,
-        calibration_manifests,
-        config_set_id=config_set_id,
-        level_start=level_start,
-        level_end=level_end,
-        strategy="fidelity",
-        config_level_data=config_level_data,
-        config_level_filename=config_level_filename,
-        # Target-consumption calibration is an independent workflow.  The
-        # historical CSV owns the simulation/model level index; a source row
-        # remains usable even when the current config list has since moved it
-        # outside that historical band.
-        filter_by_level_range=False,
+    plan = _calibration_level_plan(
+        profile, manifests, history, config_set_id=config_set_id, level_start=level_start, level_end=level_end,
+        config_level_data=config_level_data, config_level_filename=config_level_filename,
+        prefix=template_name_prefix, suffix=template_name_suffix, prefixes=prefixes, suffixes=suffixes,
+        name_overrides=name_overrides, parameter_choices=history_parameter_choices,
+        focus_output_id=focus_output_id, focus_level_id=focus_level_id,
     )
-    ready_outputs = {
-        str(row.get("output_template_id", ""))
-        for row in baseline.get("rows", []) if row.get("status") == "ready"
-    }
-    unmatched_manifests = [
-        manifest for manifest in manifests
-        if str(manifest.get("output_template_id", "")) not in ready_outputs
-        and canonical_matches[str(manifest.get("output_template_id", ""))][0]
-        not in {None, manifest.get("source_template_id")}
-    ]
-    if unmatched_manifests:
-        fallback_baseline = build_parameter_recommendations(
-            profile, unmatched_manifests, config_set_id=config_set_id,
-            level_start=level_start, level_end=level_end, strategy="fidelity",
-            config_level_data=config_level_data,
-            config_level_filename=config_level_filename, filter_by_level_range=False,
-        )
-        fallback_outputs = {
-            str(row.get("output_template_id", ""))
-            for row in fallback_baseline.get("rows", []) if row.get("status") == "ready"
-        }
-        baseline["rows"] = [
-            row for row in baseline.get("rows", [])
-            if str(row.get("output_template_id", "")) not in fallback_outputs
-        ] + [
-            row for row in fallback_baseline.get("rows", [])
-            if str(row.get("output_template_id", "")) in fallback_outputs
-        ]
-        baseline.setdefault("warnings", []).extend(fallback_baseline.get("warnings", []))
-    processed_configs: dict[str, list[Mapping[str, Any]]] = {}
-    alias_manifests = [item for item in manifests if canonical_matches[str(item.get("output_template_id", ""))][0] not in {None, item.get("source_template_id")}]
-    if alias_manifests:
-        processed_result = build_parameter_recommendations(
-            profile, alias_manifests, config_set_id=config_set_id,
-            level_start=level_start, level_end=level_end, strategy="fidelity",
-            config_level_data=config_level_data, config_level_filename=config_level_filename,
-            filter_by_level_range=False,
-        )
-        for row in processed_result.get("rows", []):
-            output_id = str(row.get("output_template_id", ""))
-            manifest = manifest_by_output.get(output_id)
-            if (manifest is not None and row.get("status") == "ready"
-                    and row.get("config_source_template_id") == manifest.get("source_template_id")):
-                processed_configs.setdefault(output_id, []).append(row)
-    for row in baseline.get("rows", []):
-        output_id = str(row.get("output_template_id", ""))
-        manifest = manifest_by_output.get(output_id)
-        if manifest is not None:
-            actual_source = str(manifest.get("source_template_id", ""))
-            if row.get("source_template_id") != actual_source:
-                row["source_template_id"] = actual_source
-                row["config_source_match"] = "canonical_history_alias"
-    result_rows: list[dict[str, Any]] = []
-    warnings = list(parse_warnings) + list(baseline.get("warnings", []))
-    skipped_items: list[dict[str, str]] = []
+    if plan["conflicts"]:
+        raise InputValidationError("请先选择存在冲突的副本参数，或随机选取一套", evidence={"conflicts": plan["conflicts"]})
+    canonical_matches = plan["canonical_matches"]
+    baseline_rows = plan["baseline_rows"]
+    manifest_by_output = {str(item["output_template_id"]): item for item in manifests}
+    structured_seed_groups = plan["structured_seed_groups"]
+    reference_history = [row for row in history if row.level_id not in structured_seed_groups]
+    association_history_index = _index_association_history(reference_history)
+    history_coverage["excluded_structured_seed_row_count"] = len(history) - len(reference_history)
+    result_rows = []
+    warnings = list(parse_warnings) + plan["warnings"]
+    skipped_items = list(plan["skipped_items"])
 
-    def skip_item(output_id: str, history_level_id: str, reason: str) -> None:
+    def skip_item(output_id, history_level_id, reason):
         if focus_output_id:
             raise InputValidationError(reason)
-        skipped_items.append({
-            "output_template_id": output_id,
-            "history_level_id": history_level_id,
-            "reason": reason,
-        })
+        skipped_items.append({"output_template_id": output_id, "history_level_id": history_level_id, "reason": reason})
 
-    history_by_template: dict[str, list[HistoryRow]] = {}
-    for row in history:
-        history_by_template.setdefault(row.template_id, []).append(row)
-    config_by_output: dict[str, list[Mapping[str, Any]]] = {}
-    for row in baseline.get("rows", []):
-        config_by_output.setdefault(str(row.get("output_template_id", "")), []).append(row)
-
-    baseline_rows: list[dict[str, Any]] = []
-    for output_id, manifest in manifest_by_output.items():
-        if focus_output_id and output_id != focus_output_id:
-            continue
-        source_id = str(manifest.get("source_template_id", ""))
-        canonical_id = canonical_matches[output_id][0]
-        configs = config_by_output.get(output_id, [])
-        config_source_id = str(configs[0].get("config_source_template_id") or source_id) if configs else source_id
-        aliases = dict.fromkeys((source_id, config_source_id, canonical_id))
-        source_history, target_id, _ = _resolve_target_history(
-            [row for alias in aliases for row in history_by_template.get(alias, ())],
-            source_template_id=source_id,
-            config_source_template_id=config_source_id,
-            selected_level_ids=set(),
-            canonical_template_id=canonical_id,
-        )
-        by_level: dict[str, list[HistoryRow]] = {}
-        for row in source_history:
-            by_level.setdefault(row.level_id, []).append(row)
-        if len(by_level) > 1 and by_level.pop("", None):
-            warnings.append(f"{output_id} 有未提供关卡 ID 的历史行，无法归入对应关卡。")
-        for history_level_id, level_history in (by_level or {"": []}).items():
-            if focus_level_id and history_level_id != focus_level_id:
-                continue
-            try:
-                csv_parameters = _history_dup_parameters(level_history)
-                scoped_configs = [
-                    row for row in configs if history_level_id and history_level_id in row.get("level_ids", ())
-                ] or configs
-                available_configs = [row for row in scoped_configs if row.get("status") == "ready"]
-                selected, selection_warnings = _select_one_baseline_per_output(
-                    available_configs, level_history,
-                )
-                warnings.extend(selection_warnings)
-                config = selected[0] if selected else {}
-                if len(csv_parameters) < 10 and (not config or (
-                    history_level_id and config.get("baseline_resolution", {}).get("demote_recommendation")
-                )):
-                    raise InputValidationError("CSV 副本参数不完整，且本地关卡配置无法唯一确定")
-                processed = processed_configs.get(output_id, [])
-                processed_row = _processed_config_for_history(
-                    processed, history_level_id, csv_parameters,
-                    fixed_alias=bool(canonical_id and source_id == f"fixed{canonical_id}"),
-                )
-                if processed and processed_row is None and len(csv_parameters) < 10:
-                    raise InputValidationError("加工源有多套副本配置，CSV 关卡 ID 和已提供的参数无法确定其中一套")
-            except InputValidationError as exc:
-                skip_item(output_id, history_level_id, str(exc))
-                continue
-            baseline_rows.append({
-                **config,
-                "source_template_id": source_id,
-                "output_template_id": output_id,
-                "config_source_template_id": config.get("config_source_template_id") or target_id,
-                "config_source_match": config.get("config_source_match") or (
-                    "canonical_history_alias" if source_id != target_id else "exact"
-                ),
-                "history_level_id": history_level_id,
-                "history_level_split": len(by_level) > 1,
-                "target_history": level_history,
-                "target_history_template_id": target_id,
-                "csv_parameters": csv_parameters,
-                "processed_row": processed_row,
-            })
+    if focus_output_id and not baseline_rows and skipped_items:
+        raise InputValidationError(skipped_items[0]["reason"])
     if focus_output_id and len(baseline_rows) > 1:
         raise InputValidationError("此模板对应多个关卡，请指定要重算的关卡 ID")
     report_progress(
         template_total=len(baseline_rows),
-        duplicate_total_all=len(baseline_rows) * 10,
+        duplicate_total_all=len(baseline_rows) * active_duplicate_count,
     )
     if strategy_mode == "custom" and requested_group_id != DEFAULT_STRATEGY_GROUP_ID:
         warnings.append(f"已按自定义结构降难策略 {requested_group_id} 计算。")
-    if optimize_all_duplicate_seeds:
+    if previous_calibration_row is not None:
+        scope = f"副本 {focus_duplicate_index}" if focus_duplicate_index else "十档副本"
+        warnings.append(f"本次仅重算本关{scope}，跳过各副本此前提交过的 Seed；未重算的结果保持不变。")
+    elif optimize_all_duplicate_seeds:
         warnings.append(
             "已启用十档联合搜索：每个副本先枚举可行 A/B 与 Seed 0–31，"
             "再对短名单执行整盘仿真，最后联合检查十档难度梯度。"
@@ -3119,7 +3135,7 @@ def calibrate_consumption_parameters(
             template_completed=template_index,
             current_template=f"{output_id} · {history_level_id}" if history_level_id else output_id,
             duplicate_index=None,
-            duplicate_completed=template_index * 10,
+            duplicate_completed=template_index * active_duplicate_count,
             candidate_completed=0,
             candidate_total=0,
         )
@@ -3172,24 +3188,13 @@ def calibrate_consumption_parameters(
                     warnings.append(
                         f"策略组 {group_id} 配置不可唯一读取；对应牌面会明确回退。"
                     )
-        raw_random_seed_group_id = baseline_row.get("random_seed_group_id", 0)
-        try:
-            if isinstance(raw_random_seed_group_id, bool):
-                raise ValueError
-            random_seed_group_id = int(str(raw_random_seed_group_id).strip())
-            if random_seed_group_id < 0:
-                raise ValueError
-            random_seed_group_reason = None
-        except (TypeError, ValueError):
-            random_seed_group_id = 0
-            random_seed_group_reason = _fallback_reason(
-                "random_seed_group_invalid",
-                "config_level.randomSeed_groupID 不是非负整数",
-            )
+        random_seed_group_id = 0  # Structured groups were excluded during baseline selection.
         manifest = manifest_by_output.get(output_id)
         if manifest is None:
             warnings.append(f"{output_id} 缺少本次选择的 manifest，已跳过。")
             continue
+        if manifest.get("replacement_evidence_source") == "board_comparison":
+            warnings.append(f"{output_id} 的 A/B 替换已逐牌核验。缺少原导出求解证据，跳过依赖该证据的历史模型估算。")
         try:
             loaded = load_template_id(profile, source_id)
         except (PuzzleToolError, OSError) as exc:
@@ -3202,7 +3207,7 @@ def calibrate_consumption_parameters(
             continue
         online_source_level = loaded.level
         online_source_load_reason: str | None = None
-        if config_source_id != source_id and config_source_match != "canonical_history_alias":
+        if config_source_id != source_id:
             try:
                 online_source_level = load_template_id(
                     profile, config_source_id
@@ -3253,71 +3258,31 @@ def calibrate_consumption_parameters(
             except (TypeError, ValueError):
                 continue
         config_positions = sorted(set(config_positions))
-        history_positions = sorted(
-            {
-                int(row.level_index)
-                for row in target_history
-                if row.level_index is not None
-            }
-        )
-        usable_positions = history_positions or config_positions
+        usable_positions = config_positions
         selected_level_index = usable_positions[0] if usable_positions else None
-        simulation_level_index_source = (
-            "history_resolved_source_alias"
-            if history_positions
-            else "current_config_level_list_fallback"
-            if config_positions
-            else "unavailable"
-        )
+        simulation_level_index_source = "config_level_list_exact_level_id" if config_positions else "unavailable"
         position_warning = None
         if len(usable_positions) > 1:
-            position_warning = (
-                f"{source_id} 在{'历史 CSV' if history_positions else '当前配置'}"
-                f"对应多个关卡位置 {usable_positions}；"
-                f"Seed 牌面仿真使用首个位置 {selected_level_index}。"
-            )
-            warnings.append(position_warning)
+            skip_item(output_id, history_level_id, f"同一关卡 ID 在区间内对应多个位置 {usable_positions}，请缩小关卡区间")
+            continue
         csv_parameters = baseline_row["csv_parameters"]
         configured_originals = [parse_dup_param(value) for value in baseline_row.get("before_dup", ())]
-        if not configured_originals:
-            configured_originals = [csv_parameters[index] for index in range(1, 11)]
         originals = [csv_parameters.get(index, parameter)
                      for index, parameter in enumerate(configured_originals, start=1)]
-        processed_row = baseline_row["processed_row"]
-        reference_row = processed_row or baseline_row
-        configured_references = [parse_dup_param(value) for value in reference_row.get("before_dup", ())]
-        if not configured_references:
-            configured_references = configured_originals
-        ranking_references = [csv_parameters.get(index, parameter)
-                              for index, parameter in enumerate(configured_references, start=1)]
+        ranking_references = list(originals)
         try:
-            if ranking_references == configured_references and reference_row.get("recommended_dup"):
-                baselines = [parse_dup_param(value) for value in reference_row["recommended_dup"]]
-            else:
-                baselines = _fidelity_for_csv_parameters(ranking_references, reference_row, manifest)
+            baselines = (
+                [parse_dup_param(value) for value in baseline_row["recommended_dup"]]
+                if originals == configured_originals and baseline_row.get("recommended_dup")
+                else _fidelity_for_csv_parameters(originals, baseline_row, manifest)
+            )
         except InputValidationError as exc:
             skip_item(output_id, history_level_id, str(exc))
             continue
         if len(originals) != 10 or len(baselines) != 10:
-            skip_item(output_id, history_level_id, f"{source_id} 缺少完整 DupPara1–10")
+            skip_item(output_id, history_level_id, f"{history_level_id} 缺少完整 DupPara1–10")
             continue
-        source_parameter_comparison: dict[str, Any] | None = None
-        processed_cap: int | None = None
-        if processed_row and config_source_id != source_id:
-            different = [index for index, (online, processed) in enumerate(zip(originals, ranking_references), start=1) if online != processed]
-            source_parameter_comparison = {
-                "status": "different" if different else "same",
-                "processed_template_id": source_id,
-                "online_template_id": canonical_matches[output_id][0] or config_source_id,
-                "different_duplicates": different,
-                "processed_dup": [value.render() for value in ranking_references],
-                "processed_config_level_ids": list(processed_row.get("level_ids", ())),
-                "online_dup": [value.render() for value in originals],
-                "first_duplicate_max": None,
-            }
-            if different:
-                processed_cap = max(ranking_references[0].a, ranking_references[0].b)
-                source_parameter_comparison["first_duplicate_max"] = processed_cap
+        source_parameter_comparison = None
         search_originals = list(ranking_references)
         search_baselines = list(baselines)
         automatic_bounds = None
@@ -3331,37 +3296,36 @@ def calibrate_consumption_parameters(
             except InputValidationError as exc:
                 skip_item(output_id, history_level_id, str(exc))
                 continue
-        monotonic_anchor_pairs = _monotonic_baseline_anchor_pairs(
-            search_originals, search_baselines
-        )
+        manual_index = focus_duplicate_index or 1
+        manual_max = duplicate_max if focus_duplicate_index else first_duplicate_max
+        if focus_output_id:
+            search_originals[manual_index - 1] = manual_search_upper(
+                ranking_references[manual_index - 1], search_baselines[manual_index - 1], manual_max,
+                automatic_upper=search_originals[manual_index - 1],
+            )
+        monotonic_anchor_pairs = _monotonic_baseline_anchor_pairs(search_originals, search_baselines)
         monotonic_bounds_feasible = monotonic_anchor_pairs is not None
         if not monotonic_bounds_feasible:
-            warnings.append(
-                f"{source_id} 的逐档机械扣减下限与原参数上限之间"
-                "不存在完整无回弹路径；仍输出十档保真边界供人工处理，"
-                "不会用全局低值穿透任一档下限。"
-            )
-        focus_bounds: dict[str, Any] | None = None
-        if focus_output_id or processed_cap is not None or automatic_bounds is not None:
-            lower_bound = max(search_baselines[0].a, search_baselines[0].b)
-            upper_bound = max(search_originals[0].a, search_originals[0].b)
-            if focus_output_id and (first_duplicate_max is None or not lower_bound <= first_duplicate_max <= upper_bound):
-                raise InputValidationError(
-                    f"首副本最高参数必须在 {lower_bound}–{upper_bound} 之间；"
-                    "下限按替换后的可用参数计算，上限不得超过源模板配置。"
-                )
+            warnings.append(f"{source_id} 的逐档参数边界无法组成无回弹路径，请检查各档上限。")
+        focus_bounds = None
+        if focus_output_id or automatic_bounds is not None:
             focus_bounds = {
-                "lower_bound": lower_bound,
-                "upper_bound": upper_bound,
-                "requested_max": first_duplicate_max if focus_output_id else None,
+                "lower_bound": max(search_baselines[0].a, search_baselines[0].b),
+                "upper_bound": max(ranking_references[0].a, ranking_references[0].b),
+                "requested_max": manual_max if focus_output_id and manual_index == 1 else None,
                 "automatic_bounds": automatic_bounds,
             }
-
+            if focus_duplicate_index and focus_duplicate_index != 1 and previous_calibration_row:
+                focus_bounds = copy.deepcopy(previous_calibration_row.get("first_duplicate_adjustment"))
         rollout_ab_pairs = _monotonic_ceiling_pairs(
-            search_originals, first_cap=first_duplicate_max if focus_output_id else None,
+            search_originals, first_cap=first_duplicate_max if focus_output_id and not focus_duplicate_index else None,
         )
-        candidates_by_duplicate: list[list[dict[str, Any]]] = []
-        search_evidence_by_duplicate: list[dict[str, Any]] = []
+        if focus_duplicate_index:
+            upper = search_originals[focus_duplicate_index - 1]
+            rollout_ab_pairs[focus_duplicate_index - 1] = (upper.a, upper.b)
+        candidates_by_duplicate: list[list[dict[str, Any]]] = [[] for _ in range(10)]
+        pending_duplicate_results = []
+        search_evidence_by_duplicate: list[dict[str, Any]] = [{} for _ in range(10)]
         targets: list[dict[str, Any]] = []
         online_targets = _non_increasing_online_targets([
             _target_record(target_history, source_template_id=target_history_template_id,
@@ -3394,8 +3358,10 @@ def calibrate_consumption_parameters(
                 override=parsed_overrides.get(duplicate_index),
             ) if duplicate_index in parsed_overrides else dict(online_targets[duplicate_index - 1])
             targets.append(target)
+            if focus_duplicate_index and duplicate_index != focus_duplicate_index:
+                continue
             consumption_anchor = {
-                "kind": "processed_source_assumed_equal_online" if ranking_reference != original else "canonical_online_target",
+                "kind": "canonical_online_target",
                 "source_template_id": source_id,
                 "target_template_id": target_history_template_id,
                 "duplicate_index": duplicate_index,
@@ -3403,10 +3369,10 @@ def calibrate_consumption_parameters(
                 "online_dup": original.render(),
                 "target_consumption": target.get("value"),
                 "target_source": target.get("source"),
-                "observed": ranking_reference == original and target.get("source") == "source_template_online",
-                "assumption_source": "user_authorized_working_assumption" if ranking_reference != original else None,
+                "observed": target.get("source") == "source_template_online",
+                "assumption_source": None,
             }
-            focus_first = bool(focus_output_id and duplicate_index == 1)
+            focus_first = bool(focus_output_id and duplicate_index == manual_index)
             search_base = search_baselines[duplicate_index - 1]
             # Seed has no fitted causal consumption coefficient.  Every
             # Seed admitted by the requested policy is nevertheless
@@ -3420,12 +3386,15 @@ def calibrate_consumption_parameters(
                 focused_recalculation=bool(focus_output_id),
             )
             seeds = _seed_search_values(
-                history,
+                reference_history,
                 duplicate_index=duplicate_index,
                 strategy_group_id=group_id,
                 original=ranking_reference,
                 mode=duplicate_seed_mode,
             )
+            previously_used = prior_seeds.get(str(duplicate_index), [])
+            if previous_calibration_row is not None:
+                seeds = fresh_seed_values(previously_used, duplicate_index=duplicate_index)
             objective_weight = _duplicate_objective_weight(duplicate_index)
             raw_candidates: list[dict[str, Any]] = []
             for parameter in _candidate_space(
@@ -3438,8 +3407,8 @@ def calibrate_consumption_parameters(
             ):
                 if focus_first:
                     candidate_max = max(parameter.a, parameter.b)
-                    if (candidate_max > first_duplicate_max
-                            or (not use_structure_cap and candidate_max != first_duplicate_max)):
+                    if (candidate_max > manual_max
+                            or (not use_structure_cap and candidate_max != manual_max)):
                         continue
                 association = _cached_association_estimate(
                     association_history_index,
@@ -3489,7 +3458,6 @@ def calibrate_consumption_parameters(
                 and seed_config_context is not None
                 and selected_level_index is not None
                 and selected_level_index >= MIN_MATURE_LEVEL
-                and random_seed_group_reason is None
                 and (not consider_structure_strategy or configured_strategy["status"] == "available")
                 and (target["source_observed_value"] or 0) > 0
             )
@@ -3524,15 +3492,6 @@ def calibrate_consumption_parameters(
             source_materialization_reason: str | None = online_source_load_reason
             if online_source_level is None:
                 pass
-            elif random_seed_group_reason is not None:
-                source_materialization_reason = random_seed_group_reason
-            elif random_seed_group_id > 0 and (
-                seed_config_context is None or selected_level_index is None
-            ):
-                source_materialization_reason = _fallback_reason(
-                    "structured_random_seed_group_unsupported",
-                    f"randomSeed_groupID={random_seed_group_id} 尚不支持本地重放",
-                )
             elif seed_config_context is None:
                 source_materialization_reason = seed_config_fallback or _fallback_reason(
                     "seed_config_unavailable", "Seed 配置不可用"
@@ -3566,19 +3525,31 @@ def calibrate_consumption_parameters(
                         )
                     )
                     if aligned_labels is None:
-                        source_materialized = None
-                        source_materialization_reason = _fallback_reason(
-                            "online_source_geometry_incompatible",
-                            "原线上模板与洗白模板的坐标、层级或遮挡图不一致",
+                        # Structural ranking needs equal geometry. Apply the
+                        # original parameters to the new source geometry for
+                        # that comparison only. Player rollouts below still
+                        # simulate the actual original and new boards separately.
+                        source_materialized = _whole_board_labels(
+                            loaded.level, (), ranking_reference,
+                            level_index=int(selected_level_index), config_context=seed_config_context,
+                            candidate=False, random_seed_group_id=0,
+                            apply_structure_strategy=consider_structure_strategy,
+                            strategy_group_id=group_id,
+                            strategy_rule_raw=configured_strategy["rules"][duplicate_index - 1],
+                            duplicate_index=duplicate_index,
                         )
+                        source_materialized = (source_materialized[0], {
+                            **source_materialized[1], "reference_template_id": source_id,
+                            "reference_basis": "online_parameters_on_new_source_geometry",
+                        })
                     else:
                         source_materialized = (
                             aligned_labels,
                             source_materialized[1],
                         )
                 except (ValueError, TypeError, KeyError) as exc:
-                    source_materialization_reason = _materialization_failure_reason(
-                        exc, random_seed_group_id=random_seed_group_id
+                    source_materialization_reason = _fallback_reason(
+                        "legacy_materialization_failed", str(exc)[:160]
                     )
             for candidate in prefilter_candidates:
                 parameter: DupParam = candidate["parameter"]
@@ -3617,7 +3588,7 @@ def calibrate_consumption_parameters(
                             "candidate_structure_strategy": candidate_meta.get("structure_strategy"),
                             "online_source_template_id": config_source_id,
                         "source_board_template_id": (
-                            source_id if config_source_match == "canonical_history_alias"
+                            source_id if source_meta.get("reference_basis") == "online_parameters_on_new_source_geometry"
                             else config_source_id
                         ),
                             "clean_source_template_id": source_id,
@@ -3638,8 +3609,8 @@ def calibrate_consumption_parameters(
                             )
                         )
                     except (ValueError, TypeError, KeyError) as exc:
-                        fallback_reason = _materialization_failure_reason(
-                            exc, random_seed_group_id=random_seed_group_id
+                        fallback_reason = _fallback_reason(
+                            "legacy_materialization_failed", str(exc)[:160]
                         )
                 if pair_materialization is None:
                     reason = fallback_reason or _fallback_reason(
@@ -3662,10 +3633,11 @@ def calibrate_consumption_parameters(
                 _prefilter_seed_candidates(
                     prefilter_candidates,
                     original=ranking_reference,
+                    player_ab=rollout_ab if rollout_possible else None,
                 )
             )
             search_evidence.update(seed_search_evidence)
-            search_evidence["seed_search_mode"] = duplicate_seed_mode
+            search_evidence["seed_search_mode"] = "unused_0_31" if previous_calibration_row is not None else duplicate_seed_mode
             report_progress(
                 phase="full_simulation",
                 message="正在对候选执行完整策略仿真",
@@ -3762,21 +3734,23 @@ def calibrate_consumption_parameters(
                     simulation_evidence_reasons
                 )
                 report_progress(candidate_completed=candidate_index)
-            # The light shortlist already limits each pair to two Seeds plus
-            # the original Seed when the requested policy includes it.
+            # Run at least ten available Seeds for the selected A/B pair;
+            # keep the original Seed as an additional paired anchor.
             player_candidates = [
                 choice for choice in simulation_candidates
                 if rollout_possible
                 and (choice["parameter"].a, choice["parameter"].b) == rollout_ab
                 and choice["_candidate_labels"] is not None
             ]
-            simulated_seeds: list[str] = []
+            prediction_future = None
+            attempted_seeds = []
             if player_candidates:
                 try:
                     if not player_estimator_attempted:
                         player_estimator_attempted = True
                         player_estimator = load_player_consumption_estimator(
-                            seed_config_context["config_directory"]
+                            seed_config_context["config_directory"],
+                            **({"cancellation": cancellation} if cancellation is not None else {}),
                         )
                     if player_estimator is not None:
                         if online_source_labels is None:
@@ -3792,13 +3766,17 @@ def calibrate_consumption_parameters(
                                 duplicate_index=duplicate_index,
                             )
 
-                        def rollout_progress(board_label: str, completed: int, total: int) -> None:
+                        def rollout_progress(board_label: str, completed: int, total: int, *, index=duplicate_index) -> None:
                             report_progress(
-                                phase="player_rollout",
-                                message=f"正在模拟 {board_label} · 每组 {player_trials:,} 局 · {completed * 100 // total}%",
+                                phase="player_rollout", duplicate_index=index,
+                                message=f"正在模拟 副本 {index} · {board_label} · 每组 {player_trials:,} 局 · {completed * 100 // total}%",
                             )
 
-                        predictions = player_estimator.compare(
+                        attempted_seeds = [choice["parameter"].seed for choice in player_candidates]
+                        if record_seed_usage is not None:
+                            record_seed_usage(output_id, history_level_id, duplicate_index, attempted_seeds)
+                        prediction_future = submit_comparison(
+                            player_estimator,
                             online_source_level, loaded.level, online_source_labels, original,
                             [(choice["parameter"], choice["_candidate_labels"]) for choice in player_candidates],
                             level_index=selected_level_index,
@@ -3807,7 +3785,24 @@ def calibrate_consumption_parameters(
                             observed_cost=target["source_observed_value"],
                             trials=player_trials,
                             progress=rollout_progress,
+                            cancellation=cancellation,
                         )
+                except (ImportError, OSError, ValueError, TypeError, KeyError, ArithmeticError):
+                    pass
+
+            def finish_duplicate(
+                future=prediction_future, player_candidates=player_candidates,
+                simulation_candidates=simulation_candidates, search_evidence=search_evidence,
+                target=target, objective_weight=objective_weight, rollout_ab=rollout_ab,
+                base=base, ranking_reference=ranking_reference, monotonic_anchor=monotonic_anchor,
+                index=duplicate_index, previously_used=previously_used, attempted_seeds=attempted_seeds,
+            ):
+                simulated_seeds: list[str] = []
+                if future is not None:
+                    try:
+                        if cancellation is not None:
+                            cancellation.check()
+                        predictions = future.result()
                         for choice, rollout in zip(player_candidates, predictions, strict=True):
                             if rollout is None:
                                 continue
@@ -3822,76 +3817,92 @@ def calibrate_consumption_parameters(
                                 objective_weight * _association_loss(rollout["value"], target["value"])
                             )
                             simulated_seeds.append(choice["parameter"].seed)
-                except (ImportError, OSError, ValueError, TypeError, KeyError, ArithmeticError):
-                    pass
-                if len(simulated_seeds) < len(player_candidates):
-                    warning = "部分候选无法完成玩家仿真，审阅表会标记实际使用的估算方式。"
-                    if warning not in warnings:
-                        warnings.append(warning)
-                if simulated_seeds:
-                    for choice in simulation_candidates:
-                        choice["player_rollout_available"] = True
-            search_evidence["player_trial_count"] = player_trials
-            search_evidence["player_simulated_ab"] = list(rollout_ab) if simulated_seeds else None
-            search_evidence["player_simulated_seeds"] = sorted(simulated_seeds, key=_seed_sort_key)
-            simulation_candidates.sort(key=_candidate_sort_key)
-            shortlist = list(
-                simulation_candidates[:DP_SHORTLIST_LIMIT_PER_DUPLICATE]
-            )
-            # Preserve exact baseline/original anchors so a valid monotonic
-            # ten-duplicate path always remains available to the DP solver.
-            for anchor in (
-                next(
-                    (
-                        item
-                        for item in simulation_candidates
-                        if item["parameter"].a == base.a
-                        and item["parameter"].b == base.b
-                        and item["parameter"].luck == base.luck
+                    except (ImportError, OSError, ValueError, TypeError, KeyError, ArithmeticError):
+                        pass
+                if player_candidates:
+                    if len(simulated_seeds) < len(player_candidates):
+                        warning = "部分候选无法完成玩家仿真，审阅表会标记实际使用的估算方式。"
+                        if warning not in warnings:
+                            warnings.append(warning)
+                    if simulated_seeds:
+                        for choice in simulation_candidates:
+                            choice["player_rollout_available"] = True
+                search_evidence["player_attempted_seeds"] = sorted(set(attempted_seeds), key=_seed_sort_key)
+                search_evidence["player_seed_history"] = sorted(set(previously_used) | set(attempted_seeds), key=_seed_sort_key)
+                search_evidence["excluded_player_seeds"] = list(previously_used)
+                search_evidence["player_trial_count"] = player_trials
+                search_evidence["player_simulated_ab"] = list(rollout_ab) if simulated_seeds else None
+                search_evidence["player_simulated_seeds"] = sorted(simulated_seeds, key=_seed_sort_key)
+                if previous_calibration_row is not None:
+                    simulation_candidates = [choice for choice in player_candidates if choice["parameter"].seed in simulated_seeds]
+                    if not simulation_candidates:
+                        raise InputValidationError(f"副本 {index} 没有完成新的玩家仿真，已保留原结果，请检查运行记录后重试。")
+                simulation_candidates.sort(key=_candidate_sort_key)
+                shortlist = list(
+                    simulation_candidates[:DP_SHORTLIST_LIMIT_PER_DUPLICATE]
+                )
+                # Preserve exact baseline/original anchors so a valid monotonic
+                # ten-duplicate path always remains available to the DP solver.
+                for anchor in (
+                    next(
+                        (
+                            item
+                            for item in simulation_candidates
+                            if item["parameter"].a == base.a
+                            and item["parameter"].b == base.b
+                            and item["parameter"].luck == base.luck
+                        ),
+                        None,
                     ),
-                    None,
-                ),
-                next(
-                    (
-                        item
-                        for item in simulation_candidates
-                        if item["parameter"].a == ranking_reference.a
-                        and item["parameter"].b == ranking_reference.b
-                        and item["parameter"].luck == ranking_reference.luck
+                    next(
+                        (
+                            item
+                            for item in simulation_candidates
+                            if item["parameter"].a == ranking_reference.a
+                            and item["parameter"].b == ranking_reference.b
+                            and item["parameter"].luck == ranking_reference.luck
+                        ),
+                        None,
                     ),
-                    None,
-                ),
-                next(
-                    (
-                        item
-                        for item in simulation_candidates
-                        if monotonic_anchor is not None
-                        and (
-                            item["parameter"].a,
-                            item["parameter"].b,
-                        )
-                        == monotonic_anchor
+                    next(
+                        (
+                            item
+                            for item in simulation_candidates
+                            if monotonic_anchor is not None
+                            and (
+                                item["parameter"].a,
+                                item["parameter"].b,
+                            )
+                            == monotonic_anchor
+                        ),
+                        None,
                     ),
-                    None,
-                ),
-            ):
-                if anchor is not None and anchor not in shortlist:
-                    shortlist.append(anchor)
-            search_evidence["dp_shortlist_count"] = len(shortlist)
-            search_evidence["dp_shortlist_base_limit"] = (
-                DP_SHORTLIST_LIMIT_PER_DUPLICATE
-            )
-            search_evidence["all_seed_values_competed"] = (
-                int(search_evidence.get("enumerated_seed_count") or 0) > 0
-                and search_evidence.get("light_prefilter_candidate_count")
-                == search_evidence.get("selected_ab_count")
-                * search_evidence.get("enumerated_seed_count")
-            )
-            search_evidence_by_duplicate.append(search_evidence)
-            candidates_by_duplicate.append(shortlist)
+                ):
+                    if anchor is not None and anchor not in shortlist:
+                        shortlist.append(anchor)
+                search_evidence["dp_shortlist_count"] = len(shortlist)
+                search_evidence["dp_shortlist_base_limit"] = (
+                    DP_SHORTLIST_LIMIT_PER_DUPLICATE
+                )
+                search_evidence["all_seed_values_competed"] = (
+                    int(search_evidence.get("enumerated_seed_count") or 0) > 0
+                    and search_evidence.get("light_prefilter_candidate_count")
+                    == search_evidence.get("selected_ab_count")
+                    * search_evidence.get("enumerated_seed_count")
+                )
+                search_evidence_by_duplicate[index - 1] = search_evidence
+                candidates_by_duplicate[index - 1] = shortlist
+
+            pending_duplicate_results.append(finish_duplicate)
+
+        # Fill cores across duplicate boundaries; resolve in input order so the
+        # warnings, scores, DP frontier and exported rows remain deterministic.
+        for finish_duplicate in pending_duplicate_results:
+            finish_duplicate()
 
         if len(candidates_by_duplicate) != 10 or any(
-            not values for values in candidates_by_duplicate
+            not values for index, values in enumerate(candidates_by_duplicate, 1)
+            if not focus_duplicate_index or index == focus_duplicate_index
         ):
             skip_item(output_id, history_level_id, f"{source_id} 无法产生完整十档校准路径")
             continue
@@ -3903,7 +3914,14 @@ def calibrate_consumption_parameters(
             phase="joint_selection",
             message="正在联合检查十档参数梯度并整理审阅结果",
         )
-        selected_indices = _select_monotonic_candidate_path(candidates_by_duplicate)
+        if focus_duplicate_index:
+            # Neighbours are immutable for an individual rerun. Report a gradient
+            # conflict for review rather than silently changing the other nine rows.
+            selected_indices = [0] * 10
+            choices = candidates_by_duplicate[focus_duplicate_index - 1]
+            selected_indices[focus_duplicate_index - 1] = min(range(len(choices)), key=lambda index: _candidate_sort_key(choices[index]))
+        else:
+            selected_indices = _select_monotonic_candidate_path(candidates_by_duplicate)
         used_infeasible_bounds_fallback = False
         if selected_indices is None:
             # The configured per-duplicate lower/upper bounds themselves can
@@ -3942,6 +3960,9 @@ def calibrate_consumption_parameters(
         for duplicate_index, (choices, selected_index, target) in enumerate(
             zip(candidates_by_duplicate, selected_indices, targets), start=1
         ):
+            if focus_duplicate_index and duplicate_index != focus_duplicate_index:
+                duplicate_rows.append(copy.deepcopy(previous_calibration_row["duplicates"][duplicate_index - 1]))
+                continue
             selected = choices[selected_index]
             if used_infeasible_bounds_fallback:
                 selected["simulation_evidence_ready"] = False
@@ -3999,6 +4020,11 @@ def calibrate_consumption_parameters(
                 {
                     "duplicate_index": duplicate_index,
                     "objective_weight": _duplicate_objective_weight(duplicate_index),
+                    "recalculation_bounds": {
+                        "lower_bound": max(search_baselines[duplicate_index - 1].a, search_baselines[duplicate_index - 1].b),
+                        "upper_bound": max(ranking_references[duplicate_index - 1].a, ranking_references[duplicate_index - 1].b),
+                        "requested_max": manual_max if focus_output_id and duplicate_index == manual_index else None,
+                    },
                     "search_evidence": search_evidence_by_duplicate[
                         duplicate_index - 1
                     ],
@@ -4029,7 +4055,7 @@ def calibrate_consumption_parameters(
                     "alternatives": alternatives,
                 }
             )
-            report_progress(duplicate_completed=template_index * 10 + duplicate_index)
+            report_progress(duplicate_completed=template_index * active_duplicate_count + (1 if focus_duplicate_index else duplicate_index))
 
         for previous, current in zip(duplicate_rows, duplicate_rows[1:]):
             previous_new = parse_dup_param(previous["recommended_dup"])
@@ -4037,7 +4063,7 @@ def calibrate_consumption_parameters(
             if previous_new.a < current_new.a or previous_new.b < current_new.b:
                 gradient_warnings.append(
                     f"DupPara{previous['duplicate_index']}→{current['duplicate_index']} "
-                    "的建议出现 A/B 回升；该路径不应被联合求解器选中。"
+                    "的建议出现 A/B 回升，请复核逐档参数。"
                 )
         if (
             "strategy_effective_list"
@@ -4084,17 +4110,14 @@ def calibrate_consumption_parameters(
                 "history_level_id": history_level_id,
                 "history_level_split": baseline_row["history_level_split"],
                 "history_parameter_duplicate_indices": sorted(csv_parameters),
+                "parameter_sources": {str(index): "CSV" if index in csv_parameters else "config_level" for index in range(1, 11)},
+                "history_parameter_choices": {key: plan["parameter_choices"][key] for index in range(1, 11) if (key := json.dumps([history_level_id, index], ensure_ascii=False, separators=(",", ":"))) in plan["parameter_choices"]},
                 "source_fingerprints": {
                     "online_source_template_id": config_source_id,
-                    "source_board_template_id": (
-                        source_id if config_source_match == "canonical_history_alias"
-                        else config_source_id
-                    ),
+                    "source_board_template_id": config_source_id,
                     "online_source_template_sha256": (
                         online_source_level.sha256
-                        if online_source_level is not None
-                        and config_source_match != "canonical_history_alias"
-                        else None
+                        if online_source_level is not None else None
                     ),
                     "source_board_sha256": (
                         online_source_level.sha256
@@ -4132,23 +4155,16 @@ def calibrate_consumption_parameters(
                 "seed_simulation_fallback_reasons": sorted(seed_fallback_reasons),
                 "source_simulation_reference": {
                     "status": (
-                        ("manifest_source_paired"
-                         if config_source_match == "canonical_history_alias"
-                         else "online_source_paired")
+                        "online_source_paired"
                         if online_source_level is not None
                         and not seed_fallback_reasons
                         else "partial_or_full_fallback"
                     ),
                     "online_source_template_id": config_source_id,
-                    "source_board_template_id": (
-                        source_id if config_source_match == "canonical_history_alias"
-                        else config_source_id
-                    ),
+                    "source_board_template_id": config_source_id,
                     "clean_source_template_id": source_id,
                     "claim_limit": (
-                        "使用 manifest 加工源阵型及加工源原副本参数配对仿真；加工源原盘消耗按用户假设锚定本次目标，不宣称线上实测或加工前重放。"
-                        if config_source_match == "canonical_history_alias"
-                        else "仅在原线上模板与洗白模板几何兼容时执行原盘与候选盘配对仿真。"
+                        "按确切原关卡参数分别模拟原线上模板与新模板；各项使用对应的关卡位置。"
                     ),
                 },
                 "strategy_group_id": group_id,
@@ -4191,6 +4207,27 @@ def calibrate_consumption_parameters(
                 ),
             }
         )
+        if result_callback is not None:
+            completed_strategy_ids = sorted({str(row["strategy_group_id"]) for row in result_rows})
+            result_callback({
+                "row": result_rows[-1],
+                "metadata": {
+                    "schema_version": 1,
+                    "mode": "target_consumption_calibration",
+                    "player_trials": player_trials,
+                    "coverage": history_coverage,
+                    "strategy_group_ids": completed_strategy_ids,
+                    "strategy_group_mode": strategy_mode,
+                    "strategy_group_id": completed_strategy_ids[0] if len(completed_strategy_ids) == 1 else "source",
+                    "consider_structure_strategy": consider_structure_strategy,
+                    "config_set_id": config_set_id,
+                    "seed_search": {"mode": (
+                        "joint_ab_seed_0_31" if optimize_all_duplicate_seeds
+                        else "observed_seeds_plus_original" if search_observed_seeds
+                        else "preserve_original_seed"
+                    )},
+                },
+            })
         report_progress(template_completed=template_index + 1)
 
     if focus_output_id and not matching_focus_found:
@@ -4240,7 +4277,7 @@ def calibrate_consumption_parameters(
     )
     scoped_history = [
         row
-        for row in history
+        for row in reference_history
         if any(_strategy_matches(row.strategy_group_id, group) for group in strategy_group_ids)
     ]
     history_coverage.update(
@@ -4280,7 +4317,7 @@ def calibrate_consumption_parameters(
         if search_observed_seeds
         else "preserve"
     )
-    effective_seed_mode = (
+    effective_seed_mode = "unused_0_31" if previous_calibration_row is not None else (
         f"focused_dup1_joint_then_{requested_seed_mode}"
         if focus_output_id
         and simulate_first_duplicate_seeds
@@ -4385,6 +4422,7 @@ def calibrate_consumption_parameters(
             "prefilter": {
                 "ab_limit_per_duplicate": AB_PREFILTER_LIMIT_PER_DUPLICATE,
                 "seed_limit_per_ab": SEED_PREFILTER_LIMIT_PER_AB,
+                "player_seed_shortlist_size": PLAYER_SEED_SHORTLIST_SIZE,
                 "all_requested_seeds_use_light_materialized_board_distance": True,
                 "all_32_seeds_use_light_materialized_board_distance": (
                     optimize_all_duplicate_seeds
@@ -4398,6 +4436,7 @@ def calibrate_consumption_parameters(
             "full_simulation_upper_bound_per_duplicate": (
                 (AB_PREFILTER_LIMIT_PER_DUPLICATE + 3)
                 * (SEED_PREFILTER_LIMIT_PER_AB + 1)
+                + PLAYER_SEED_SHORTLIST_SIZE - SEED_PREFILTER_LIMIT_PER_AB
             ),
             "dp_shortlist_limit_per_duplicate": (
                 DP_SHORTLIST_LIMIT_PER_DUPLICATE + 3
@@ -4428,7 +4467,7 @@ def calibrate_consumption_parameters(
         "rows": result_rows,
         "skipped_items": skipped_items,
         "warnings": list(dict.fromkeys(warnings + strategy_warnings)),
-        "source_tables": baseline.get("source_tables", {}),
+        "source_tables": plan["source_tables"],
         "access": "read_only",
         "config_mutation": False,
         "writes_performed": [],

@@ -63,8 +63,7 @@
               <button class="text-button" id="fill-example" type="button">填入示例</button>
             </div>
             <label for="paste">关卡 ID、模板 ID 或副本配置</label>
-            <textarea class="resize-none" id="paste" spellcheck="false" autocomplete="off" aria-describedby="paste-hint" placeholder="xkd141&#10;mxd0069&#10;&#10;15|3|100|4&#10;12|2|100|4"></textarea>
-            <p class="hint" id="paste-hint">关卡 ID 自动读取本机 config_level 的模板和副本参数。也支持分两段粘贴模板 ID 和参数，按行对应；上传整表后可用 ID 筛选。</p>
+            <textarea class="resize-none" id="paste" spellcheck="false" autocomplete="off" placeholder="xkd141&#10;mxd0069&#10;&#10;15|3|100|4&#10;12|2|100|4"></textarea>
             <div class="upload-grid">
               <label class="upload-target" id="configuration-upload">
                 <svg aria-hidden="true"><use href="#i-upload"/></svg>
@@ -84,7 +83,26 @@
               <button class="text-button" id="change-repository" type="button">更改目录</button>
             </div>
             <p class="form-error" id="import-error" role="alert" hidden></p>
-            <div class="step-actions"><button class="button button-primary" id="next-settings" type="button">下一步：设置模拟</button></div>
+            <section id="import-preview" class="import-preview" aria-labelledby="preview-title" hidden>
+              <div class="panel-heading">
+                <h3 id="preview-title" tabindex="-1">解析预览</h3>
+                <span class="hint" id="preview-count" role="status"></span>
+              </div>
+              <div class="table-scroll" role="region" aria-label="导入预览表" tabindex="0">
+                <table id="preview-table">
+                  <thead><tr>
+                    <th scope="col">输入的 ID</th><th scope="col">实际关卡 ID</th><th scope="col">模板 ID</th>
+                    <th scope="col">副本号</th><th scope="col">最终参数</th><th scope="col">参数来源</th>
+                    <th scope="col">状态</th><th scope="col">操作</th>
+                  </tr></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </section>
+            <div class="step-actions">
+              <button class="button button-primary" id="next-settings" type="button">下一步</button>
+              <button class="button button-primary" id="confirm-import" type="button" hidden>确认并设置模拟</button>
+            </div>
           </section>
 
           <section hidden class="panel settings-panel" id="settings" aria-labelledby="settings-title">
@@ -92,10 +110,10 @@
             <div class="form-field">
               <label for="trials">每个副本的模拟局数</label>
               <div class="unit-field"><input id="trials" type="number" value="1000" min="1000" max="20000" step="1" required aria-describedby="trials-hint"><span aria-hidden="true">局</span></div>
-              <p class="hint" id="trials-hint">每组结果至少采样 1,000 种玩家风格。</p>
+              <p class="hint" id="trials-hint" aria-live="polite"></p>
             </div>
             <fieldset class="target-field">
-              <legend>关卡区间（可选）</legend>
+              <legend>查找 FUUU 档位的关卡位置范围</legend>
               <div class="level-range-grid">
                 <div class="form-field">
                   <label for="level-start">起始关卡</label>
@@ -106,7 +124,7 @@
                   <input id="level-end" type="number" min="1" max="1000000" step="1" placeholder="不限" aria-describedby="level-range-hint">
                 </div>
               </div>
-              <p class="hint" id="level-range-hint">仅用于在关卡列表中定位 FUUU 档位，不筛除已导入的关卡。留空自动匹配；无法唯一确定时使用第 1 档。</p>
+              <p class="sr-only" id="level-range-hint">可留空，按全部关卡位置查询。</p>
             </fieldset>
             <fieldset class="target-field">
               <legend>参数推荐目标</legend>
@@ -127,7 +145,6 @@
             </fieldset>
             <details class="advanced" id="advanced">
               <summary>参数范围与种子 <svg aria-hidden="true"><use href="#i-chevron"/></svg></summary>
-              <p class="hint">仅用于缺少副本参数的模板。种子留空时在 0–31 内随机取值。</p>
               <div class="range-grid">
                 <span></span><span class="range-heading">最小值</span><span class="range-heading">最大值</span>
                 <span>A 单图案组数</span>
@@ -149,6 +166,10 @@
               <div class="model-status" id="model-status">
                 <svg aria-hidden="true"><use href="#i-info"/></svg><span>读取玩家行为模型状态中…</span>
               </div>
+              <details id="fuuu-preview" class="fuuu-preview" hidden>
+                <summary id="fuuu-summary" aria-live="polite"></summary>
+                <ul id="fuuu-list" aria-label="关卡档位"></ul>
+              </details>
               <button class="button button-primary" type="submit" id="run-simulation">开始模拟 <svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
             </div>
             <p class="form-error" id="form-error" role="alert" hidden></p>
@@ -174,7 +195,7 @@
       <div class="result-notice" id="result-notice" role="status" hidden></div>
       <div class="results-empty" id="results-empty">
         <svg aria-hidden="true"><use href="#i-table"/></svg>
-        <p>模拟完成后，在这里按关卡、模板和副本查看结果。</p>
+        <p>等待首组结果</p>
       </div>
       <div class="table-scroll" id="results-table-wrap" role="region" aria-label="副本模拟结果表，可横向滚动" tabindex="0" hidden>
         <table id="results-table">
@@ -184,7 +205,7 @@
               <th scope="col">模板 ID</th>
               <th scope="col">副本</th>
               <th scope="col">参数</th>
-              <th scope="col" class="numeric">人均消耗</th>
+              <th scope="col" class="numeric"><button type="button" class="text-button column-help" id="open-cost-help" aria-haspopup="dialog">首局人均消耗 <svg aria-hidden="true"><use href="#i-info"/></svg></button></th>
               <th scope="col" class="numeric">裸胜率</th>
               <th scope="col" class="numeric">人均关卡时长（分钟）</th>
               <th scope="col" class="numeric">失败 FUUU</th>
@@ -192,6 +213,7 @@
               <th scope="col" class="numeric">胜利 FUUU</th>
               <th scope="col" class="numeric">通关高压次数</th>
               <th scope="col" class="numeric">模拟局数</th>
+              <th scope="col" class="numeric">实际画像数</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -228,6 +250,17 @@
     </form>
   </dialog>
 
+  <dialog id="cost-help-dialog" aria-labelledby="cost-help-title">
+    <div class="modal-heading">
+      <h2 id="cost-help-title">首局人均消耗</h2>
+      <form method="dialog"><button class="button button-quiet icon-button" aria-label="关闭消耗口径"><svg aria-hidden="true"><use href="#i-close"/></svg></button></form>
+    </div>
+    <div class="help-body">
+      <p>每套副本参数的首局资源总消耗除以该副本的模拟首局数。每局累计实际消耗的生命、道具和复活，并按线上权重折算。一次金币复活按复活道具计价。</p>
+      <p>配有线上消耗校准模型时，显示校准后的首局人均消耗。</p>
+    </div>
+  </dialog>
+
   <dialog id="help-dialog" aria-labelledby="help-title">
     <div class="modal-heading">
       <h2 id="help-title">使用说明</h2>
@@ -239,15 +272,18 @@
         <p>直接粘贴关卡 ID 时，从设置中的 config_level.csv 读取模板和全部有效副本参数。同模板的不同关卡分别计算；显式填写的参数优先使用。模板 ID 未提供参数时，使用推荐目标搜索参数。</p>
         <p>上传 config_level 的 CSV，或粘贴模板 ID 和副本参数。参数和 ID 可逐行并排，也可分成两段按顺序粘贴。重复的 ID 可对应同一模板的不同副本。</p>
         <p>只有模板 ID 时，先在「设置」选定模板目录和配置目录。也可以直接上传 .bytes 模板。</p>
+        <p>点击「下一步」检查解析预览，可以逐行修改 ID 或副本参数。同模板的各副本分别保留。</p>
       </section>
       <section>
         <h3>设置模拟</h3>
         <p>提供参数时按每组指定参数模拟。缺少参数时，工具会在 A、B 单图案组数各 1–4 的范围内取样。可以调整范围和随机种子，也可以用预期人均消耗或裸胜率作为推荐目标。</p>
         <p>关卡区间可留空，只用于在 config_level_list 中定位 FUUU 档位，不筛除导入内容。按输入的关卡 ID 查询；找不到或无法唯一确定时使用第 1 档，不关联价值测试表。</p>
+        <p>每套参数的画像数依据模型中可用的画像及模拟局数计算，结果表显示该次实际覆盖的画像数。</p>
       </section>
       <section>
         <h3>查看结果</h3>
         <p>结果首列展示关卡 ID，模板与副本分别列出。裸胜率采用零消耗首局通关数 ÷ 未使用无限扩容的首局进入数；当前模拟未接入无限扩容，因此分母为模拟首局数。模型和抽样信息会随结果一起显示。</p>
+        <p>推荐方案继续按距目标的差值排序。距首选的目标偏差相差不超过目标消耗的 1%（至少 1），或裸胜率目标偏差相差不超过 1 个百分点时，提示当前模拟难以区分。这是展示阈值。历史平均误差来自历史回测，不能作为单关误差范围。</p>
         <p>幸运值使用旧版 L，按本地 ulinkconfig 的关卡列表和配置匹配 FUUU 档位。没有可用映射时使用档位 1。</p>
         <p>失败 FUUU 为出现无解的失败局中，无解进度超过 50% 的比例。胜利 FUUU 为出现高压的胜利局中，高压次数超过 3 次的比例。没有可计入分母的局时显示短横线。</p>
         <p>人均关卡时长以分钟显示两位小数。看板按 daily_level_duration 累计值 ÷ 用户关卡数汇总，包含同一玩家重复进入；当前模拟每位玩家仅进入一次，时长以既有回放间隔及客户端前台总时长比例估计，尚不包含重复进入的累计。</p>

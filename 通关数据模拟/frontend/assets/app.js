@@ -6,7 +6,6 @@ const runButton = byId("run-simulation");
 const repoDialog = byId("repository-dialog");
 const repositoryField = byId("repository");
 const svgNamespace = "http://www.w3.org/2000/svg";
-const storageKey = "simulation.repository";
 const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 const percentage = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
 const state = {
@@ -19,6 +18,15 @@ const state = {
   hasJob: false,
   connectionErrors: 0,
   costHoldoutWarning: "",
+  profileCount: 0,
+  importRevision: 0,
+  importRequest: 0,
+  importPayload: null,
+  preview: null,
+  rowEdits: {},
+  fuuuTimer: null,
+  pendingFuuu: false,
+  renderedRows: 0,
 };
 
 function icon(name) {
@@ -80,16 +88,10 @@ async function loadSettings() {
     if (typeof settings.cost_holdout_warning === "string") state.costHoldoutWarning = settings.cost_holdout_warning;
     const status = byId("model-status");
     status.dataset.state = settings.model_available ? "ready" : "unavailable";
-    const modelDetails = ["玩家行为模型已加载", number.format(settings.profile_count || 0) + " 个训练画像"];
-    if (settings.verified_replays) modelDetails.push(number.format(settings.verified_replays) + " 局用于拟合");
-    if (settings.behavior_replays) {
-      const levels = settings.behavior_level_range;
-      const range = Array.isArray(levels) && levels.length === 2 ? "（" + levels.join("–") + " 关）" : "";
-      modelDetails.push(number.format(settings.behavior_replays) + " 局用于行为校准" + range);
-    }
-    status.lastElementChild.textContent = settings.model_available
-      ? modelDetails.join(" · ")
-      : "未找到可用的线上玩家行为模型";
+    status.hidden = Boolean(settings.model_available);
+    state.profileCount = settings.model_available ? settings.profile_count : 0;
+    renderTrialCoverage();
+    status.lastElementChild.textContent = settings.model_error || "未找到可用的线上玩家行为模型";
   } catch {
     serviceStatus(false);
     byId("model-status").lastElementChild.textContent = "无法读取玩家行为模型状态";
@@ -118,6 +120,7 @@ byId("change-repository").addEventListener("click", openRepository);
 byId("close-repository").addEventListener("click", () => repoDialog.close());
 repoDialog.querySelector(".repo-mode-select").addEventListener("change", updateRepositoryMode);
 byId("open-help").addEventListener("click", () => byId("help-dialog").showModal());
+byId("open-cost-help").addEventListener("click", () => byId("cost-help-dialog").showModal());
 
 byId("choose-directory").addEventListener("click", async event => {
   const button = event.currentTarget;
@@ -158,6 +161,8 @@ byId("repository-form").addEventListener("submit", async event => {
     });
     displayRepository(settings.repository || "");
     state.configDirectory = settings.config_directory || "";
+    invalidateImport(false);
+    if (!byId("settings").hidden) showStep(0);
     repoDialog.close();
   } catch (error) { note("repository-error", error.message); }
   finally { button.disabled = false; }
@@ -182,6 +187,7 @@ function renderFiles() {
       const isConfiguration = file === state.configurationFile;
       if (isConfiguration) state.configurationFile = null;
       else state.templateFiles.delete(file.name);
+      invalidateImport();
       renderFiles();
       (list.querySelector("button") || byId(isConfiguration ? "config-file" : "template-files")).focus();
     });
@@ -205,6 +211,7 @@ function acceptFiles(files, configuration) {
   }
   if (configuration) state.configurationFile = selected[0];
   else for (const file of selected) state.templateFiles.set(file.name, file);
+  invalidateImport();
   note("import-error", "");
   renderFiles();
 }
@@ -279,17 +286,178 @@ function showStep(index) {
   window.scrollTo(0, 0);
 }
 
-function advanceToSettings() {
+function invalidateImport(clearEdits = true) {
+  state.importRevision++;
+  state.importRequest++;
+  state.importPayload = null;
+  state.preview = null;
+  state.pendingFuuu = false;
+  runButton.disabled = state.busy;
+  if (clearEdits) state.rowEdits = {};
+  byId("import-preview").hidden = true;
+  byId("confirm-import").hidden = true;
+  byId("next-settings").hidden = false;
+  byId("next-settings").disabled = false;
+  note("import-error", "");
+}
+
+async function readImportPayload() {
+  const revision = state.importRevision;
+  if (state.importPayload) return state.importPayload;
+  const payload = {
+    paste: byId("paste").value,
+    file_text: state.configurationFile ? await state.configurationFile.text() : "",
+    template_files: await Promise.all([...state.templateFiles.values()].map(readTemplateFile)),
+    repository: state.repository,
+  };
+  if (payload.file_text.includes("\uFFFD")) throw new Error("关卡配置编码无法识别，请以 UTF-8 编码保存后重新上传。");
+  if (revision === state.importRevision) state.importPayload = payload;
+  return payload;
+}
+
+function renderFuuu(entries) {
+  const matched = entries.filter(entry => entry.status === "matched").length;
+  const defaults = entries.filter(entry => entry.status === "default" && entry.profile === 1).length;
+  const otherDefaults = entries.filter(entry => entry.status === "default" && entry.profile !== 1).length;
+  const unavailable = entries.length - matched - defaults - otherDefaults;
+  const summary = ["已确定 " + matched + " 个关卡的档位"];
+  if (defaults) summary.push(defaults + " 个使用第 1 档");
+  if (otherDefaults) summary.push(otherDefaults + " 个使用首个可用档位");
+  if (unavailable) summary.push(unavailable + " 个使用客户端默认值");
+  byId("fuuu-summary").textContent = summary.join(" · ");
+  byId("fuuu-list").replaceChildren(...entries.map(entry => {
+    const position = entry.position == null ? "" : " · 第 " + entry.position + " 关";
+    const result = entry.profile == null ? "客户端默认值" : "第 " + entry.profile + " 档";
+    const item = element("li");
+    const detail = element("span", result);
+    if (entry.warning) detail.title = entry.warning;
+    item.append(element("strong", entry.id + position), detail);
+    return item;
+  }));
+  byId("fuuu-preview").hidden = !entries.length;
+}
+
+function renderImportPreview() {
+  const rows = state.preview.rows;
+  const errors = rows.filter(row => row.error).length;
+  const body = byId("preview-table").tBodies[0];
+  body.replaceChildren(...rows.map((entry, index) => {
+    const row = element("tr");
+    row.dataset.index = index;
+    for (const value of [entry.input_id, entry.level_id || "—", entry.template_id,
+      entry.duplicate, entry.parameters || "待设置", entry.source]) row.append(element("td", value));
+    const status = element("td", entry.error || entry.status);
+    status.className = entry.error ? "preview-row-error" : "preview-row-status";
+    const edit = element("button", "修改");
+    edit.className = "text-button";
+    edit.type = "button";
+    edit.setAttribute("aria-label", "修改 " + entry.input_id + " 副本 " + entry.duplicate);
+    edit.addEventListener("click", () => editImportRow(row, entry, index));
+    const actions = element("td");
+    actions.append(edit);
+    row.append(status, actions);
+    return row;
+  }));
+  byId("preview-count").textContent = rows.length + " 个副本" + (errors ? " · " + errors + " 项待修正" : "");
+  byId("import-preview").hidden = false;
+  byId("confirm-import").hidden = false;
+  byId("confirm-import").disabled = Boolean(errors);
+  byId("next-settings").hidden = true;
+}
+
+function editImportRow(row, entry, index) {
+  if (byId("preview-table").querySelector("tr.is-editing")) return;
+  row.classList.add("is-editing");
+  byId("confirm-import").disabled = true;
+  const id = element("input");
+  id.value = state.rowEdits[index]?.id || entry.level_id || entry.input_id;
+  id.setAttribute("aria-label", "关卡或模板 ID");
+  const params = element("input");
+  params.value = entry.parameters;
+  params.placeholder = "A|Seed|幸运值|B";
+  params.setAttribute("aria-label", "最终副本参数");
+  for (const input of [id, params]) {
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        save.click();
+      }
+    });
+  }
+  const save = element("button", "保存");
+  const cancel = element("button", "取消");
+  for (const button of [save, cancel]) {
+    button.type = "button";
+    button.className = "text-button";
+  }
+  function finishEditing() {
+    renderImportPreview();
+    byId("preview-table").tBodies[0].rows[index]?.querySelector("button")?.focus({ preventScroll: true });
+  }
+  save.addEventListener("click", async () => {
+    const revision = state.importRevision;
+    save.disabled = cancel.disabled = true;
+    const edits = { ...state.rowEdits, [index]: { id: id.value.trim(), parameters: params.value.trim() } };
+    try {
+      const preview = await request("/api/preview", { ...state.importPayload, row_edits: edits });
+      if (revision !== state.importRevision) return;
+      state.rowEdits = edits;
+      state.preview = preview;
+      renderFuuu(preview.fuuu);
+      note("import-error", "");
+      finishEditing();
+    } catch (error) {
+      if (revision === state.importRevision) {
+        row.cells[6].textContent = error.message;
+        row.cells[6].className = "preview-row-error";
+      }
+    } finally { save.disabled = cancel.disabled = false; }
+  });
+  cancel.addEventListener("click", finishEditing);
+  row.cells[0].replaceChildren(id);
+  row.cells[4].replaceChildren(params);
+  row.cells[7].replaceChildren(save, cancel);
+  id.focus();
+}
+
+async function previewImport() {
   if (!byId("paste").value.trim() && !state.configurationFile && !state.templateFiles.size) {
     note("import-error", "请粘贴模板 ID 或副本配置，或上传关卡配置或模板。");
     byId("paste").focus();
     return;
   }
+  const revision = state.importRevision;
+  const next = byId("next-settings");
+  if (next.disabled) return;
+  next.disabled = true;
   note("import-error", "");
-  showStep(1);
+  try {
+    const payload = await readImportPayload();
+    if (revision !== state.importRevision) return;
+    const preview = await request("/api/preview", { ...payload, row_edits: state.rowEdits });
+    if (revision !== state.importRevision) return;
+    state.preview = preview;
+    renderImportPreview();
+    byId("preview-title").focus();
+  } catch (error) {
+    if (revision === state.importRevision) note("import-error", error.message);
+  } finally {
+    if (revision === state.importRevision) next.disabled = false;
+  }
 }
 
-byId("next-settings").addEventListener("click", advanceToSettings);
+function advanceToSettings() {
+  if (!state.preview) {
+    showStep(0);
+    return previewImport();
+  }
+  if (byId("confirm-import").disabled) return;
+  showStep(1);
+  refreshFuuu();
+}
+
+byId("next-settings").addEventListener("click", previewImport);
+byId("confirm-import").addEventListener("click", advanceToSettings);
 byId("back-import").addEventListener("click", () => showStep(0));
 byId("back-settings").addEventListener("click", advanceToSettings);
 document.querySelectorAll('a[href="#configuration"],a[href="#import"],a[href="#settings"],a[href="#results"]').forEach(anchor => {
@@ -304,7 +472,7 @@ document.querySelectorAll('a[href="#configuration"],a[href="#import"],a[href="#s
 });
 byId("paste").addEventListener("input", () => {
   byId("fill-example").disabled = Boolean(byId("paste").value.trim());
-  note("import-error", "");
+  invalidateImport();
 });
 
 const metric = byId("target-metric");
@@ -350,8 +518,10 @@ function readLevelRange() {
   const start = byId("level-start");
   const end = byId("level-end");
   if (!start.value && !end.value) return null;
+  if (!start.validity.valid || !end.validity.valid) {
+    throw new Error("关卡位置须为 1–1,000,000 的整数。");
+  }
   if (start.value && end.value && start.valueAsNumber > end.valueAsNumber) {
-    end.focus();
     throw new Error("起始关卡不能大于结束关卡。");
   }
   return { start: start.value || null, end: end.value || null };
@@ -359,7 +529,7 @@ function readLevelRange() {
 
 function setBusy(busy) {
   state.busy = busy;
-  runButton.disabled = busy;
+  runButton.disabled = busy || state.pendingFuuu;
   runButton.replaceChildren(document.createTextNode(busy ? "正在模拟" : "开始模拟"), icon("arrow"));
 }
 
@@ -369,12 +539,64 @@ function formatMetric(value, formatter = number) {
 
 const minutes = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-for (const id of ["level-start", "level-end"]) {
-  byId(id).addEventListener("input", () => note("form-error", ""));
+function renderTrialCoverage() {
+  const trials = byId("trials");
+  if (!trials.validity.valid || !state.profileCount) {
+    note("trials-hint", "");
+    return;
+  }
+  const count = trials.valueAsNumber;
+  note("trials-hint", "每套参数跑 " + number.format(count) + " 局，覆盖 " +
+    number.format(Math.min(count, state.profileCount)) + " 个不同画像。");
 }
 
-function renderResults(rows) {
+byId("trials").addEventListener("input", renderTrialCoverage);
+
+function refreshFuuu(delay = 0) {
+  if (!state.preview) return;
+  const requestId = ++state.importRequest;
+  window.clearTimeout(state.fuuuTimer);
+  state.pendingFuuu = true;
+  runButton.disabled = true;
+  byId("fuuu-preview").hidden = true;
+  note("form-error", "");
+  state.fuuuTimer = window.setTimeout(async () => {
+    if (requestId !== state.importRequest) return;
+    try {
+      const range = readLevelRange();
+      const { fuuu } = range
+        ? await request("/api/preview", { ...state.importPayload, row_edits: state.rowEdits, level_range: range })
+        : state.preview;
+      if (requestId !== state.importRequest) return;
+      renderFuuu(fuuu);
+    } catch (error) {
+      if (requestId === state.importRequest) note("form-error", error.message);
+    } finally {
+      if (requestId === state.importRequest) {
+        state.pendingFuuu = false;
+        runButton.disabled = state.busy;
+      }
+    }
+  }, delay);
+}
+
+for (const id of ["level-start", "level-end"]) {
+  byId(id).addEventListener("input", () => refreshFuuu(300));
+}
+
+function comparisonDelta(value, isWinRate) {
+  const magnitude = formatMetric(Math.abs(isWinRate ? value * 100 : value));
+  const unit = isWinRate ? " 个百分点" : "";
+  return value === 0 ? magnitude + unit : (value > 0 ? "+" : "−") + magnitude + unit;
+}
+
+function renderResults(rows, reset = false) {
   const body = document.querySelector("#results-table tbody");
+  if (reset) {
+    body.replaceChildren();
+    state.renderedRows = 0;
+  }
+  if (!reset && rows.length === state.renderedRows) return;
   const fragment = document.createDocumentFragment();
   function resultRow(row, rank) {
     const tr = element("tr");
@@ -394,8 +616,7 @@ function renderResults(rows) {
       if (Number.isFinite(row.target_value) && Number.isFinite(row.target_delta)) {
         const win = row.target_metric === "naked_win_rate";
         const goal = win ? formatMetric(row.target_value, percentage) : formatMetric(row.target_value);
-        const gap = (row.target_delta > 0 ? "+" : row.target_delta < 0 ? "−" : "")
-          + (win ? formatMetric(Math.abs(row.target_delta * 100)) + " 个百分点" : formatMetric(Math.abs(row.target_delta)));
+        const gap = comparisonDelta(row.target_delta, win);
         const detail = element("small", "目标 " + goal + " · 差 " + gap);
         detail.className = "recommendation-detail";
         parameters.append(detail);
@@ -412,6 +633,7 @@ function renderResults(rows) {
       [formatMetric(row.win_fuuu, percentage)],
       [formatMetric(row.high_pressure_count, minutes)],
       [formatMetric(row.trials)],
+      [formatMetric(row.player_styles)],
     ];
     for (const [value, className] of metrics) {
       const cell = element("td", value);
@@ -421,32 +643,70 @@ function renderResults(rows) {
     }
     return { tr, parameters };
   }
-  for (const [index, row] of rows.entries()) {
+  for (let index = state.renderedRows; index < rows.length; index++) {
+    const row = rows[index];
     const { tr, parameters } = resultRow(row, 1);
+    if (row.error) {
+      const error = element("small", row.error);
+      error.className = "recommendation-detail preview-row-error";
+      parameters.append(error);
+    }
     fragment.append(tr);
     const alternatives = Array.isArray(row.alternatives) ? row.alternatives : [];
+    const win = row.target_metric === "naked_win_rate";
+    const threshold = win ? 0.01 : Math.max(1, row.target_value * 0.01);
+    const metricName = row.target_metric;
+    const original = Number.isFinite(row.original_result?.[metricName]) ? row.original_result : null;
+    if (original) {
+      const change = element("small", "较原参数 " + original.parameters + " " +
+        comparisonDelta(row[metricName] - original[metricName], win));
+      change.className = "recommendation-detail";
+      parameters.append(change);
+    }
+    if (row.original_error) {
+      const error = element("small", row.original_error);
+      error.className = "recommendation-detail";
+      parameters.append(error);
+    }
     if (!alternatives.length) continue;
+    let closeCount = 0;
     const extraRows = alternatives.map((alternative, i) => {
-      const { tr: extra } = resultRow({ ...row, ...alternative }, i + 2);
+      const { tr: extra, parameters: detail } = resultRow({ ...row, ...alternative }, i + 2);
       extra.id = "alternative-" + index + "-" + i;
-      extra.hidden = true;
+      const close = Math.abs(alternative.target_delta) - Math.abs(row.target_delta) <= threshold;
+      if (close) closeCount++;
+      extra.hidden = !close;
+      const reference = original || row;
+      const prefix = original ? "较原参数 " : "较方案 1 ";
+      const change = element("small", prefix + comparisonDelta(alternative[metricName] - reference[metricName], win));
+      change.className = "recommendation-detail";
+      detail.append(change);
       fragment.append(extra);
       return extra;
     });
-    const toggle = element("button", "展开其余 " + extraRows.length + " 套");
+    if (closeCount) {
+      const comparable = element("small", "当前模拟难以区分 · " + (closeCount + 1) + " 套");
+      comparable.className = "recommendation-detail";
+      parameters.append(comparable);
+    }
+    const hiddenRows = extraRows.filter(extra => extra.hidden);
+    if (!hiddenRows.length) continue;
+    const expandLabel = "展开其余 " + hiddenRows.length + " 套";
+    const toggle = element("button", expandLabel);
     toggle.type = "button";
     toggle.className = "text-button alternative-toggle";
     toggle.setAttribute("aria-expanded", "false");
-    toggle.setAttribute("aria-controls", extraRows.map(extra => extra.id).join(" "));
+    toggle.setAttribute("aria-controls", hiddenRows.map(extra => extra.id).join(" "));
     toggle.addEventListener("click", () => {
       const expand = toggle.getAttribute("aria-expanded") === "false";
-      for (const extra of extraRows) extra.hidden = !expand;
+      for (const extra of hiddenRows) extra.hidden = !expand;
       toggle.setAttribute("aria-expanded", String(expand));
-      toggle.textContent = expand ? "收起备选" : "展开其余 " + extraRows.length + " 套";
+      toggle.textContent = expand ? "收起备选" : expandLabel;
     });
     parameters.append(toggle);
   }
-  body.replaceChildren(fragment);
+  body.append(fragment);
+  state.renderedRows = rows.length;
   byId("results-empty").hidden = rows.length > 0 || state.busy;
   byId("results-table-wrap").hidden = rows.length === 0;
   byId("results-count").textContent = rows.length ? number.format(rows.length) + " 项模拟结果" : "";
@@ -455,7 +715,6 @@ function renderResults(rows) {
 function renderWarnings(warnings, rows = [], costWarning = "") {
   const notice = byId("result-notice");
   const messages = new Set((Array.isArray(warnings) ? warnings : [warnings]).filter(Boolean));
-  if (costWarning) messages.add(costWarning);
   const methods = new Set();
   for (const row of rows) {
     const notes = Array.isArray(row.notes) ? row.notes : [row.notes];
@@ -472,16 +731,21 @@ function renderWarnings(warnings, rows = [], costWarning = "") {
     return list;
   };
   notice.replaceChildren();
-  if (messages.size) {
-    notice.append(element("strong", "结果说明"), listOf(messages));
-  }
-  if (methods.size) {
+  if (messages.size || methods.size || costWarning) {
     const details = element("details");
     details.open = open;
-    details.append(element("summary", "查看模拟口径与假设"), listOf(methods));
+    details.append(element("summary", "模拟口径与结果说明"));
+    if (messages.size) details.append(listOf(messages));
+    if (methods.size) details.append(listOf(methods));
+    if (costWarning) {
+      const heading = element("strong", "历史回测平均误差");
+      const detail = element("p", costWarning);
+      detail.className = "hint";
+      details.append(heading, detail);
+    }
     notice.append(details);
   }
-  notice.hidden = messages.size === 0 && methods.size === 0;
+  notice.hidden = messages.size === 0 && methods.size === 0 && !costWarning;
 }
 
 function renderProgress(label, message, value) {
@@ -503,14 +767,18 @@ function renderProgress(label, message, value) {
 
 function handleJob(job) {
   const rows = Array.isArray(job.rows) ? job.rows : [];
+  if (Array.isArray(job.rows)) renderResults(rows);
+  const completed = Number.isInteger(job.levels_total)
+    ? " · 已完成 " + job.levels_done + "/" + job.levels_total + " 关" : "";
+  const failed = job.levels_failed ? " · " + job.levels_failed + " 关有副本失败" : "";
   if (job.status === "done" || job.status === "error") {
     setBusy(false);
     state.jobId = null;
-    renderResults(rows);
     byId("results-empty").hidden = true;
     const costWarning = job.cost_holdout_warning || (rows.length ? state.costHoldoutWarning : "");
     renderWarnings(job.warnings || [], rows, costWarning);
-    renderProgress(job.status === "done" ? "模拟完成" : "模拟失败", job.message, job.status === "done" ? 100 : job.progress);
+    const label = job.status === "error" ? "模拟失败" : failed ? "模拟部分完成" : "模拟完成";
+    renderProgress(label + completed + failed, job.message, job.status === "done" ? 100 : job.progress);
     byId("job-progress").hidden = job.status === "done";
     byId("progress-percent").hidden = job.status === "done";
     if (job.status === "done" && !rows.length && !job.message) {
@@ -518,7 +786,7 @@ function handleJob(job) {
     }
     return;
   }
-  renderProgress("正在模拟", job.message, job.progress);
+  renderProgress("正在模拟" + completed + failed, job.message, job.progress);
   window.setTimeout(pollJob, 900);
 }
 
@@ -556,13 +824,9 @@ byId("retry-job").addEventListener("click", () => {
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
-  if (state.busy || byId("settings").hidden || !form.reportValidity()) return;
-  const paste = byId("paste").value.trim();
-  const config = state.configurationFile;
-  const templates = Array.from(state.templateFiles.values());
-  if (!paste && !config && !templates.length) {
+  if (state.busy || state.pendingFuuu || byId("settings").hidden || !form.reportValidity()) return;
+  if (!state.preview || !state.importPayload) {
     showStep(0);
-    advanceToSettings();
     return;
   }
   note("form-error", "");
@@ -575,8 +839,8 @@ form.addEventListener("submit", async event => {
     return;
   }
   const payload = {
-    paste,
-    repository: state.repository,
+    ...state.importPayload,
+    row_edits: state.rowEdits,
     trials: byId("trials").valueAsNumber,
     target_metric: metric.value,
     target_value: metric.value ? target.valueAsNumber : null,
@@ -585,14 +849,11 @@ form.addEventListener("submit", async event => {
   };
   setBusy(true);
   try {
-    payload.file_text = config ? await config.text() : "";
-    if (payload.file_text.includes("\uFFFD")) throw new Error("关卡配置编码无法识别，请以 UTF-8 编码保存后重新上传。");
-    payload.template_files = await Promise.all(templates.map(readTemplateFile));
     const job = await request("/api/simulate", payload);
     if (!job.job_id) throw new Error(job.message || "本地服务未返回任务编号。");
     state.jobId = job.job_id;
     state.connectionErrors = 0;
-    renderResults([]);
+    renderResults([], true);
     renderWarnings([]);
     renderProgress("正在启动模拟", "已创建任务，等待本地服务返回进度。");
     state.hasJob = true;

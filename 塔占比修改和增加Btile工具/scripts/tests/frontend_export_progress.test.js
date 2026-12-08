@@ -19,7 +19,7 @@ function setup(request) {
     items:[{filename:'a_m.bytes',template_key:'a',classification:'create'}]};
   const state = {currentJobId:'job-a',currentJob:{templates:[],artifacts:[{}]},exportPlan:original,
     exportPlanContext:'context-a',exportTask:null,resultSelection:[]};
-  const context = {state,byId:node,asObject:v=>v||{},asArray:v=>Array.isArray(v)?v:[],
+  const context = {window:{},state,byId:node,asObject:v=>v||{},asArray:v=>Array.isArray(v)?v:[],
     asText:(v,f='')=>typeof v==='string'&&v?v:f,escapeHTML:v=>String(v),encodeURIComponent,
     all:()=>[],translationPending:()=>false,planContextFingerprint:()=> 'context-a',
     conflictDecisions:()=>({}),clearFeedback(){},showFeedback:(id,message)=>notices.push([id,message]),

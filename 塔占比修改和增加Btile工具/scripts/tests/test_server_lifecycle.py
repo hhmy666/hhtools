@@ -123,7 +123,7 @@ class ServerLifecycleTests(ApiContractCase):
         self.assertEqual(payload["instance_id"], app.TOOL_INSTANCE_ID)
         self.assertEqual(payload["status"], "ready")
         self.assertEqual(payload["local_only"], True)
-        self.assertEqual(headers["x-frame-options"], "DENY")
+        self.assertEqual(headers["x-frame-options"], "SAMEORIGIN")
 
     def test_startup_marks_job_and_template_active_states_interrupted_without_auto_resume(self):
         raw, _ = synthetic()
@@ -397,6 +397,11 @@ class ServerLifecycleTests(ApiContractCase):
                 json_body={"defaults": dict(row["parameters"], seed=913)},
             )
         self.assert_error(response, 409, "job_state_invalid")
+        # A failed startup must not mutate the rolled-back job when the gated
+        # daemon observes the abort after the request has already returned.
+        for worker in threading.enumerate():
+            if worker.name == 'tower-job-' + job_id[-8:]:
+                worker.join(timeout=2)
         after = job.snapshot()
         self.assertEqual(after["templates"][key]["attempt_id"],
                          before["templates"][key]["attempt_id"])
@@ -405,58 +410,51 @@ class ServerLifecycleTests(ApiContractCase):
         self.assertEqual(after["status"], before["status"])
         self.assertEqual(application.bootstrap()["resources"]["active_jobs"], 0)
 
-    def test_active_job_budget_is_acquired_before_job_directory_and_released_on_success_or_failure(self):
+    def test_global_capacity_queues_excess_and_releases_slots_on_success_or_failure(self):
         _, api = self._modules()
-        limits = api.ApiLimits(active_jobs=1)
-        application = self.start_server(limits=limits)
+        application = self.start_server(limits=api.ApiLimits(active_jobs=1))
         raw, _ = synthetic()
-        imported = self.import_files([("tower_m.bytes", raw)])
-        started = threading.Event()
-        release = threading.Event()
+        imported = self.import_files([('tower_m.bytes', raw)])
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
 
         def slow_run(job, keys):
             started.set()
             release.wait(3)
-            job.set_status("succeeded")
+            for key in keys:
+                job.update_template(key, status='no_op', stage='complete')
+            job.set_status('succeeded')
 
         application._run_job = slow_run
-        first = self.request("POST", "/api/jobs", json_body={
-            "import_id": imported["import_id"], "defaults": {}, "overrides": {},
-        })
+        body = {'import_id': imported['import_id'], 'defaults': {}, 'overrides': {}}
+        first = self.request('POST', '/api/jobs', json_body=body)
         self.assertEqual(first[0], 202)
         self.assertTrue(started.wait(2))
         before = {path.name for path in self.repository.root.iterdir()}
-        rejected = self.request("POST", "/api/jobs", json_body={
-            "import_id": imported["import_id"], "defaults": {}, "overrides": {},
-        })
-        self.assert_error(rejected, 429, "job_busy")
-        self.assertEqual({path.name for path in self.repository.root.iterdir()}, before)
-        self.assertEqual(self.request("GET", "/api/bootstrap")[2]["resources"]["active_jobs"], 1)
+        queued = self.request('POST', '/api/jobs', json_body=body)
+        self.assertEqual(queued[0], 202, queued[3])
+        self.assertEqual(len({path.name for path in self.repository.root.iterdir()} - before), 1)
+        resources = self.request('GET', '/api/bootstrap')[2]['resources']
+        self.assertEqual((resources['active_jobs'], resources['queued_jobs']), (1, 1))
+        queued_payload = self.request('GET', '/api/jobs/' + queued[2]['job_id'])[2]
+        self.assertEqual(queued_payload['status'], 'queued')
         release.set()
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            if self.request("GET", "/api/bootstrap")[2]["resources"]["active_jobs"] == 0:
-                break
-            time.sleep(0.02)
-        self.assertEqual(self.request("GET", "/api/bootstrap")[2]["resources"]["active_jobs"], 0)
+        self.assertEqual(self.wait_job(first[2]['job_id'])['status'], 'succeeded')
+        self.assertEqual(self.wait_job(queued[2]['job_id'])['status'], 'succeeded')
 
         def failing_run(job, keys):
-            raise RuntimeError("worker failed at " + str(self.root / "secret"))
+            raise RuntimeError('worker failed at ' + str(self.root / 'secret'))
 
         application._run_job = failing_run
-        failed = self.request("POST", "/api/jobs", json_body={
-            "import_id": imported["import_id"], "defaults": {}, "overrides": {},
-        })
+        failed = self.request('POST', '/api/jobs', json_body=body)
         self.assertEqual(failed[0], 202)
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            payload = self.request("GET", "/api/jobs/" + failed[2]["job_id"])[2]
-            if payload["status"] == "failed":
-                break
-            time.sleep(0.02)
-        self.assertEqual(payload["status"], "failed")
+        payload = self.wait_job(failed[2]['job_id'])
+        self.assertEqual(payload['status'], 'failed')
         self.assertNotIn(str(self.root), json.dumps(payload, ensure_ascii=False))
-        self.assertEqual(self.request("GET", "/api/bootstrap")[2]["resources"]["active_jobs"], 0)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and application.bootstrap()['resources']['active_jobs']:
+            time.sleep(.02)
+        self.assertEqual(application.bootstrap()['resources']['active_jobs'], 0)
 
     def test_worker_start_failure_marks_created_job_failed_and_releases_capacity(self):
         _, api = self._modules()
@@ -614,6 +612,30 @@ class ServerLifecycleTests(ApiContractCase):
         text = response[3].decode("utf-8")
         self.assertNotIn(str(self.repository.root), text)
         self.assertNotIn(str(self.settings_path), text)
+
+
+class CommandShutdownTests(unittest.TestCase):
+    def test_sigterm_uses_the_same_cleanup_as_keyboard_interrupt(self):
+        import signal
+        from scripts import app
+        old_handler = signal.getsignal(signal.SIGTERM)
+        closed = []
+
+        class Server:
+            def serve_forever(self):
+                handler = signal.getsignal(signal.SIGTERM)
+                self_test.assertTrue(callable(handler))
+                handler(signal.SIGTERM, None)
+
+            def server_close(self):
+                self_test.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+                closed.append(True)
+
+        self_test = self
+        with patch('sys.argv', ['app.py']), patch.object(app, 'select_server', return_value=(8766, Server(), False)), patch.object(app, '_default_application', return_value=object()):
+            self.assertEqual(app.main(), 0)
+        self.assertEqual(closed, [True])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), old_handler)
 
 
 if __name__ == "__main__":

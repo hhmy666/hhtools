@@ -47,14 +47,17 @@ class TemplatePreviewTests(ApiContractCase):
         unchanged=self.request('GET','/api/jobs/'+job_id)[2]
         self.assertEqual(unchanged['revision'],result['revision'],'preview never writes a new task state')
 
-    def test_no_tower_preview_has_original_only_and_no_output(self):
+    def test_no_tower_preview_has_editable_clone_without_a_registered_output(self):
         self.start_server()
         imported=self.import_files([('ntxkd021_m.bytes',read_project_fixture('ntxkd021_m.bytes'))])
         result=self.wait_job(self.start_job(imported['import_id']))
         row=self.rows(result)[0]
         status,_,payload,_=self.request('GET','/api/jobs/{}/preview/{}'.format(result['job_id'],row['key']))
         self.assertEqual(status,200)
-        self.assertIsNone(payload['output'])
+        self.assertEqual(len(payload['output']['tiles']),len(payload['source']['tiles']))
+        self.assertTrue(payload['source_edit'])
+        self.assertTrue(payload['manual_recovery'])
+        self.assertIsNone(payload['artifact_id'])
         self.assertTrue(payload['source']['tiles'])
         self.assertEqual(result['artifacts'],[])
 
@@ -64,3 +67,41 @@ class TemplatePreviewTests(ApiContractCase):
         result=self.wait_job(self.start_job(imported['import_id']))
         status,_,_,_=self.request('GET','/api/jobs/{}/preview/tpl-{}'.format(result['job_id'],'f'*32))
         self.assertEqual(status,404)
+
+    def test_thumbnail_uses_verified_bytes_without_editing_or_recovery_work(self):
+        from unittest.mock import patch
+        app=self.start_server()
+        imported=self.import_files([('a_m.bytes',synthetic()[0])])
+        result=self.wait_job(self.start_job(imported['import_id']))
+        row=self.rows(result)[0]; job_id=result['job_id']; key=row['key']
+        full=self.request('GET',f'/api/jobs/{job_id}/preview/{key}')[2]
+        with patch.object(app,'template_preview',side_effect=AssertionError('editor preview is too expensive')), patch.object(app,'manual_recovery',side_effect=AssertionError('thumbnail must be read only')):
+            status,_,small,_=self.request('GET',f'/api/jobs/{job_id}/thumbnail/{key}')
+        self.assertEqual(status,200)
+        self.assertEqual(small['artifact_id'],full['artifact_id'])
+        fields=('index','x','y','z','tile_id','tower_index')
+        for side in ('source','output'):
+            self.assertEqual(small[side]['towers'],full[side]['towers'])
+            self.assertEqual([{k:t[k] for k in fields} for t in small[side]['tiles']],
+                             [{k:t[k] for k in fields} for t in full[side]['tiles']])
+            self.assertNotIn('support_indices',small[side]['tiles'][0])
+        self.assertEqual(app.repository.get(job_id).snapshot()['revision'],result['revision'])
+        artifact=app.repository.get(job_id).snapshot()['artifacts'][full['artifact_id']]
+        target=app.repository.get(job_id).directory/artifact['relative_path']
+        target.chmod(0o600);target.write_bytes(b'changed')
+        self.assertEqual(self.request('GET',f'/api/jobs/{job_id}/thumbnail/{key}')[0],409)
+
+    def test_thumbnail_without_output_does_not_make_an_edit_seed(self):
+        from unittest.mock import patch
+        app=self.start_server()
+        imported=self.import_files([('ntxkd021_m.bytes',read_project_fixture('ntxkd021_m.bytes'))])
+        result=self.wait_job(self.start_job(imported['import_id']));row=self.rows(result)[0]
+        with patch.object(app,'manual_recovery',side_effect=AssertionError('no draft')):
+            status,_,small,_=self.request('GET',f"/api/jobs/{result['job_id']}/thumbnail/{row['key']}")
+        self.assertEqual(status,200);self.assertIsNone(small['output']);self.assertIsNone(small['artifact_id'])
+
+    def test_thumbnail_keeps_empty_stack_metadata_like_the_full_renderer(self):
+        from scripts.tests.test_rewrite import message,scalar
+        from scripts.tower_reducer.preview import comparison,thumbnail
+        raw=message(2,b'empty')+message(7,scalar(1,2)+scalar(2,16)+scalar(3,2))
+        self.assertEqual(thumbnail(raw)['towers'],comparison(raw)['source']['towers'])

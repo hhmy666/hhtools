@@ -46,6 +46,7 @@
           key: asText(row.file_id, `file-${index + 1}`),
           fileId: asText(row.file_id),
           sourceSha256: asText(row.sha256),
+          sourceTemplateKey: asText(row.source_template_key),
           name: asText(row.original_name, asText(row.filename, `模板 ${index + 1}`)),
           status: asText(row.status, "unknown"),
           duplicateOf: asText(row.duplicate_of),
@@ -110,12 +111,17 @@
     return {A: counts.A, B: counts.B};
   }
 
+  function orderResultRows(rows, pinnedKeys = []) {
+    const ranks = new Map(pinnedKeys.map((key,index) => [key,index]));
+    return ranks.size ? [...rows].sort((a,b) => (ranks.get(a.key) ?? Infinity) - (ranks.get(b.key) ?? Infinity)) : rows;
+  }
+
   function normalizeTemplate(row, key, index) {
     const item = asObject(row);
     const plan = {...asObject(item.summary), ...asObject(item.plan_summary)};
     const verification = asObject(item.verification);
     const facts = asObject(verification.facts);
-    const source = asObject(item.source || item.inspection);
+    const source = asObject(item.source_inspection || item.source || item.inspection);
     const parameters = asObject(item.parameters || item.options);
     const naming = asObject(item.naming);
     const artifacts = asArray(item.artifacts);
@@ -132,7 +138,8 @@
       manualEdit: asObject(plan.manual_edit),
       sourceGeometryWarnings: asArray(item.source_geometry_warnings),
       outputGeometryWarnings: asArray(item.output_geometry_warnings),
-      adjusted: Boolean(plan.adjusted || Object.keys(asObject(plan.manual_edit)).length || asObject(plan.translation).dx || asObject(plan.translation).dy),
+      adjusted: item.edited === true,
+      centered: item.centered === true,
       increaseSummary: ["increase", "ordinary_add"].includes(operation) ? plan : null,
       key: asText(item.key, key || `template-${index + 1}`),
       name: asText(asArray(item.original_names)[0], asText(item.original_name, asText(item.name, `模板 ${index + 1}`))),
@@ -145,7 +152,7 @@
       oldRatio: asOptionalNumber(plan.source_tower_ratio ?? item.original_ratio ?? source.tower_ratio),
       newRatio: asOptionalNumber(plan.final_ratio ?? plan.result_tower_ratio ?? facts.tower_ratio ?? item.new_ratio),
       retained: asArray(plan.retained_counts ?? item.retained_counts),
-      sourceTowerCounts: asArray(plan.source_tower_counts),
+      sourceTowerCounts: asArray(plan.source_tower_counts ?? asArray(source.stacks).map(stack=>asObject(stack).count)),
       sourceTowerTileCount,
       resultTowerTileCount: asOptionalNumber(plan.final_tower_tiles ?? plan.result_tower_tile_count),
       isNoTower: operation === "reduce" && sourceTowerTileCount === 0,
@@ -225,6 +232,9 @@
     return {
       id: asText(rootValue.job_id, fallbackJobId),
       status: asText(rootValue.status, "unknown"),
+      parameters: asObject(rootValue.parameters),
+      stopRequested: rootValue.stop_requested === true,
+      execution: asObject(rootValue.execution),
       revision: asNumber(rootValue.revision),
       createdAt: asText(rootValue.created_at),
       updatedAt: asText(rootValue.updated_at),
@@ -701,6 +711,7 @@
     describeImportInspection,
     normalizeTemplate,
     normalizeJob,
+    orderResultRows,
     tileMovementView,
     canRerunTemplate,
     namingRegenerationParameters,

@@ -109,13 +109,13 @@ test("automatic first duplicate cap defaults off and is forwarded for full and f
 test("recalculation refuses to merge a row into a draft from another configuration",async()=>{
   const begin=source.indexOf("  async function recalculateConsumptionTemplate(");
   const finish=source.indexOf("  async function writeConsumptionCalibrationConfig(",begin);
-  const state={consumptionCalibrationResult:{config_set_id:"A",rows:[{output_template_id:"one"}]},consumptionCalibrationFingerprint:"A"};
+  const state={consumptionCalibrationResult:{config_set_id:"A",rows:[{output_template_id:"one",calibration_context_id:"context-A"}]},consumptionCalibrationFingerprint:"A"};
   let requests=0;const messages=[];
   const recalc=Function("state","$","CSS","consumptionCalibrationFingerprint","toast","setBusy","renderConsumptionCalibrationProgress","consumptionCalibrationRequestBody","requestConsumptionCalibration","calibrationOperationIsCurrent","renderConsumptionCalibrationResult","updateConsumptionCalibrationActionState","invalidateConsumptionCalibration",`${source.slice(begin,finish)}return recalculateConsumptionTemplate;`)(
     state,selector=>selector==="#run-consumption-calibration"?{dataset:{}}:{value:"7",min:"1",max:"14"},
     {escape:value=>value},()=>"B",text=>messages.push(text),()=>{},()=>{},async()=>({}),async()=>{requests++;return {rows:[{output_template_id:"one"}]};},()=>true,()=>{},()=>{},()=>{state.consumptionCalibrationResult=null;},
   );
-  await recalc("one",{});
+  await recalc("one",{dataset:{}});
   assert.equal(requests,0);
   assert.match(messages.join(" "),/重新生成/);
 });
@@ -125,12 +125,12 @@ test("only batch calibration reports progress while polling", async () => {
   const end = source.indexOf("  async function runConsumptionCalibration(", begin);
   const records = [];
   const result = { rows: [{ output_template_id: "one" }] };
-  const request = Function("api", "calibrationOperationIsCurrent", "renderConsumptionCalibrationProgress", "window",
+  const request = Function("api", "calibrationOperationIsCurrent", "renderConsumptionCalibrationProgress", "window", "updateCalibrationCancelAction", "confirmCalibrationFallback",
     `${source.slice(begin, end)}return requestConsumptionCalibration;`)(
     async (_path, options) => options ? { status: "queued", job_id: "test-job" } : { status: "completed", result },
     () => true,
     record => records.push(record.status),
-    { setTimeout: resolve => resolve() },
+    { setTimeout: resolve => resolve() }, () => {}, () => { throw new Error("unexpected fallback"); },
   );
   assert.deepEqual(await request({ focus_output_template_id: "one" }, {}), result);
   assert.deepEqual(records, []);
@@ -144,18 +144,18 @@ test("focused calibration forwards the user's fallback decision without showing 
   const result = { rows: [{ output_template_id: "one" }] };
   for (const proceed of [false, true]) {
     const requests = [];
-    const request = Function("api", "calibrationOperationIsCurrent", "renderConsumptionCalibrationProgress", "window",
+    const request = Function("api", "calibrationOperationIsCurrent", "renderConsumptionCalibrationProgress", "window", "updateCalibrationCancelAction", "confirmCalibrationFallback", "toast",
       `${source.slice(begin, end)}return requestConsumptionCalibration;`)(
       async (path, options) => {
         requests.push([path, options]);
         return requests.length === 1 ? {
           status: "awaiting_confirmation", job_id: "job",
           fallback_confirmation: { template_id: "one", duplicate_index: 2, reason: "geometry: 牌面不一致" },
-        } : { status: "completed", result };
+        } : proceed ? { status: "completed", result } : { status: "cancelled" };
       },
       () => true,
       () => assert.fail("focused calibration must not show global progress"),
-      { confirm: message => { assert.match(message, /one.*副本 2[\s\S]*牌面不一致/); return proceed; } },
+      {}, () => {}, confirmation => { assert.equal(confirmation.template_id, "one"); assert.equal(confirmation.duplicate_index, 2); assert.match(confirmation.reason, /牌面不一致/); return proceed; }, () => {},
     );
     assert.deepEqual(await request({ focus_output_template_id: "one" }, {}), proceed ? result : null);
     assert.deepEqual(requests[1], ["/parameters/consumption-calibration-jobs/job/fallback", {

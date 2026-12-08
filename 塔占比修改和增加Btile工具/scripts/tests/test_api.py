@@ -118,7 +118,7 @@ class ApiContractCase(unittest.TestCase):
             self.fail("Task 9 production module scripts.tower_reducer.api is not implemented: {}".format(error))
         return app, api
 
-    def start_server(self, *, limits=None, repository=None, sync_service=None, clock=None):
+    def start_server(self, *, limits=None, repository=None, sync_service=None, clock=None, compute_backend=None):
         app, api = self._modules()
         kwargs = {
             "tool_root": self.tool_root,
@@ -132,6 +132,10 @@ class ApiContractCase(unittest.TestCase):
             kwargs["limits"] = limits
         if clock is not None:
             kwargs["clock"] = clock
+        from scripts.tower_reducer.process_compute import InlineComputeBackend
+        kwargs["compute_backend"] = compute_backend if compute_backend is not None else InlineComputeBackend()
+        if limits is not None:
+            kwargs["generation_concurrency"] = limits.active_jobs
         application = api.Application(**kwargs)
         self.server = app.create_server((app.HOST, 0), application)
         self.addCleanup(self._stop_server)
@@ -262,7 +266,7 @@ class ApiProtocolTests(ApiContractCase):
         self.assertEqual(payload["limits"]["file_count"], 20)
         self.assertEqual(payload["limits"]["request_bytes"], 128 * 1024 * 1024)
         self.assertEqual(payload["limits"]["active_uploads"], 2)
-        self.assertEqual(payload["limits"]["active_jobs"], 2)
+        self.assertEqual(payload["limits"]["active_jobs"], 3)
         self.assertIn("confirmation_plans", payload["limits"])
         self.assertIn("zip_uncompressed_bytes", payload["limits"])
         self.assertEqual(payload["limits"]["active_zip_downloads"], 1)
@@ -273,8 +277,8 @@ class ApiProtocolTests(ApiContractCase):
             self.assertIn(capability, payload["capabilities"])
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(headers["x-content-type-options"], "nosniff")
-        self.assertEqual(headers["x-frame-options"], "DENY")
-        self.assertIn("frame-ancestors 'none'", headers["content-security-policy"])
+        self.assertEqual(headers["x-frame-options"], "SAMEORIGIN")
+        self.assertIn("frame-ancestors 'self'", headers["content-security-policy"])
         self.assertNotIn("access-control-allow-origin", headers)
 
     def test_all_api_failures_use_one_versioned_json_envelope(self):
@@ -334,7 +338,7 @@ class ApiProtocolTests(ApiContractCase):
             status, headers, _, _ = self.request("GET", path)
             self.assertEqual(status, 200)
             self.assertEqual(headers["x-content-type-options"], "nosniff")
-            self.assertEqual(headers["x-frame-options"], "DENY")
+            self.assertEqual(headers["x-frame-options"], "SAMEORIGIN")
         outside = self.root / "secret.txt"
         outside.write_text("do not serve", encoding="utf-8")
         response = self.request("GET", "/%2e%2e/%2e%2e/secret.txt")

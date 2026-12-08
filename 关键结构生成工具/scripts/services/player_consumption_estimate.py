@@ -3,6 +3,7 @@
 import hashlib
 import json
 from dataclasses import dataclass
+from functools import partial
 from math import isfinite
 from pathlib import Path
 from typing import Callable
@@ -37,6 +38,8 @@ class PlayerConsumptionEstimator:
     rollout: Callable
     resolve_fuuu: Callable
     config_directory: Path
+    candidate_rollouts: Callable | None = None
+    cancel_check: Callable | None = None
 
     def compare(
         self, source_board, candidate_board, source_labels, original, candidates,
@@ -54,23 +57,61 @@ class PlayerConsumptionEstimator:
         )
 
         def simulate(board, labels, parameter, seed_label):
+            if self.cancel_check:
+                self.cancel_check()
+            def checkpoint(done, total):
+                if self.cancel_check:
+                    self.cancel_check()
+                if progress:
+                    progress(seed_label, done, total)
             params = Parameters(parameter.a, int(parameter.seed), int(parameter.luck), parameter.b)
             return self.rollout(
                 board, entry, params, trials, entropy,
                 materialized_labels=tuple(map(_label_id, labels)),
-                progress=(lambda done, total: progress(seed_label, done, total)) if progress else None,
+                progress=checkpoint if (progress or self.cancel_check) else None,
             )
 
-        source = simulate(source_board, source_labels, original, "原盘")
+        if self.candidate_rollouts is not None and len(candidates) > 1:
+            if self.cancel_check:
+                self.cancel_check()
+            jobs, indices = [], []
+            for index, (parameter, labels) in enumerate(candidates):
+                try:
+                    jobs.append((Parameters(parameter.a, int(parameter.seed), int(parameter.luck), parameter.b),
+                                 tuple(map(_label_id, labels))))
+                    indices.append(index)
+                except ValueError:
+                    continue
+            outcomes = [None] * len(candidates)
+            if jobs:
+                source, completed_outcomes = self.candidate_rollouts(
+                    candidate_board, entry, jobs, trials, entropy,
+                    source_job=(source_board, Parameters(original.a, int(original.seed), int(original.luck), original.b),
+                                tuple(map(_label_id, source_labels))),
+                    progress=(lambda index, done, total: progress(
+                        "原盘已完成" if index < 0 else f"Seed {candidates[indices[index]][0].seed} 已完成（{done}/{total} 个 Seed）", trials, trials,
+                    )) if progress else None,
+                )
+                for index, outcome in zip(indices, completed_outcomes, strict=True):
+                    outcomes[index] = outcome
+            else:
+                source = simulate(source_board, source_labels, original, "原盘")
+        else:
+            source = simulate(source_board, source_labels, original, "原盘")
+            if not isfinite(source["mean_cost"]) or source["mean_cost"] <= 0:
+                return [None] * len(candidates)
+            outcomes = []
+            for parameter, labels in candidates:
+                try:
+                    outcomes.append(simulate(candidate_board, labels, parameter, f"Seed {parameter.seed}"))
+                except ValueError:
+                    outcomes.append(None)
         source_cost = source["mean_cost"]
         if not isfinite(source_cost) or source_cost <= 0:
             return [None] * len(candidates)
-
         results = []
-        for parameter, labels in candidates:
-            try:
-                outcome = simulate(candidate_board, labels, parameter, f"Seed {parameter.seed}")
-            except ValueError:
+        for outcome in outcomes:
+            if outcome is None:
                 results.append(None)
                 continue
             candidate_cost = outcome["mean_cost"]
@@ -103,10 +144,19 @@ class PlayerConsumptionEstimator:
         return results
 
 
-def load_player_consumption_estimator(config_directory: Path) -> PlayerConsumptionEstimator:
-    payload = json.loads((MODELS / "online-player-model.json").read_text(encoding="utf-8"))
+def load_player_consumption_estimator(config_directory: Path, *, parallel: bool = True, cancellation=None) -> PlayerConsumptionEstimator:
+    data = (MODELS / "online-player-model.json").read_bytes()
+    payload = json.loads(data)
     if not payload.get("production_model"):
         raise ValueError("内置玩家模型版本不可用")
+    batch = None
+    if parallel:
+        from .player_rollout_workers import candidate_rollouts, config_signature
+        batch = partial(candidate_rollouts, str(config_directory.resolve()),
+                        hashlib.sha256(data).hexdigest(), config_signature(config_directory),
+                        cancel_event=cancellation.worker_event() if cancellation is not None else None)
     return PlayerConsumptionEstimator(
         build_engine(payload, config_directory=config_directory), enrich, config_directory,
+        batch,
+        cancellation.check if cancellation is not None else None,
     )

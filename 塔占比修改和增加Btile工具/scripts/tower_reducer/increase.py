@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Tuple
 
 from . import increase_geometry as geo
+from .cancellation import SearchCancelled, check_cancelled
 from .protobuf_wire import encode_int32, encode_varint, replace_length_delimited
 from .template_reader import decode_template
 
@@ -160,6 +161,7 @@ def rewrite_increase(source_bytes,plan,new_id):
 def _source_counts(document):
     seen=set(); counts=[]
     for s in document.stacks:
+        check_cancelled()
         if (s.x,s.y) in seen or s.direction not in range(4): raise ValueError('源塔锚点重复或方向无效')
         seen.add((s.x,s.y))
         members=sorted((t for t in document.tiles if (t.x,t.y)==(s.x,s.y)),key=lambda t:t.z)
@@ -202,6 +204,7 @@ def _allocation(records,groups,target,document,options,points,old_counts):
     """Bounded integer allocation over symmetric platforms, with final counts."""
     caps=[]
     for i,(x,y,direction) in enumerate(records):
+        check_cancelled()
         lo,hi=0,int(max(document.width,document.height)/max(geo.SHIFTS))+1
         while lo<hi:
             mid=(lo+hi+1)//2
@@ -233,6 +236,7 @@ def _allocation(records,groups,target,document,options,points,old_counts):
         factor=(target-fixed)/available_seed if available_seed else 1
         states={0:(0,())}
         for group in groups:
+            check_cancelled()
             lo=max(base[i] for i in group); hi=min(caps[i] for i in group)
             lockvalues={locked[i] for i in group if i in locked}
             if len(lockvalues)>1: return None
@@ -247,6 +251,7 @@ def _allocation(records,groups,target,document,options,points,old_counts):
                    seeds[group[0]]*factor if options['height_mode']=='proportion' else seeds[group[0]]+offset)
             next_states={}
             for subtotal,(cost,chosen) in states.items():
+                check_cancelled()
                 for n in range(lo,min(hi,(target-subtotal)//len(group))+1):
                     newtotal=subtotal+n*len(group); newcost=cost+len(group)*(n-ideal)**2
                     if newtotal not in next_states or newcost<next_states[newtotal][0]:
@@ -276,9 +281,14 @@ def _precheck_new_positions(options):
             and options['height_mode']!='manual')
 
 
-def _layout(document,options,old_counts,added,translation,budget,cache):
+def _use_search_budget(budget):
+    check_cancelled()
     budget[0]-=1
     if budget[0]<0 or monotonic()>budget[1]: raise RuntimeError('search_budget')
+
+
+def _layout(document,options,old_counts,added,translation,budget,cache):
+    _use_search_budget(budget)
     tx,ty=translation; points=geo.source_points(document,translation)
     if (tx or ty) and any(not geo.within_bounds(point,(document.width,document.height)) for point in points): return None
     if (tx or ty) and any(not geo.inside(geo.rectangle(x,y,shift=shift),document.width,document.height)
@@ -357,6 +367,7 @@ def _layout(document,options,old_counts,added,translation,budget,cache):
         numbers=(n for n in numbers if (reachable>>n)&1)
     old_len=len(records)
     for number in numbers:
+        check_cancelled()
         if number<0: continue
         if any(i>=old_len+number for i in list(pos)+list(dirs)+options['locked_towers']): continue
         divisor=0
@@ -365,8 +376,7 @@ def _layout(document,options,old_counts,added,translation,budget,cache):
             if len(group)<=number: divisor=gcd(divisor,len(group))
         if divisor and (sum(old_counts)+added)%divisor: continue
         def finish():
-            budget[0]-=1
-            if budget[0]<0 or monotonic()>budget[1]: raise RuntimeError('search_budget')
+            _use_search_budget(budget)
             newpoints={r[:2] for r in records[old_len:]}
             if any(set(geo.orbit(p,axes,names))-newpoints for p in newpoints): return None
             counts=_allocation(records,groups,sum(old_counts)+added,document,options,points,old_counts)
@@ -386,10 +396,10 @@ def _layout(document,options,old_counts,added,translation,budget,cache):
             if result: return result
             continue
         def search(start,left):
-            budget[0]-=1
-            if budget[0]<0 or monotonic()>budget[1]: raise RuntimeError('search_budget')
+            _use_search_budget(budget)
             if left==0: return finish()
             for ci in range(start,len(choices)):
+                check_cancelled()
                 orbit=choices[ci]
                 if len(orbit)>left: continue
                 candidate=[]; index=len(records)
@@ -428,6 +438,7 @@ def build_increase(source_bytes,options,new_id):
 
 def _build_increase(source_bytes,options,new_id,deadline):
     try:
+        check_cancelled()
         options=normalise_increase_options(options)
         document=decode_template(source_bytes)
         if not document.width or not document.height or document.width<2 or document.height<2:
@@ -454,6 +465,7 @@ def _build_increase(source_bytes,options,new_id,deadline):
             return _error('quantity_outside_geometry','请求数量超过完整展开边界内的几何容量')
         budget=[20000,min(monotonic()+4,deadline)]; cache={}
         for added in targets:
+            check_cancelled()
             if added<0 or (total+added)%3 or ((a if fill=='A' else b)+added)%3: continue
             if added==0:
                 if requested is not None and abs(requested)>Decimal('1.5'): continue
@@ -492,6 +504,8 @@ def _build_increase(source_bytes,options,new_id,deadline):
                 return _error('new_tower_positions_unavailable',
                     '当前区域与原塔位置下没有可用的新增塔对称位置；请调整增加方式或摆放区域')
         return _error('no_feasible_layout','所选数量、区域、锁定与完整展开边界没有共同合法方案')
+    except SearchCancelled:
+        raise
     except RuntimeError as exc:
         return _error('search_budget','本次试算尚未找到可用摆法；可将新增堆数设为 0 自动，或调整增加方式、区域后重试')
     except (ValueError,TypeError,OverflowError,KeyError) as exc:
@@ -499,6 +513,7 @@ def _build_increase(source_bytes,options,new_id,deadline):
 
 
 def recommend_increase(source_bytes,options,new_id):
+    check_cancelled()
     try: options=normalise_increase_options(options)
     except (ValueError,TypeError) as exc: return {'schemes':[],'error':_error('invalid_increase',str(exc))['error']}
     variants=[('当前设置',options)]
@@ -509,6 +524,7 @@ def recommend_increase(source_bytes,options,new_id):
                      {**options,'spread':'distributed' if options['spread']=='compact' else 'compact'}))
     schemes=[]; seen=set(); last_error=None; deadline=monotonic()+8
     for label,variant in variants:
+        check_cancelled()
         if len(schemes)>=3 or monotonic()>=deadline: break
         result=_build_increase(source_bytes,variant,new_id,deadline)
         if not result['ok']: last_error=result['error']; continue

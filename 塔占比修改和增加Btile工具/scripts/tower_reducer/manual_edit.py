@@ -32,6 +32,27 @@ class TowerRemovalPlan:
             raise ValueError('删塔预览缺少源文件摘要')
 
 
+@dataclass(frozen=True)
+class SourceClonePlan:
+    """Source-preserving manual draft seed; never a deliverable by itself."""
+    source_sha256: str
+
+    def __post_init__(self):
+        if type(self.source_sha256) is not str or not re.fullmatch('[0-9a-f]{64}',self.source_sha256):
+            raise ValueError('原模板微调预览缺少源文件摘要')
+
+
+def source_clone_fields(source,plan,new_id):
+    from .protobuf_wire import replace_length_delimited
+    if sha256(source).hexdigest()!=plan.source_sha256:
+        raise ValueError('原模板微调源文件已变化')
+    document=decode_template(source)
+    if not isinstance(new_id,str) or not new_id or new_id==document.template_id:
+        raise ValueError('原模板微调结果需使用新的模板ID')
+    return tuple(replace_length_delimited(f,new_id.encode('utf-8')) if i==document.template_id_field_index else f.raw
+                 for i,f in enumerate(document.fields))
+
+
 def tower_removal_fields(source,plan,new_id):
     from .protobuf_wire import replace_length_delimited
     if sha256(source).hexdigest()!=plan.source_sha256:
@@ -67,6 +88,8 @@ def source_indices(source,plan,new_id):
         document=decode_template(source)
         anchors={(s.x,s.y) for s in document.stacks}
         return [t.index for t in document.tiles if (t.x,t.y) not in anchors]
+    if type(plan) is SourceClonePlan:
+        return list(range(len(decode_template(source).tiles)))
     return list(range(len(decode_template(source).tiles)))+[None]*(len(decode_template(rewrite_template(source,plan,new_id)).tiles)-len(decode_template(source).tiles))
 
 
@@ -96,7 +119,7 @@ class ManualEditPlan:
         from .increase import IncreasePlan
         from .ordinary_add import OrdinaryAddPlan
         from .translation import TranslationPlan
-        if type(self.base_plan) not in (RewritePlan,IncreasePlan,OrdinaryAddPlan,TranslationPlan,TowerRemovalPlan):
+        if type(self.base_plan) not in (RewritePlan,IncreasePlan,OrdinaryAddPlan,TranslationPlan,TowerRemovalPlan,SourceClonePlan):
             raise ValueError('手动微调需要可信生成计划')
         if type(self.source_sha256) is not str or not re.fullmatch('[0-9a-f]{64}',self.source_sha256):
             raise ValueError('手动微调缺少源文件摘要')
@@ -183,6 +206,9 @@ def verify_manual(source,output,plan,new_id):
             # tiles. Prove its exact field whitelist before checking the final draft.
             from .verification import verify_tower_removal_seed
             base=verify_tower_removal_seed(source,baseline,plan.base_plan.source_sha256,new_id)
+        elif type(plan.base_plan) is SourceClonePlan:
+            from .verification import verify_source_clone_seed
+            base=verify_source_clone_seed(source,baseline,plan.base_plan.source_sha256,new_id)
         else:
             base=verify_output(source,baseline,plan.base_plan,new_id)
         if not base.ok:return base

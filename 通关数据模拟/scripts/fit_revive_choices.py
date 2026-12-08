@@ -5,7 +5,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from fit_replay_behavior import REVIVAL_ACTIONS, STEP
+from fit_replay_behavior import REVIVAL_ACTIONS, STEP, normalize_replay
 from fit_tower_choices import _family
 from replay_check import reconstruct_replay, replay_cases
 from simulation import UNLIMITED_EXPANSION, revival_context
@@ -13,7 +13,7 @@ from sources import default_repository, repository_directory
 
 
 def _reported_decisions(replay, bag, status):
-    actions = [STEP.fullmatch(part) for part in replay.split("|")]
+    actions = [STEP.fullmatch(part) for part in normalize_replay(replay).split("|")]
     if (any(action is None for action in actions) or not bag.isascii() or not bag.isdecimal()
             or sum(int(action[2]) == 1 for action in actions) != len(bag) or max(bag) > "8"):
         return

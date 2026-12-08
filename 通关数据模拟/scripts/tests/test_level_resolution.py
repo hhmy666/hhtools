@@ -69,6 +69,40 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual([e.level_index for e in entries], [None, None, 545])
             self.assertEqual([str(e.parameters) for e in entries], ['12|1|100|4', '10|3|100|3', '15|2|100|4'])
 
+    def test_preview_edits_and_range_match_running_parameters(self):
+        import app
+        from types import SimpleNamespace
+
+        def board_for(template, _):
+            if template == "typo":
+                raise ValueError("找不到模板")
+            return SimpleNamespace(template_id=template)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp)
+            (config / "config_level.csv").write_text(CONFIG)
+            (config / "config_level_list.csv").write_text(
+                "LevelIndex,LevelId,LevelFuuuDup\n439,stage439,2\n545,stage545,3\n")
+            (config / "config_client_level_fuuu_dup.csv").write_text(
+                "LevelFuuuDup,TowerHelpGameProgressParam,TowerHelpBagTileParam\n1,100,100\n2,80,60\n3,60,40\n")
+            with patch("app.require_config", return_value=config), \
+                 patch("app.default_repository", return_value=""), \
+                 patch("app.player_model", return_value={"feature_version": FEATURE_VERSION, "player_policies": [{}] * 1000}), \
+                 patch("app.read_template", side_effect=board_for):
+                payload = {"paste": "stage439\ntypo", "level_range": {"start": 500}}
+                initial = app.preview(payload)
+                self.assertEqual([row["duplicate"] for row in initial["rows"]], [1, 3, 1])
+                self.assertEqual(initial["rows"][0]["status"], "已从 config_level 读到 2 个副本")
+                self.assertIn(str(config / "config_level.csv"), initial["rows"][2]["error"])
+                payload["row_edits"] = {"2": {"id": "stage545", "parameters": "9|1|100|3"}}
+                corrected = app.preview(payload)
+                self.assertEqual([row["template_id"] for row in corrected["rows"]], ["ntxkd042"] * 3)
+                self.assertEqual([(row["id"], row["profile"], row["status"]) for row in corrected["fuuu"]],
+                                 [("stage439", 1, "default"), ("stage545", 3, "matched")])
+                entries = app.prepare(payload)[0]
+                self.assertEqual([(e.level_id, str(e.parameters)) for e in entries],
+                                 [(row["level_id"], row["parameters"]) for row in corrected["rows"]])
+
     def test_optional_level_range_validates_before_loading_templates(self):
         from app import parse_level_range
         self.assertIsNone(parse_level_range(None))

@@ -4,7 +4,7 @@ const source=fs.readFileSync(require('node:path').join(__dirname,'../../frontend
 const preview=require('../../frontend/assets/template-preview.js');
 function setup(request){
   const nodes=new Map(), node=id=>nodes.get(id) || (nodes.set(id,{value:'',innerHTML:'',textContent:'',disabled:false,className:'',setAttribute(){}}),nodes.get(id));
-  const state={currentJobId:'job-one',currentJob:{templates:[{key:'tile-one',templateId:'old'}]},importId:'import-one',importedFiles:[{fileId:'source-one'},{fileId:'source-two'}],previewRequest:0,previewController:null};
+  const state={resultPreviewCache:new Map(),currentJobId:'job-one',currentJob:{templates:[{key:'tile-one',templateId:'old'}]},importId:'import-one',importedFiles:[{fileId:'source-one'},{fileId:'source-two'}],previewRequest:0,previewController:null};
   const context={state,byId:node,openDialog:()=>{},apiRequest:request,AbortController,encodeURIComponent,document:{activeElement:{dataset:{}}},
     asObject:v=>v || {},escapeHTML:v=>String(v),window:{TowerTemplatePreview:preview},
     updatePreviewTranslationControls:()=>{},
@@ -29,6 +29,28 @@ function loadFunctions(context,names){
     sandbox.runInNewContext(source.slice(start,next<0?source.length:start+1+next),context);
   }
 }
+test('editable source seeds are not shown as saved new templates in list thumbnails',()=>{
+  const {context,state}=setup(()=>{throw new Error('cached preview should be reused');});
+  const button={dataset:{resultThumbnail:'tile-one',artifact:'source:1'},innerHTML:''};
+  state.resultPreviewWork={queue:[],active:0,inflight:new Set()};
+  state.resultPreviewCache.set(JSON.stringify(['thumbnail','job-one','tile-one','source:1']),{
+    source:{template_id:'original'},output:{template_id:'unsaved-clone'},source_edit:true,artifact_id:null,
+  });
+  context.all=()=>[button];
+  context.window.TowerTemplatePreview={thumbnailMarkup:board=>board?`<svg>${board.template_id}</svg>`:'未生成'};
+  context.window.IntersectionObserver=class {
+    constructor(callback){this.callback=callback;}
+    observe(target){this.callback([{target,isIntersecting:true}]);}
+    unobserve(){}
+    disconnect(){}
+  };
+  loadFunctions(context,['observeResultThumbnails']);
+  context.observeResultThumbnails({id:'job-one'});
+  assert.match(button.innerHTML,/<svg>original<\/svg>/);
+  assert.match(button.innerHTML,/未生成/);
+  assert.doesNotMatch(button.innerHTML,/unsaved-clone/);
+  assert.equal(button.dataset.loaded,'true');
+});
 test('preview fetch displays real source/new IDs and makes layer controls available after loading',async()=>{
   const payload={source:{template_id:'old',tiles:[{z:0}]},output:{template_id:'lessTold',tiles:[{z:2}]} };
   const {context,node,state}=setup(async(url)=>{assert.equal(url,'/api/jobs/job-one/preview/tile-one');return payload;});
@@ -125,4 +147,12 @@ test('shared dialog restores the original row focus after replacing a source pre
   await context.openTemplatePreview('source-one','import');assert.equal(focused,'close');assert.equal(node('app-shell').inert,true);
   await context.openTemplatePreview('source-two','import');context.closeDialog(dialog);
   assert.equal(focused,'row');assert.equal(node('app-shell').inert,false);
+});
+
+test('embedded thumbnail observer clips to the parent viewport rather than the whole expanded iframe',()=>{
+ const {context,state}=setup(()=>{});state.batchViewport={top:1000,bottom:1700};state.resultPreviewWork={queue:[],active:0,inflight:new Set()};
+ context.window.innerHeight=10000;let margin;context.all=()=>[];
+ context.window.IntersectionObserver=class{constructor(_fn,options){margin=options.rootMargin;}disconnect(){}};
+ loadFunctions(context,['observeResultThumbnails']);context.observeResultThumbnails({id:'job-one'});
+ assert.equal(margin,'-880px 0px -8180px 0px');
 });

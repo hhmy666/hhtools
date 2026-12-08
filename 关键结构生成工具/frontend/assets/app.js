@@ -95,6 +95,7 @@
     consumptionCalibrationResult: null,
     consumptionCalibrationFingerprint: null,
     consumptionCalibrationToken: 0,
+    activeCalibrationJob: null,
     unlaunchedLookupToken: 0,
     unlaunchedParameterResult: null,
     lastParameterSuggestionUndo: null,
@@ -108,6 +109,7 @@
     calibrationNameMatchTimer: null,
     calibrationNameMatchReady: false,
     calibrationNameOverrides: {},
+    calibrationHistoryChoices: {},
     calibrationNameEdits: new Map(),
     calibrationResolveToken: 0,
     adjustmentContext: null,
@@ -6675,8 +6677,9 @@
       const row = document.createElement("div"); row.className = "resolved-template-row";
       const name = document.createElement("span"); name.textContent = item.output_template_id;
       name.title = `加工源模板：${item.source_template_id}`;
+      if (item.replacement_evidence_source === "board_comparison") name.title += " · 已逐牌核验 A/B 替换";
       const status = document.createElement("span");
-      status.textContent = match?.matched_template_id ? `CSV：${match.matched_template_id}` : match?.status === "ambiguous" ? `多个匹配：${match.matches.join(" / ")}` : match ? "未匹配" : "上传 CSV 后自动匹配";
+      status.textContent = match?.matched_template_id ? `线上原模板：${match.matched_template_id}` : match?.status === "ambiguous" ? `多个匹配：${match.matches.join(" / ")}` : match ? "未匹配" : "上传 CSV 后自动匹配";
       if (match?.message) status.title = match.message;
       row.append(name, status); root.append(row);
     });
@@ -6693,7 +6696,11 @@
   }
   function calibrationNameMatchContext() {
     const file = state.consumptionHistoryFile;
-    return JSON.stringify([state.calibrationSelectionId, file?.name, file?.size, file?.lastModified, calibrationBatchAffixes("prefix"), calibrationBatchAffixes("suffix"), state.calibrationNameOverrides]);
+    const configFile = state.consumptionConfigLevelFile;
+    return JSON.stringify([state.calibrationSelectionId, file?.name, file?.size, file?.lastModified,
+      configFile?.name, configFile?.size, configFile?.lastModified,
+      $("#consumption-level-start").value, $("#consumption-level-end").value,
+      calibrationBatchAffixes("prefix"), calibrationBatchAffixes("suffix"), state.calibrationNameOverrides]);
   }
   function calibrationNameAffix(name, start, end, side, draft) {
     if (start === end) throw new Error("请先在模板名里划选字符。");
@@ -6738,7 +6745,7 @@
     };
     const updatePreview = () => {
       const csvName = name.slice(draft.prefix.length, name.length - draft.suffix.length);
-      preview.textContent = `前缀 ${draft.prefix || "—"} · CSV 模板名 ${csvName} · 后缀 ${draft.suffix || "—"}`;
+      preview.textContent = `前缀 ${draft.prefix || "—"} · 线上原模板 ${csvName} · 后缀 ${draft.suffix || "—"}`;
       reset.hidden = !saved && !state.calibrationNameEdits.has(id);
     };
     const mark = (side) => {
@@ -6802,7 +6809,12 @@
       const list = document.createElement("ul");
       list.setAttribute("aria-label", "逐模板调整前后缀");
       list.append(...editable.map(renderCalibrationNameEditor));
-      root.append(list);
+      const editor = document.createElement("details");
+      const toggle = document.createElement("summary");
+      toggle.textContent = "查看或调整线上原模板对应关系";
+      editor.open = kind !== "success" || Boolean(focusId);
+      editor.append(toggle, list);
+      root.append(editor);
       list.scrollTop = scrollTop;
     }
     if (restoreFocus) {
@@ -6827,10 +6839,10 @@
       renderCalibrationNameMatches();
       return;
     }
-    if (!focusId) renderCalibrationMatchStatus("loading", "正在匹配 CSV 中的模板…");
+    if (!focusId) renderCalibrationMatchStatus("loading", "正在查找区间内的线上原模板…");
     else {
       const heading = $("#calibration-name-match-status .calibration-name-summary strong");
-      if (heading) heading.textContent = "正在重新匹配 CSV…";
+      if (heading) heading.textContent = "正在重新查找线上原模板…";
     }
     try {
       const body = {
@@ -6839,6 +6851,9 @@
         template_name_prefixes: calibrationBatchAffixes("prefix"),
         template_name_suffixes: calibrationBatchAffixes("suffix"),
         template_name_overrides: state.calibrationNameOverrides,
+        ...($("#consumption-level-start").value ? {level_start: Number($("#consumption-level-start").value)} : {}),
+        ...($("#consumption-level-end").value ? {level_end: Number($("#consumption-level-end").value)} : {}),
+        ...(state.consumptionConfigLevelFile ? { config_level_file: await fileToBase64Payload(state.consumptionConfigLevelFile, {suffix:".csv", maxBytes:24*1024*1024, label:"config_level"}) } : {}),
       };
       if (!current()) return;
       const result = await api("/parameters/match-consumption-templates", {method:"POST", body});
@@ -6847,15 +6862,13 @@
       renderCalibrationNameMatches(result.items || []);
       const items = result.items || [];
       const issues = items.filter(item => item.status !== "matched");
-      const editable = items.filter(item => item.status !== "matched"
-        || Object.hasOwn(state.calibrationNameOverrides, item.output_template_id)
-        || state.calibrationNameEdits.has(item.output_template_id));
-      const guidance = "在模板名里划选开头或结尾，设为前缀或后缀，核对 CSV 模板名后点击「匹配此模板」。";
+      const editable = items;
+      const guidance = "在模板名里划选开头或结尾，设为前缀或后缀，核对线上原模板名后点击「匹配此模板」。";
       if (state.calibrationNameMatchReady) {
         renderCalibrationMatchStatus("success", `已匹配 ${result.matched_count} / ${result.total} 个模板，可直接生成草案。`,
           editable.length ? guidance : "", editable, focusId);
       } else {
-        renderCalibrationMatchStatus("warning", `${issues.length} 个模板尚未匹配到唯一历史数据`,
+        renderCalibrationMatchStatus("warning", `${issues.length} 个模板尚未确定线上原模板`,
           `已匹配 ${result.matched_count} / ${result.total} 个模板。${guidance}`, editable, focusId);
       }
     } catch (error) {
@@ -6874,7 +6887,7 @@
     state.calibrationNameMatchReady = false;
     if (state.calibrationNameMatchTimer) window.clearTimeout(state.calibrationNameMatchTimer);
     updateConsumptionCalibrationActionState();
-    renderCalibrationMatchStatus("loading", "正在匹配 CSV 中的模板…");
+    renderCalibrationMatchStatus("loading", "正在查找区间内的线上原模板…");
     state.calibrationNameMatchTimer = window.setTimeout(refreshCalibrationNameMatches, 300);
   }
 
@@ -6936,9 +6949,9 @@
     announce(
       "#consumption-seed-note",
       seedPolicy === "joint"
-        ? `${strategyCopy}。优先按 A/B 上限，从 Seed 0–31 中筛出最多 3 个实跑，保留 Lucky。`
+        ? `${strategyCopy}。优先按 A/B 上限，每档从 Seed 0–31 中实跑至少 10 个，保留原 Seed 和 Lucky。完成一关即展示。`
         : seedPolicy === "observed"
-          ? `${strategyCopy}。优先按 A/B 上限，从已观测 Seed 与原 Seed 中筛出最多 3 个实跑，保留 Lucky。`
+          ? `${strategyCopy}。优先按 A/B 上限，实跑最多 10 个已观测 Seed，并保留原 Seed 和 Lucky；不足 10 个时全部实跑。`
           : `${strategyCopy}。优先按 A/B 上限实跑，保留原 Seed 和 Lucky。`,
     );
   }
@@ -6976,12 +6989,17 @@
       templateSuffixes: calibrationBatchAffixes("suffix"),
       templateNameOverrides: state.calibrationNameOverrides,
       firstDuplicateOverrides: state.consumptionFirstDupOverrides,
+      levelStart: $("#consumption-level-start").value,
+      levelEnd: $("#consumption-level-end").value,
+      historyParameterChoices: state.calibrationHistoryChoices,
     };
   }
   function consumptionCalibrationFingerprint() {
     return JSON.stringify(consumptionCalibrationContext());
   }
   function invalidateConsumptionCalibration() {
+    state.calibrationHistoryChoices = {};
+    $("#calibration-level-preview").classList.add("is-hidden");
     state.consumptionFirstDupOverrides = {};
     resetConsumptionCalibration({ clearFile: false, hidePanel: false });
   }
@@ -7142,14 +7160,24 @@
       chip.classList.toggle("is-warning", warning);
       summary.append(chip);
     });
+    if (result.is_partial || result.cancelled) {
+      summary.replaceChildren();
+      const chip = document.createElement("span");
+      const taskCopy = result.cancelled ? "模拟已终止，已完成结果可导出"
+        : result.partial_status === "failed" ? "后续计算失败，已完成结果已保留"
+        : result.partial_status === "cancelled" ? "后续计算已取消，已完成结果已保留"
+          : "后台继续计算，整批完成后可导出";
+      chip.textContent = `已展示 ${result.rows.length} 份完整结果 · ${taskCopy}`;
+      summary.append(chip);
+    }
     const reviewNotice = $("#calibration-review-notice");
     const skipped = result.skipped_items || [];
-    const skippedCopy = skipped.length ? `有 ${skipped.length} 项暂无法校准，原因见运行记录。` : "";
+    const skippedCopy = skipped.length ? `已跳过 ${skipped.length} 个关卡项，原因见运行记录。` : "";
     reviewNotice.textContent = [skippedCopy, calibrationReviewNotice(result)].filter(Boolean).join(" ");
     reviewNotice.classList.toggle("is-hidden", !reviewNotice.textContent);
     const templates = $("#consumption-calibration-templates");
     if (!focusedTemplate) templates.replaceChildren();
-    const rows = focusedTemplate ? [focusedTemplate.row] : result.rows || [];
+    const rows = focusedTemplate ? (focusedTemplate.row ? [focusedTemplate.row] : []) : result.rows || [];
     rows.forEach((item) => {
       const section = document.createElement("section");
       section.className = "calibration-template-result";
@@ -7165,15 +7193,15 @@
       meta.textContent = [
         "10 档草案",
         item.history_level_id ? [item.seed_simulation_level_index ? `第 ${item.seed_simulation_level_index} 关` : "", item.history_level_id].filter(Boolean).join(" ") : "",
-        item.canonical_template_id ? `对应 CSV：${item.canonical_template_id}` : "",
+        item.canonical_template_id ? `线上原模板：${item.canonical_template_id}` : "",
         `策略 ${item.strategy_group_id}`,
       ].filter(Boolean).join(" · ");
       titleBox.append(title, meta);
       const first = item.duplicates?.[0] || {};
       const adjustment = item.first_duplicate_adjustment || {};
-      const lower = Number(adjustment.lower_bound ?? dupParameterMax(first.fidelity_baseline_dup));
-      const upper = Number(adjustment.upper_bound ?? dupParameterMax(first.ranking_reference_dup || first.original_dup));
-      const selectedMax = Number(adjustment.requested_max ?? dupParameterMax(first.recommended_dup));
+      const lower = Number(first.recalculation_bounds?.lower_bound ?? adjustment.lower_bound ?? dupParameterMax(first.fidelity_baseline_dup));
+      const upper = Number(first.recalculation_bounds?.upper_bound ?? dupParameterMax(first.ranking_reference_dup || first.original_dup));
+      const selectedMax = Number(first.recalculation_bounds?.requested_max ?? adjustment.requested_max ?? dupParameterMax(first.recommended_dup));
       const control = document.createElement("div");
       control.className = "calibration-recalculate";
       const controlLabel = document.createElement("label");
@@ -7192,6 +7220,7 @@
       button.dataset.recalculateCalibration = item.output_template_id;
       button.dataset.historyLevelId = item.history_level_id || "";
       button.textContent = "重算本关";
+      button.disabled = Boolean(result.is_partial);
       const note = document.createElement("p");
       note.className = "calibration-recalculate-note";
       const automatic = adjustment.automatic_bounds;
@@ -7201,6 +7230,7 @@
       } else {
         note.textContent = `可选 ${Number.isFinite(lower) ? lower : "—"}–${Number.isFinite(upper) ? upper : "—"}；Seed 0–31 仿真重算`;
       }
+      note.textContent += `；手动可调至原关卡上限 ${upper}，重算使用未实跑的 Seed`;
       control.append(controlLabel, button, note);
       heading.append(titleBox, control);
       const fallbackReasons = Array.isArray(item.seed_simulation_fallback_reasons)
@@ -7269,10 +7299,32 @@
         const expectedSource = calibrationHasPrediction(duplicate.expected_consumption) ? calibrationExpectedSourceCopy(duplicate.expected_consumption) : "";
         const historyContext = calibrationHistoryContextCopy(association);
         row.innerHTML = `<td>${escapeHtml(duplicate.duplicate_index)}</td><td>${sourceParameterHtml}</td><td><code>${escapeHtml(duplicate.fidelity_baseline_dup)}</code></td><td><code>${escapeHtml(duplicate.recommended_dup)}</code></td><td><span class="calibration-recommendation ${recommendation.is_recommended ? "is-recommended" : "is-review"}">${escapeHtml(calibrationRecommendationCopy(duplicate))}</span><small>${escapeHtml(recommendationMeta)}</small></td><td>${escapeHtml(targetCopy)}<small>${escapeHtml(targetMeta)}</small></td><td>${escapeHtml(calibrationExpectedConsumptionCopy(duplicate.expected_consumption))}<small>${escapeHtml(expectedSource)}</small><small>${escapeHtml(historyContext)}</small></td><td>${escapeHtml(calibrationSyntheticCopy(duplicate.synthetic_difficulty))}</td><td>${escapeHtml(seedCopy)}<small>${escapeHtml(luckyCopy)}</small></td><td>${escapeHtml(seedSimulationCopy)}<small>${escapeHtml(seedSimulationReason)}</small></td><td><code>${escapeHtml(rawRule)}</code><small>${escapeHtml(replayCopy)}</small><small>线上记录：${escapeHtml(observed)}</small></td><td>${escapeHtml(calibrationEvidenceCopy(duplicate.evidence_level, seedSimulation))}</td><td class="calibration-alternatives">${alternatives}</td>`;
+        const duplicateCell = row.firstElementChild;
+        const bounds = duplicate.recalculation_bounds || {};
+        const rerun = document.createElement("div");
+        rerun.className = "calibration-duplicate-recalculate";
+        const label = document.createElement("label");
+        label.textContent = "上限";
+        const field = document.createElement("input");
+        field.type = "number"; field.step = "1";
+        field.min = String(bounds.lower_bound ?? dupParameterMax(duplicate.fidelity_baseline_dup));
+        field.max = String(bounds.upper_bound ?? dupParameterMax(duplicate.ranking_reference_dup || duplicate.original_dup));
+        field.value = String(bounds.requested_max ?? dupParameterMax(duplicate.recommended_dup));
+        field.setAttribute("aria-label", `副本 ${duplicate.duplicate_index} 最高参数`);
+        label.append(field);
+        const rerunButton = document.createElement("button");
+        rerunButton.type = "button"; rerunButton.className = "secondary-button";
+        rerunButton.textContent = "重算副本";
+        rerunButton.dataset.recalculateCalibration = item.output_template_id;
+        rerunButton.dataset.historyLevelId = item.history_level_id || "";
+        rerunButton.dataset.duplicateIndex = String(duplicate.duplicate_index);
+        rerunButton.disabled = Boolean(result.is_partial);
+        rerun.append(label, rerunButton);
+        duplicateCell.append(rerun);
         body.append(row);
       });
       table.append(body); wrap.append(table); section.append(heading, fallbackSummary, wrap);
-      if (focusedTemplate) {
+      if (focusedTemplate?.section) {
         const previousSection = focusedTemplate.section;
         const restoreFocus = previousSection.contains(document.activeElement);
         const scrollLeft = previousSection.querySelector(".calibration-table-wrap").scrollLeft;
@@ -7300,9 +7352,10 @@
       warnings.append(details);
     }
     $("#consumption-calibration-result").classList.remove("is-hidden");
-    $("#write-calibration-config").disabled = !(result.rows || []).length;
-    $("#download-calibration-review").disabled = !(result.rows || []).length;
-    $("#download-calibration-draft").disabled = !(result.rows || []).length;
+    $("#write-calibration-config").disabled = Boolean(result.is_partial) || !(result.rows || []).length;
+    $("#download-calibration-review").disabled = Boolean(result.is_partial) || !(result.rows || []).length;
+    $("#download-calibration-draft").disabled = Boolean(result.is_partial) || !(result.rows || []).length;
+    $$('[data-recalculate-calibration]').forEach(button => { button.disabled = Boolean(result.is_partial); });
   }
   async function consumptionCalibrationRequestBody(extra = {}) {
     const deduction = calibrationFirstDuplicateDeduction();
@@ -7327,7 +7380,18 @@
       trialInput.reportValidity();
       throw new Error("每组参数的模拟局数必须是 100–20,000 的整数。");
     }
+    const range = {};
+    for (const [field, id] of [["level_start", "consumption-level-start"], ["level_end", "consumption-level-end"]]) {
+      const input = $("#" + id);
+      if (input.value) {
+        if (!input.checkValidity() || !Number.isSafeInteger(input.valueAsNumber)) throw new Error("关卡位置必须是正整数。");
+        range[field] = input.valueAsNumber;
+      }
+    }
+    if (range.level_start && range.level_end && range.level_start > range.level_end) throw new Error("关卡位置终点不能小于起点。");
     return {
+      ...range,
+      history_parameter_choices: state.calibrationHistoryChoices,
       player_trials: trialInput.valueAsNumber,
       selection_id: state.calibrationSelectionId,
       parameter_strategy: "fidelity",
@@ -7347,16 +7411,94 @@
       ...extra,
     };
   }
+  function renderCalibrationLevelPreview(preview) {
+    const root = $("#calibration-level-preview");
+    root.className = "calibration-level-preview";
+    root.replaceChildren();
+    const details = document.createElement("details");
+    details.open = true;
+    const summary = document.createElement("summary");
+    summary.textContent = `${preview.level_range.start}–${preview.level_range.end} 关 · ${preview.items.length} 个关卡项 · ${preview.skipped_items.length} 项已跳过`;
+    details.append(summary);
+    const wrap = document.createElement("div");
+    wrap.className = "wide-table-wrap";
+    const table = document.createElement("table");
+    table.className = "parameter-table";
+    const head = table.createTHead().insertRow();
+    for (const label of ["新模板", "原关卡 ID", "关卡位置", "线上原模板", "原参数与线上消耗"]) {
+      const cell = document.createElement("th"); cell.textContent = label; head.append(cell);
+    }
+    const body = table.createTBody();
+    for (const item of preview.items) {
+      const row = body.insertRow();
+      for (const value of [item.output_template_id, item.level_id, item.positions.join("、"), item.online_template_id]) row.insertCell().textContent = value;
+      const params = document.createElement("details");
+      const title = document.createElement("summary"); title.textContent = `${item.duplicates.length} 个副本`;
+      params.append(title);
+      for (const duplicate of item.duplicates) {
+        const line = document.createElement("p");
+        line.textContent = `副本 ${duplicate.duplicate_index} · ${duplicate.parameter} · ${duplicate.parameter_source} · 线上消耗 ${duplicate.target == null ? "缺失" : formatCalibrationNumber(duplicate.target)}`;
+        params.append(line);
+      }
+      row.insertCell().append(params);
+    }
+    wrap.append(table); details.append(wrap);
+    if (preview.skipped_items.length) {
+      const skips = document.createElement("details");
+      const title = document.createElement("summary"); title.textContent = `查看跳过原因（${preview.skipped_items.length} 项）`; skips.append(title);
+      for (const item of preview.skipped_items) { const line = document.createElement("p"); line.textContent = `${item.output_template_id} · ${item.history_level_id} · ${item.reason}`; skips.append(line); }
+      details.append(skips);
+    }
+    root.append(details);
+  }
+  async function resolveCalibrationLevelPreview(body) {
+    const fingerprint = consumptionCalibrationFingerprint();
+    const current = () => fingerprint === consumptionCalibrationFingerprint();
+    let preview = await api("/parameters/preview-consumption-levels", { method: "POST", body });
+    if (!current()) return null;
+    if (preview.conflicts.length) {
+      const dialog = $("#calibration-conflict-dialog");
+      const list = $("#calibration-conflict-list"); list.replaceChildren();
+      const selects = [];
+      for (const conflict of preview.conflicts) {
+        const row = document.createElement("div"); row.className = "calibration-conflict-row";
+        const label = document.createElement("label");
+        const select = document.createElement("select"); select.id = `calibration-history-choice-${selects.length}`;
+        label.htmlFor = select.id; label.textContent = `${conflict.level_id} · 副本 ${conflict.duplicate_index}`;
+        select.add(new Option("随机选取一套", "random"));
+        for (const option of conflict.options) select.add(new Option(`${option.parameter} · 消耗 ${formatCalibrationNumber(option.consumption)} · ${formatCalibrationNumber(option.entrants, 0)} 人`, option.parameter));
+        selects.push([conflict.key, select]); row.append(label, select); list.append(row);
+      }
+      dialog.returnValue = "";
+      const accepted = await new Promise(resolve => {
+        dialog.addEventListener("close", () => resolve(dialog.returnValue === "apply"), { once: true });
+        dialog.showModal();
+      });
+      if (!accepted || !current()) return null;
+      body.history_parameter_choices = { ...body.history_parameter_choices, ...Object.fromEntries(selects.map(([key, select]) => [key, select.value])) };
+      preview = await api("/parameters/preview-consumption-levels", { method: "POST", body });
+    }
+    if (!current()) return null;
+    state.calibrationHistoryChoices = preview.parameter_choices;
+    body.history_parameter_choices = preview.parameter_choices;
+    renderCalibrationLevelPreview(preview);
+    return preview;
+  }
   function calibrationProgressModel(record) {
     const progress = record.progress || {};
     const total = Math.max(0, Number(progress.duplicate_total_all) || 0);
     const completed = clamp(Number(progress.duplicate_completed) || 0, 0, total);
+    let message = progress.message || "正在准备校准资料…";
+    if (record.status === "failed") message = record.error?.message || "校准未完成，请重试。";
+    if (record.status === "awaiting_confirmation") message = "校准已暂停，等待确认仿真方式";
+    if (record.status === "cancelled") message = "模拟已终止，已完成结果已保留";
+    if (record.status === "cancelling") message = "正在终止模拟，保留已完成结果…";
     return {
       completed, total, percent: total ? completed / total * 100 : 0,
       elapsed: Math.max(0, Number(record.elapsed_s) || 0),
-      message: record.status === "failed" ? record.error?.message || "校准未完成，请重试。" : progress.message || "正在准备校准资料…",
+      message,
       detail: [progress.current_template, progress.duplicate_index ? `副本 ${progress.duplicate_index} / ${progress.duplicate_total || 10}` : ""].filter(Boolean).join(" · "),
-      templateCopy: progress.template_total ? `${progress.template_completed || 0} / ${progress.template_total} 个模板` : "准备中",
+      templateCopy: progress.template_total ? `已完成 ${progress.template_completed || 0} / ${progress.template_total} 个关卡项${record.completed_row_count ? ` · ${record.completed_row_count} 份结果可查看` : ""}` : "准备中",
     };
   }
   function renderConsumptionCalibrationProgress(record) {
@@ -7378,6 +7520,46 @@
       && operation.selectionId === state.calibrationSelectionId
       && operation.fingerprint === consumptionCalibrationFingerprint();
   }
+  function confirmCalibrationFallback({ current_template, template_id, duplicate_index, reason }) {
+    const dialog = $("#calibration-fallback-dialog");
+    const explanation = reason.replace(/^[a-z0-9_]+: /, "");
+    $("#calibration-fallback-copy").textContent = `${current_template || template_id} · 副本 ${duplicate_index} 无法完成整盘仿真。${explanation}。继续后，本次任务遇到同类情况时将使用简化模拟。`;
+    dialog.returnValue = "";
+    return new Promise(resolve => {
+      dialog.addEventListener("close", () => resolve(dialog.returnValue === "continue"), { once: true });
+      dialog.showModal();
+    });
+  }
+  function updateCalibrationCancelAction(record) {
+    const active = record && ["queued", "running", "awaiting_confirmation", "cancelling"].includes(record.status);
+    state.activeCalibrationJob = active ? { job_id: record.job_id, status: record.status } : null;
+    const button = $("#cancel-consumption-calibration");
+    button.classList.toggle("is-hidden", !active);
+    button.disabled = !active || record.status === "cancelling";
+    button.textContent = record?.status === "cancelling" ? "正在终止…" : "终止模拟";
+  }
+  async function cancelConsumptionCalibration() {
+    const job = state.activeCalibrationJob;
+    if (!job || job.status === "cancelling") return;
+    const button = $("#cancel-consumption-calibration");
+    button.disabled = true;
+    try {
+      let record = await api(`/parameters/consumption-calibration-jobs/${encodeURIComponent(job.job_id)}/cancel`, { method: "POST", body: {} });
+      if (state.activeCalibrationJob?.job_id !== job.job_id) return;
+      updateCalibrationCancelAction(record);
+      renderConsumptionCalibrationProgress(record);
+      while (record.status === "cancelling" && state.activeCalibrationJob?.job_id === job.job_id) {
+        await new Promise(resolve => window.setTimeout(resolve, 250));
+        record = await api(`/parameters/consumption-calibration-jobs/${encodeURIComponent(job.job_id)}?after_row=${record.completed_row_count || 0}`);
+        if (state.activeCalibrationJob?.job_id !== job.job_id) return;
+        updateCalibrationCancelAction(record);
+        renderConsumptionCalibrationProgress(record);
+      }
+    } catch (error) {
+      button.disabled = false;
+      toast(error.message, "error");
+    }
+  }
   async function requestConsumptionCalibration(body, operation) {
     if (!calibrationOperationIsCurrent(operation)) return null;
     let record;
@@ -7387,43 +7569,62 @@
       if (error.status === 404) throw new Error("校准服务尚未更新，请关闭启动窗口并重新启动工具，再生成草案。");
       throw error;
     }
+    let receivedRows = 0;
+    let previousProgress = null, pollDelay = 700;
     while (calibrationOperationIsCurrent(operation)) {
+      updateCalibrationCancelAction(record);
+      if (!body.focus_output_template_id) renderConsumptionCalibrationProgress(record);
+      const partial = record.partial_result;
+      if (!body.focus_output_template_id && partial?.rows?.length) {
+        if (!receivedRows) {
+          state.consumptionCalibrationResult = { ...partial, rows: [] };
+          $("#consumption-calibration-templates").replaceChildren();
+        }
+        Object.assign(state.consumptionCalibrationResult, { ...partial, rows: state.consumptionCalibrationResult.rows });
+        for (const row of partial.rows) {
+          const exists = state.consumptionCalibrationResult.rows.some(item =>
+            item.output_template_id === row.output_template_id && item.history_level_id === row.history_level_id);
+          if (exists) continue;
+          state.consumptionCalibrationResult.rows.push(row);
+          renderConsumptionCalibrationResult({ row });
+        }
+        receivedRows = record.completed_row_count;
+        operation.hasStreamedResults = true;
+      }
+      if (operation.hasStreamedResults && ["failed", "cancelled"].includes(record.status)) {
+        state.consumptionCalibrationResult.partial_status = record.status;
+        renderConsumptionCalibrationResult({ metadataOnly: true });
+      }
       if (record.status === "awaiting_confirmation") {
-        const { template_id, duplicate_index, reason } = record.fallback_confirmation;
-        const explanation = reason.replace(/^[a-z0-9_]+: /, "");
-        const proceed = window.confirm(
-          `${template_id} · 副本 ${duplicate_index} 无法完成整盘仿真。\n${explanation}。\n\n确定后，本次任务遇到无法整盘仿真的情况时会使用简化模拟。取消将结束本次任务。`
-        );
+        const proceed = await confirmCalibrationFallback(record.fallback_confirmation);
         record = await api(`/parameters/consumption-calibration-jobs/${encodeURIComponent(record.job_id)}/fallback`, {
           method: "POST", body: { proceed },
         });
-        if (!proceed) {
-          if (!body.focus_output_template_id) $("#consumption-calibration-progress").classList.add("is-hidden");
-          return null;
-        }
         continue;
       }
       if (record.status === "cancelled") {
-        if (!body.focus_output_template_id) $("#consumption-calibration-progress").classList.add("is-hidden");
-        toast("校准已取消。");
+        if (record.result) return record.result;
+        toast("模拟已终止。");
         return null;
       }
-      if (!body.focus_output_template_id) renderConsumptionCalibrationProgress(record);
       if (record.status === "completed") {
         if (!record.result) throw new Error("校准任务未返回审阅结果，请重试。");
         return record.result;
       }
       if (record.status === "failed") throw new Error(record.error?.message || "校准任务未完成，请重试。");
-      if (!["queued", "running"].includes(record.status) || !record.job_id) throw new Error("校准任务状态无效，请重试。");
-      await new Promise(resolve => window.setTimeout(resolve, 700));
+      if (!["queued", "running", "cancelling"].includes(record.status) || !record.job_id) throw new Error("校准任务状态无效，请重试。");
+      const progressKey = JSON.stringify([record.status, record.progress, record.completed_row_count]);
+      pollDelay = progressKey === previousProgress ? Math.min(2000, pollDelay + 400) : 700;
+      previousProgress = progressKey;
+      await new Promise(resolve => window.setTimeout(resolve, pollDelay));
       if (!calibrationOperationIsCurrent(operation)) return null;
-      record = await api(`/parameters/consumption-calibration-jobs/${encodeURIComponent(record.job_id)}`);
+      record = await api(`/parameters/consumption-calibration-jobs/${encodeURIComponent(record.job_id)}?after_row=${receivedRows}`);
     }
     return null;
   }
   async function runConsumptionCalibration() {
     const button = $("#run-consumption-calibration");
-    if (button.dataset.isBusy === "true") return;
+    if (button.dataset.isBusy === "true" || $("#preview-consumption-levels").dataset.isBusy === "true") return;
     const selectionId = state.calibrationSelectionId;
     const operationToken = ++state.consumptionCalibrationToken;
     const operation = { token: operationToken, selectionId, fingerprint: consumptionCalibrationFingerprint() };
@@ -7433,23 +7634,30 @@
     try {
       if (!selectionId) throw new Error("请先确认要校准的新模板。");
       if (!state.consumptionHistoryFile) throw new Error("请选择历史副本数据 CSV。");
+      setBusy(button, true, "正在核对关卡与参数…");
+      const body = await consumptionCalibrationRequestBody();
+      const preview = await resolveCalibrationLevelPreview(body);
+      if (!preview || operationToken !== state.consumptionCalibrationToken) return;
+      if (!preview.items.length) throw new Error("选定区间内没有可校准的关卡，请查看跳过原因。");
       const requestFingerprint = consumptionCalibrationFingerprint();
+      operation.fingerprint = requestFingerprint;
       setBusy(button, true, "正在生成审阅草案…");
       state.consumptionCalibrationFingerprint = null;
       resultPanel.classList.add("is-hidden");
       renderConsumptionCalibrationProgress({ status: "queued", progress: { message: "正在提交校准任务…" } });
       revealConsumptionCalibrationStage("progress");
-      const result = await requestConsumptionCalibration(await consumptionCalibrationRequestBody(), operation);
+      const result = await requestConsumptionCalibration(body, operation);
       if (!result) return;
       if (operationToken !== state.consumptionCalibrationToken
         || state.calibrationSelectionId !== selectionId
         || consumptionCalibrationFingerprint() !== requestFingerprint) return;
       state.consumptionCalibrationResult = result;
       state.consumptionCalibrationFingerprint = requestFingerprint;
-      renderConsumptionCalibrationResult();
-      revealConsumptionCalibrationStage("result");
+      renderConsumptionCalibrationResult(operation.hasStreamedResults ? { metadataOnly: true } : null);
+      if (!operation.hasStreamedResults) revealConsumptionCalibrationStage("result");
       const skippedCount = result.skipped_items?.length || 0;
-      toast(`已生成 ${result.rows?.length || 0} 项校准草案${skippedCount ? `，${skippedCount} 项待处理` : ""}。`);
+      toast(result.cancelled ? `模拟已终止，保留 ${result.rows?.length || 0} 项完整结果，可导出。`
+        : `已生成 ${result.rows?.length || 0} 项校准草案${skippedCount ? `，${skippedCount} 项待处理` : ""}。`);
     } catch (error) {
       if (calibrationOperationIsCurrent(operation)) {
         renderConsumptionCalibrationProgress({ status: "failed", error: { message: error.message } });
@@ -7471,19 +7679,27 @@
     if (runButton.dataset.isBusy === "true") return;
     const section = trigger.closest?.(".calibration-template-result");
     const field = `[data-calibration-first-max="${CSS.escape(outputTemplateId)}"]`;
-    const input = section?.querySelector(field) || $(field);
+    const duplicateIndex = trigger.dataset.duplicateIndex ? Number(trigger.dataset.duplicateIndex) : null;
+    const input = duplicateIndex
+      ? trigger.closest(".calibration-duplicate-recalculate")?.querySelector("input")
+      : section?.querySelector(field) || $(field);
     const historyLevelId = trigger.dataset?.historyLevelId || "";
     const sameItem = (item) => item.output_template_id === outputTemplateId
       && (item.history_level_id || "") === historyLevelId;
     const value = Number(input?.value);
     const minimum = Number(input?.min); const maximum = Number(input?.max);
     if (!Number.isInteger(value) || value < minimum || value > maximum) {
-      toast(`首副本最高参数必须是 ${minimum}–${maximum} 之间的整数。`, "error");
+      toast(`${duplicateIndex ? `副本 ${duplicateIndex}` : "首副本"}最高参数必须是 ${minimum}–${maximum} 之间的整数。`, "error");
       input?.focus();
       return;
     }
     const previous = state.consumptionCalibrationResult;
     if (!previous) return;
+    const previousRow = previous.rows.find(sameItem);
+    if (!previousRow?.calibration_context_id) {
+      toast("本关草案来源已失效，请重新载入后再重算。", "error");
+      return;
+    }
     const previousFingerprint = state.consumptionCalibrationFingerprint;
     if (previousFingerprint !== consumptionCalibrationFingerprint()) {
       invalidateConsumptionCalibration();
@@ -7501,14 +7717,15 @@
           config_set_id: previous.config_set_id,
           focus_output_template_id: outputTemplateId,
           ...(historyLevelId ? { focus_history_level_id: historyLevelId } : {}),
-          first_duplicate_max: value,
+          recalculation_context_id: previousRow.calibration_context_id,
+          ...(duplicateIndex ? { focus_duplicate_index: duplicateIndex, duplicate_max: value } : { first_duplicate_max: value }),
           simulate_first_duplicate_seeds: true,
           search_observed_seeds: false,
         }), operation);
       if (!result || !calibrationOperationIsCurrent(operation)) return;
       const replacement = result.rows?.find(sameItem);
       if (!replacement) throw new Error("本关没有生成可用的重算结果。");
-      state.consumptionFirstDupOverrides = {
+      if (!duplicateIndex || duplicateIndex === 1) state.consumptionFirstDupOverrides = {
         ...state.consumptionFirstDupOverrides,
         [JSON.stringify([outputTemplateId, historyLevelId])]: value,
       };
@@ -7521,7 +7738,9 @@
       };
       state.consumptionCalibrationFingerprint = consumptionCalibrationFingerprint();
       renderConsumptionCalibrationResult({ row: replacement, section });
-      toast(`${outputTemplateId} 已按首副本最高参数 ${value} 重算，已比较 Seed 0–31。`);
+      const rerunDuplicates = (replacement.duplicates || []).filter(item => !duplicateIndex || item.duplicate_index === duplicateIndex);
+      const seedCount = rerunDuplicates.reduce((total, item) => total + (item.search_evidence?.player_simulated_seeds?.length || 0), 0);
+      toast(`${outputTemplateId}${duplicateIndex ? ` · 副本 ${duplicateIndex}` : ""} 已重算，本次实跑 ${seedCount} 组未使用的 Seed。`);
     } catch (error) {
       if (calibrationOperationIsCurrent(operation)) {
         toast(error.message, "error");
@@ -7592,10 +7811,10 @@
     headers[headers.indexOf("预期人均消耗_方向性")] = "预期人均消耗_估算";
     headers[headers.indexOf("预期区间下界")] = "历史误差参考下界";
     headers[headers.indexOf("预期区间上界")] = "历史误差参考上界";
-    headers.push("对应CSV模板ID", "加工源与线上源配置比较", "加工源首副本上限", "搜索源参数", "模拟次级差异_诊断");
+    headers.push("线上原模板ID", "加工源与线上源配置比较", "加工源首副本上限", "搜索源参数", "模拟次级差异_诊断");
     headers.push("预估方式", "消耗模型版本", "模型训练关段", "加工源消耗按本次目标_假设", "预估参照参数", "区间说明");
     headers.push("本次目标消耗", "目标调整原因", "沿用目标副本", "首副本自动上限A", "首副本自动上限B");
-    headers.push("关卡ID", "关卡位置");
+    headers.push("关卡ID", "关卡位置", "原参数来源");
     const rows = (result.rows || []).flatMap((item) => (item.duplicates || []).map((duplicate) => {
       const target = duplicate.target_consumption || {}; const association = duplicate.historical_association || {}; const range = association.range || [];
       const expected = duplicate.expected_consumption || {}; const expectedRange = expected.range || []; const correction = expected.structure_correction || {};
@@ -7633,7 +7852,7 @@
         anchor.source_dup || calibrationParameterReference(duplicate).source, intervalCopy,
         target.value, target.adjustment ? "线上消耗回升，沿用前一副本目标" : "",
         target.adjustment?.previous_duplicate_index ?? "", automaticBounds.a_max ?? "", automaticBounds.b_max ?? "",
-        item.history_level_id || "", item.seed_simulation_level_index ?? "",
+        item.history_level_id || "", item.seed_simulation_level_index ?? "", item.parameter_sources?.[String(duplicate.duplicate_index)] || "",
       ];
     }));
     downloadCsvFile(headers, rows, `目标消耗校准审阅_${new Date().toISOString().slice(0, 10).replace(/-/g, "")}.csv`);
@@ -7663,9 +7882,12 @@
   }
   function downloadCalibrationDraftCsv(result, levelIds, description = "") {
     const headers = ["LevelId", "Des", "修改后模板ID", "修改前模板ID", ...Array.from({ length: 10 }, (_, index) => `DupPara${index + 1}`), "StrategyGroupId", "结构策略仿真", "Seed方案", "Lucky", "审阅状态", "结论边界"];
-    headers.push("对应CSV模板ID", "加工源首副本上限");
+    headers.push("线上原模板ID", "加工源首副本上限");
     headers.push("预估方式", "消耗模型版本", "模型训练关段", "加工源消耗按本次目标_假设");
     headers.push("原关卡ID", "关卡位置");
+    headers.push(...Array.from({ length: 10 }, (_, index) => `原DupPara${index + 1}`),
+      ...Array.from({ length: 10 }, (_, index) => `目标消耗${index + 1}`),
+      ...Array.from({ length: 10 }, (_, index) => `预期消耗${index + 1}`));
     const rows = (result.rows || []).map((item, rowIndex) => {
       const duplicates = item.duplicates || [];
       const predictions = duplicates.map(duplicate => duplicate.expected_consumption).filter(Boolean);
@@ -7688,6 +7910,9 @@
         trainingRanges.join(" / ") || scopeRange(result.consumption_prediction_model?.scope),
         assumedAnchor ? "是" : "否",
         item.history_level_id || "", item.seed_simulation_level_index ?? "",
+        ...Array.from({ length: 10 }, (_, index) => duplicates[index]?.original_dup || ""),
+        ...Array.from({ length: 10 }, (_, index) => duplicates[index]?.target_consumption?.value ?? ""),
+        ...Array.from({ length: 10 }, (_, index) => duplicates[index]?.expected_consumption?.value ?? ""),
       ];
     });
     downloadCsvFile(headers, rows, `DupPara校准草案_${new Date().toISOString().slice(0, 10).replace(/-/g, "")}.csv`);
@@ -7900,7 +8125,17 @@
         updateExportSuccessActionPriority();
       }
       const root = $("#resolved-parameter-templates"); root.replaceChildren();
-      (payload.items || []).forEach((item) => { const row = document.createElement("div"); row.className = "resolved-template-row"; const left = document.createElement("span"); left.textContent = `${item.output_template_id} ← ${item.source_template_id}`; const right = document.createElement("span"); right.textContent = `${item.replacement_count} 格替换`; row.append(left, right); root.append(row); });
+      (payload.items || []).forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "resolved-template-row";
+        const name = document.createElement("span");
+        name.textContent = `${item.output_template_id} ← ${item.source_template_id}`;
+        const status = document.createElement("span");
+        const verified = item.replacement_evidence_source === "board_comparison";
+        status.textContent = `${item.replacement_count} 格替换${verified ? " · 已逐牌核验" : ""}`;
+        row.append(name, status);
+        root.append(row);
+      });
       if (mode === "unlaunched") {
         const result = await lookupUnlaunchedParameters(payload.selection_id, context);
         if (!result || operationToken !== state.parameterResolveToken || state.parameterMode !== mode || !parameterRequestContextIsCurrent(context)) return;
@@ -8002,6 +8237,18 @@
   }
 
   function bindEvents() {
+    for (const id of ["consumption-level-start", "consumption-level-end"]) $("#" + id).addEventListener("input", () => { invalidateConsumptionCalibration(); scheduleCalibrationNameMatches(); });
+    $("#preview-consumption-levels").addEventListener("click", async event => {
+      const button = event.currentTarget;
+      if (button.dataset.isBusy === "true" || $("#run-consumption-calibration").dataset.isBusy === "true") return;
+      try {
+        if (!state.calibrationSelectionId || !state.consumptionHistoryFile) throw new Error("请先确认新模板并上传历史数据。");
+        setBusy(button, true, "正在核对…");
+        await resolveCalibrationLevelPreview(await consumptionCalibrationRequestBody());
+      } catch (error) { toast(error.message, "error"); }
+      finally { setBusy(button, false); }
+    });
+    $("#calibration-fallback-dialog").addEventListener("cancel", event => event.preventDefault());
     $("#automatic-group-max-difference").addEventListener("input", capturePlanForm);
     $("#task-source-preview").addEventListener("close", () => { state.sourcePreviewToken++; });
     $("#collapse-candidates").addEventListener("click", () => {
@@ -8311,6 +8558,7 @@
         "#consumption-config-level-file-copy",
         file ? `${file.name} · ${Math.max(1, Math.round(file.size / 1024))} KB` : "默认读取当前 ulinkconfig；仅需覆盖本次计算时上传",
       );
+      refreshCalibrationNameMatches();
     });
     $("#consumption-target-mode").addEventListener("change", () => { invalidateConsumptionCalibration(); syncConsumptionTargetMode(); });
     $("#consumption-seed-policy").addEventListener("change", () => { invalidateConsumptionCalibration(); syncConsumptionSeedPolicy(); });
@@ -8336,6 +8584,7 @@
     }));
     $$("[data-consumption-target]").forEach((input) => input.addEventListener("input", invalidateConsumptionCalibration));
     $("#run-consumption-calibration").addEventListener("click", runConsumptionCalibration);
+    $("#cancel-consumption-calibration").addEventListener("click", cancelConsumptionCalibration);
     $("#consumption-calibration-templates").addEventListener("click", (event) => {
       const trigger = event.target.closest("[data-recalculate-calibration]");
       if (trigger) recalculateConsumptionTemplate(trigger.dataset.recalculateCalibration, trigger);

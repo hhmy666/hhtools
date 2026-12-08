@@ -2,11 +2,13 @@
 from hashlib import sha256
 from time import monotonic
 
+from .cancellation import check_cancelled
 from .ordinary_add import build_ordinary_add, normalize_ordinary_add_options, OrdinaryAddPlan
 from .ordinary_add_verification import verify_ordinary_add
 
 
 def recommend_ordinary_add(raw, options, new_id):
+    check_cancelled()
     current = normalize_ordinary_add_options(options)
     advice = dict(operation='ordinary_add', source_sha256=sha256(raw).hexdigest(),
                   current_options=current, status='limited', schemes=[])
@@ -32,6 +34,7 @@ def recommend_ordinary_add(raw, options, new_id):
         max_added_layers=max(6,current['max_added_layers']))
     deadline = monotonic()+6
     for p in candidates[:8]:
+        check_cancelled()
         if monotonic() >= deadline or len(advice['schemes']) >= 2:
             break
         result = build_ordinary_add(raw, p, new_id, deadline=deadline)

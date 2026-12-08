@@ -282,7 +282,7 @@ class PathBindingTests(unittest.TestCase):
             raw = json.loads(store.read_text(encoding="utf-8"))
             self.assertEqual(set(raw), {"tile_root", "template_root", "tile_confirmed",
                                          "template_confirmed", "export_root", "naming_rule", "default_sync_targets",
-                                         "config_root", "increase_naming_rule"})
+                                         "config_root", "increase_naming_rule", "generation_concurrency"})
             alias = root / "alias.json"
             alias.symlink_to(store)
             with self.assertRaises(ValueError):

@@ -45,6 +45,7 @@ from .settings import LocalSettings, load_settings, save_settings
 from .storage import InputSnapshot, atomic_write_bytes, atomic_write_json, digest, read_regular
 from .template_reader import decode_template
 from .translation import TranslationPlan, translation_bounds, validate_translation
+from .cancellation import SearchCancelled, cancellation_scope, check_cancelled
 
 
 PROTOCOL_VERSION = 1
@@ -72,7 +73,7 @@ class ApiLimits:
     file_count: int = 20
     request_bytes: int = 128 * 1024 * 1024
     active_uploads: int = 2
-    active_jobs: int = 2
+    active_jobs: int = 3
     download_bytes: int = 64 * 1024 * 1024
     zip_uncompressed_bytes: int = 256 * 1024 * 1024
     active_zip_downloads: int = 1
@@ -147,6 +148,7 @@ _PUBLIC_FAILURES = {
     "output_verification_failed": ("verification", "输出未通过独立验收", "请调整参数后单独重试该模板"),
     "recovery_verification_failed": ("recovery", "启动恢复时未能验证当前产物", "请重新运行该模板"),
     "interrupted": ("recovery", "上次运行被中断", "请单独重试该模板"),
+    "generation_stopped": ("processing", "本次生成已终止", "可调整参数后重新生成；已完成的结果已保留"),
     "processing_failed": ("processing", "模板处理未完成", "请调整参数后单独重试该模板"),
 }
 _PUBLIC_STAGES = frozenset({
@@ -189,7 +191,7 @@ for _ordinary_code, (_ordinary_message, _ordinary_next) in _ORDINARY_ADD_ERRORS.
     _PUBLIC_FAILURES['ordinary_add_' + _ordinary_code] = ('placement', _ordinary_message, _ordinary_next)
 
 
-def _public_failure(value, summary=None):
+def _public_failure(value, summary=None, *, parameters=None):
     """Project persisted failures to a path-free browser contract."""
     if type(value) is not dict:
         return None
@@ -218,15 +220,24 @@ def _public_failure(value, summary=None):
                 and all(type(count) is int and 0 <= count <= 10000 for count in counts)):
             message = '当前补牌方案完成后为A {}张、B {}张，不能同时满足3的倍数。'.format(*counts)
             source_counts = context.get('source_counts')
-            if (type(source_counts) in (tuple, list) and len(source_counts) == 2
-                    and all(type(count) is int and 0 <= count <= 10000 for count in source_counts)
-                    and sum(source_counts) % 3):
+            valid_source_counts = (type(source_counts) in (tuple, list) and len(source_counts) == 2
+                                   and all(type(count) is int and 0 <= count <= 10000 for count in source_counts))
+            if valid_source_counts and sum(source_counts) % 3:
                 message = '原模板A/B合计{}张，不是3的倍数；保持总数不变时，无法使A/B数量同时为3的倍数。'.format(sum(source_counts))
                 recommendation = '增加层数、改变补牌位置或降低塔占比都不能解决数量问题；请在编辑器检查原模板A/B数量后重新导入，工具不会自动增删牌'
             else:
                 advice = summary.get('parameter_advice')
                 if type(advice) is not dict or not advice.get('schemes'):
-                    recommendation = '本次未找到已验收的具体保留数；可将“塔保留方式”改为“按占比自动分配”重新试算，塔占比上限保持不变；增加层数不能解决A/B数量问题'
+                    options = parameters or {}
+                    if options.get('ratio') == 0:
+                        if options.get('replenish_type') == 'auto' and valid_source_counts and sum(source_counts) % 3 == 0:
+                            recommendation = '保持塔占比为 0%，按现有参数重新生成。新版自动补牌会先调整 1–2 张补牌类型并检查就近摆放。'
+                        else:
+                            recommendation = '去塔时保留数固定为 0。当前补牌类型无法成组，可调整非塔补牌类型后试算，塔占比仍设为 0%。'
+                    elif options.get('retained_counts') is not None:
+                        recommendation = '本次未找到通过验收的逐塔保留数。可以保持塔占比范围并改用按占比自动分配后重新试算。'
+                    else:
+                        recommendation = '当前占比范围内未找到可成组的补牌方案。可调整非塔补牌类型后试算。'
     return {"code": code, "stage": stage, "message": message,
             "recommendations": [recommendation]}
 
@@ -238,6 +249,7 @@ def verified_increase_parameter_advice(raw, options, new_id, *, max_seconds=8, m
     never a proof that a different increase request is geometrically impossible.
     Trial bytes remain in memory and never enter the output artifact registry.
     """
+    check_cancelled()
     original = normalise_increase_options(options)
     source_sha = digest(raw)
     advice = {'operation': 'increase', 'status': 'not_applicable', 'schemes': [],
@@ -263,6 +275,7 @@ def verified_increase_parameter_advice(raw, options, new_id, *, max_seconds=8, m
     seen_outputs = set()
     limited = False
     for candidate in candidates:
+        check_cancelled()
         if time.monotonic() >= deadline:
             limited = True
             break
@@ -303,6 +316,7 @@ def verified_increase_parameter_advice(raw, options, new_id, *, max_seconds=8, m
             continue
         # Do not trust a successful planner response as the public safety proof.
         report = verify_increase(raw, replay['output'], replay['plan'], new_id)
+        check_cancelled()
         if time.monotonic() >= deadline:
             limited = True
             break
@@ -699,7 +713,8 @@ class Application:
     """Dependency-injected local application state used by the HTTP server."""
 
     def __init__(self, *, tool_root, repository, settings_path, discovery_root,
-                 sync_service=None, limits=None, csrf_token=None, clock=None):
+                 sync_service=None, limits=None, csrf_token=None, clock=None,
+                 compute_backend=None, generation_concurrency=None):
         self.tool_root = Path(tool_root).resolve()
         self.frontend_root = (self.tool_root / "frontend").resolve()
         self.repository = repository
@@ -721,7 +736,17 @@ class Application:
         self._workers = {}
         self._worker_queues = {}
         self._worker_keys = {}
+        self._worker_stops = {}
         self._worker_lock = threading.RLock()
+        self._worker_slots = set()
+        self._worker_gates = {}
+        self._pending_jobs = deque()
+        self._closed = False
+        from .process_compute import ProcessComputeBackend
+        self.compute_backend = compute_backend if compute_backend is not None else ProcessComputeBackend()
+        self.generation_concurrency = (load_settings(self.settings_path).generation_concurrency
+            if generation_concurrency is None else generation_concurrency)
+        self._effective_concurrency(self.generation_concurrency)
         self._creation_locks = [threading.Lock() for _ in range(16)]
         self._plan_lock = threading.Lock()
         self._export_plans = {}
@@ -730,6 +755,7 @@ class Application:
         self._export_task_signatures = {}
         self._sync_plans = {}
         self._source_non_tower_counts = {}
+        self._source_facts = {}
         from .parameter_flow import ParameterFlow
         self.parameter_flow = ParameterFlow(self)
         self.ready = False
@@ -791,13 +817,57 @@ class Application:
             self._active_uploads = max(0, self._active_uploads - 1)
         self._uploads.release()
 
-    def _reserve_job_capacity_locked(self):
-        if self._active_jobs >= self.limits.active_jobs:
-            raise ApiError(429, "job_busy", "后台分析任务已达到并发上限，请稍后重试")
-        self._active_jobs += 1
+    @staticmethod
+    def _effective_concurrency(value):
+        if value == 'auto':
+            from .execution import generation_recommendation
+            return generation_recommendation()['concurrency']
+        if type(value) is not int or not 1 <= value <= 8:
+            raise ApiError(400, 'invalid_concurrency', '生成并发数请选择自动或1到8')
+        return value
 
-    def _release_job_capacity_locked(self):
-        self._active_jobs = max(0, self._active_jobs - 1)
+    def execution_settings(self):
+        from .execution import generation_recommendation
+        recommendation = generation_recommendation()
+        with self._worker_lock:
+            return {'generation_concurrency': self.generation_concurrency,
+                    'auto_recommendation': recommendation['concurrency'],
+                    'auto_rule': recommendation['rule'],
+                    'effective_concurrency': self._effective_concurrency(self.generation_concurrency),
+                    'max_concurrency': 8, 'backend': self.compute_backend.name}
+
+    def update_execution(self, payload):
+        _strict_object(payload, ('generation_concurrency',), ('generation_concurrency',))
+        self.update_settings(payload)
+        return self.execution_settings()
+
+    def _dispatch_workers_locked(self):
+        while not self._closed and self._pending_jobs and self._active_jobs < self._effective_concurrency(self.generation_concurrency):
+            job_id = self._pending_jobs.popleft()
+            if job_id not in self._workers or self._worker_stops[job_id].is_set():
+                continue
+            self._worker_slots.add(job_id)
+            self._active_jobs = len(self._worker_slots)
+            self._worker_gates[job_id].set()
+
+    def _execution_payload_locked(self, job_id):
+        queued = job_id in self._pending_jobs
+        return {'state': 'queued' if queued else ('running' if job_id in self._worker_slots else 'idle'),
+                'queue_position': list(self._pending_jobs).index(job_id) + 1 if queued else None}
+
+    def close(self):
+        """Stop admission, cancel queued/running work and reap child processes."""
+        with self._worker_lock:
+            self._closed = True
+            workers = tuple(self._workers.values())
+            for job_id, stopping in self._worker_stops.items():
+                stopping.set()
+                self._worker_gates[job_id].set()
+        self.compute_backend.close()
+        deadline = time.monotonic() + 5
+        for worker in workers:
+            if worker is not threading.current_thread():
+                worker.join(max(0, deadline - time.monotonic()))
 
     def _cleanup_plans_locked(self):
         now = float(self.clock())
@@ -853,11 +923,13 @@ class Application:
         self.recovery["sync_locked"] = True
 
     def bootstrap(self):
+        execution = self.execution_settings()
         with self._resource_lock:
             resources = {"active_uploads": self._active_uploads,
                          "active_zip_downloads": self._active_zips}
         with self._worker_lock:
             resources["active_jobs"] = self._active_jobs
+            resources["queued_jobs"] = len(self._pending_jobs)
         with self._plan_lock:
             self._cleanup_plans_locked()
             resources["confirmation_plans"] = len(self._export_plans) + len(self._sync_plans)
@@ -881,10 +953,11 @@ class Application:
             "status": {"ready": self.ready, "local_only": True,
                        "sync_mutation_ready": self.sync_mutation_ready},
             "csrf_token": self.csrf_token,
-            "limits": asdict(self.limits),
+            "limits": {**asdict(self.limits), "active_jobs": execution['effective_concurrency']},
             "capabilities": ["multi_file_import", "template_id_import", "bulk_import_merge", "background_jobs", "rerun_template",
                              "two_phase_export", "safe_sync", "zip_download", "increase_towers", "increase_preview", "reduce_min_added_layers"],
             "resources": resources,
+            "execution": execution,
             "recent_jobs": recent,
             "recovery": self.recovery,
         }
@@ -1188,6 +1261,57 @@ class Application:
 
     # ----- background jobs -----
 
+    def import_job_sources(self, job_id, payload):
+        """Restore configuration from checked historical source snapshots."""
+        _strict_object(payload, (), ())
+        job = self._job(job_id)
+        state = job.snapshot()
+        files = [(row['original_names'][0], job.read_source(key, snapshot=state))
+                 for key, row in state['templates'].items()]
+        self.acquire_upload()
+        try:
+            # A combined batch can exceed the transport's per-upload count.
+            # Reuse the normal inspection/manifests in bounded source chunks.
+            parts = [self.import_files(files[index:index+self.limits.file_count])
+                     for index in range(0, len(files), self.limits.file_count)]
+        finally:
+            self.release_upload()
+        result = parts[0] if len(parts) == 1 else self.merge_imports({
+            'import_ids': [part['import_id'] for part in parts]})
+        for row, key in zip(result['files'], state['templates']):
+            row['source_template_key'] = key
+        result['source_job_id'] = job_id
+        return result
+
+    def stop_job(self, job_id, payload):
+        """Request a cooperative stop without waiting for search/verification."""
+        _strict_object(payload, (), ())
+        job = self._job(job_id)
+        with self._worker_lock:
+            stopping = self._worker_stops.get(job_id)
+            if stopping is not None:
+                stopping.set()
+                if job_id in self._pending_jobs:
+                    self._pending_jobs.remove(job_id)
+                self._worker_gates[job_id].set()
+                return {'job_id': job_id, 'status': 'stopping', 'stop_requested': True}
+        state = job.snapshot()
+        return {'job_id': job_id, 'status': state['status'],
+                'stop_requested': bool(state.get('stop_requested'))}
+
+    def _interrupt_job(self, job):
+        with job.lock:
+            state = job.snapshot()
+            for row in state['templates'].values():
+                if row['status'] in {'queued','running','generating','generated','verifying','validating'}:
+                    row['interrupted_stage'] = row.get('stage')
+                    row.update(status='interrupted', stage='interrupted',
+                        error={'code': 'generation_stopped', 'stage': 'processing', 'message': '本次生成已停止，可单独重新运行'})
+            state.update(status='interrupted', stop_requested=True)
+            state['progress'] = {'completed_templates': len(state['templates']),
+                                 'total_templates': len(state['templates'])}
+            job._save(state)
+
     def create_job(self, payload):
         _strict_object(payload, ("import_id", "defaults", "overrides", "request_id"),
                        ("import_id", "defaults", "overrides"))
@@ -1247,8 +1371,8 @@ class Application:
                                 row.get("original_name", "uploaded_m.bytes"))
                   for row in manifest["files"])
         with self._worker_lock:
-            self._reserve_job_capacity_locked()
-        capacity_owned = True
+            if self._closed:
+                raise ApiError(503, 'server_stopping', '工具正在关闭，请重新打开后运行')
         job = None
         created_keys = ()
         try:
@@ -1256,26 +1380,18 @@ class Application:
                                          signature=signature, options_by_sha=options_by_sha,
                                          errors_by_sha=import_error_by_sha)
             self.recent_jobs.insert(0, job)
-            state = job.snapshot()
-            created_keys = tuple(state["templates"])
-            capacity_owned = False  # _start_worker now owns or releases it.
+            created_keys = tuple(job.snapshot()['templates'])
             self._start_worker(job, created_keys)
-            return {"job_id": job.job_id, "status": "queued"}
+            return {'job_id': job.job_id, 'status': 'queued'}
         except ApiError:
-            if capacity_owned:
-                with self._worker_lock:
-                    self._release_job_capacity_locked()
             if job is not None:
-                self._mark_job_failed(job, created_keys, "job_start_failed")
+                self._mark_job_failed(job, created_keys, 'job_start_failed')
             raise
         except Exception:
-            if capacity_owned:
-                with self._worker_lock:
-                    self._release_job_capacity_locked()
             if job is not None:
-                self._mark_job_failed(job, created_keys, "job_start_failed")
-                raise ApiError(409, "job_start_failed", "分析任务未能启动，请重试")
-            raise ApiError(409, "job_create_failed", "无法创建分析任务，请重试")
+                self._mark_job_failed(job, created_keys, 'job_start_failed')
+                raise ApiError(409, 'job_start_failed', '分析任务未能启动，请重试')
+            raise ApiError(409, 'job_create_failed', '无法创建分析任务，请重试')
 
     def _mark_job_failed(self, job, keys, code="processing_failed"):
         try:
@@ -1293,78 +1409,87 @@ class Application:
             pass
 
     def _start_worker(self, job, keys, prepare=None):
-        """Start a capacity-reserved worker behind a preparation gate.
+        """Publish a gated coordinator, then admit the job through global FIFO.
 
-        The caller owns one active-job slot.  A thread is proven startable
-        before rerun history is mutated; the worker cannot observe state until
-        preparation has completed while the lifecycle lock is still held.
+        Queued jobs consume no CPU child process. A preparation failure restores
+        the original attempt before either global dispatch or computation.
         """
-        gate = threading.Event()
+        admitted = threading.Event()
+        prepared = threading.Event()
         cancelled = threading.Event()
-        worker_owns_capacity = [True]
+        startup_aborted = threading.Event()
 
         def withdraw():
             if self._workers.get(job.job_id) is worker:
                 self._workers.pop(job.job_id, None)
                 self._worker_queues.pop(job.job_id, None)
                 self._worker_keys.pop(job.job_id, None)
-                if worker_owns_capacity[0]:
-                    worker_owns_capacity[0] = False
-                    self._release_job_capacity_locked()
+                self._worker_stops.pop(job.job_id, None)
+                self._worker_gates.pop(job.job_id, None)
+                if job.job_id in self._pending_jobs:
+                    self._pending_jobs.remove(job.job_id)
+                self._worker_slots.discard(job.job_id)
+                self._active_jobs = len(self._worker_slots)
+                self._dispatch_workers_locked()
 
         def run():
             try:
-                gate.wait()
+                prepared.wait()
+                if startup_aborted.is_set():
+                    return
+                admitted.wait()
                 while not cancelled.is_set():
                     with self._worker_lock:
                         queue = self._worker_queues[job.job_id]
                         if not queue:
-                            # Withdrawal and submission use the same lock: a
-                            # request either joins this worker or starts a new
-                            # one, never a queue that has already stopped.
                             withdraw()
                             return
                         batch = queue.popleft()
                     try:
-                        self._run_job(job, batch)
+                        with cancellation_scope(cancelled.is_set):
+                            check_cancelled()
+                            self._run_job(job, batch)
+                    except SearchCancelled:
+                        pass
                     except Exception:
                         self._mark_job_failed(job, batch)
                     finally:
                         with self._worker_lock:
-                            # A completed key can already be queued again while
-                            # later rows of the initial batch are computing.
-                            self._worker_keys[job.job_id] = {
-                                key for pending in self._worker_queues[job.job_id]
-                                for key in pending
-                            }
+                            pending = {key for batch_keys in self._worker_queues[job.job_id] for key in batch_keys}
+                            self._worker_keys[job.job_id].difference_update(set(batch) - pending)
                             self._refresh_job_progress(job)
             finally:
                 with self._worker_lock:
-                    withdraw()
-        worker = threading.Thread(target=run, name="tower-job-" + job.job_id[-8:], daemon=True)
+                    try:
+                        if cancelled.is_set() and not startup_aborted.is_set():
+                            self._interrupt_job(job)
+                    except Exception:
+                        logging.exception('无法保存停止状态；重启时将按中断任务恢复')
+                    finally:
+                        withdraw()
+        worker = threading.Thread(target=run, name='tower-job-' + job.job_id[-8:], daemon=True)
         with self._worker_lock:
+            if self._closed:
+                raise ApiError(503, 'server_stopping', '工具正在关闭，请重新打开后运行')
             if job.job_id in self._workers:
-                self._release_job_capacity_locked()
-                raise ApiError(409, "job_busy", "该任务正在运行")
+                raise ApiError(409, 'job_busy', '该任务正在运行')
             self._workers[job.job_id] = worker
             self._worker_queues[job.job_id] = deque((tuple(keys),))
             self._worker_keys[job.job_id] = set(keys)
+            self._worker_stops[job.job_id] = cancelled
+            self._worker_gates[job.job_id] = admitted
             try:
                 worker.start()
-            except Exception:
-                withdraw()
-                raise
-            try:
                 if prepare is not None:
                     prepare()
             except Exception:
-                # Cancel before opening the gate.  Capacity is released here,
-                # so a failed request has no hidden running reservation.
-                cancelled.set()
+                startup_aborted.set()
                 withdraw()
-                gate.set()
+                prepared.set()
                 raise
-            gate.set()
+            self._pending_jobs.append(job.job_id)
+            self._dispatch_workers_locked()
+            prepared.set()
 
     def _refresh_job_progress(self, job):
         """Summarize all rows, including work accepted during the current batch."""
@@ -1377,8 +1502,10 @@ class Application:
                 'completed_templates': sum(status not in active for status in statuses),
                 'total_templates': len(statuses),
             }
-            if any(status in active for status in statuses):
-                state['status'] = 'running'
+            if state.get('stop_requested') and not any(status in active for status in statuses):
+                state['status'] = 'interrupted'
+            elif any(status in active for status in statuses):
+                state['status'] = ('queued' if job.job_id in self._workers and job.job_id not in self._worker_slots else 'running')
             else:
                 failures = any(status in ('failed', 'interrupted') for status in statuses)
                 successes = any(status in ('verified', 'succeeded', 'no_op', 'exported') for status in statuses)
@@ -1390,10 +1517,14 @@ class Application:
         job.set_status("running")
         for key in keys:
             try:
+                check_cancelled()
                 row = job.snapshot()["templates"][key]
                 if row["status"] == "failed" and row.get("stage") == "import":
                     continue
-                self._run_template(job, key)
+                self.compute_backend.run_template(self, job, key,
+                    self._worker_stops.get(job.job_id, threading.Event()).is_set)
+            except SearchCancelled:
+                raise
             except Exception:
                 try:
                     job.update_template(key, status="failed", stage="processing",
@@ -1407,6 +1538,7 @@ class Application:
                     self._refresh_job_progress(job)
 
     def _run_template(self, job, key):
+        check_cancelled()
         row = job.snapshot()["templates"][key]
         options = dict(DEFAULT_OPTIONS)
         options.update(row.get("parameters") or {})
@@ -1457,6 +1589,7 @@ class Application:
         # Each fresh budget permits deeper branches; a finite final cap still
         # reports an incomplete search rather than global infeasibility.
         for state_limit,seconds in ((200000,8),(800000,20),(2000000,32)):
+            check_cancelled()
             if search_attempts:
                 job.update_template(key,status='generating',stage='placement_expanded')
                 job.add_log('正在扩大搜索范围，尝试其他合法摆法',key)
@@ -1482,6 +1615,7 @@ class Application:
             return
         plan = RewritePlan(distribution, placement, distribution_options, placement_options)
         output = rewrite_template(raw, plan, new_id)
+        check_cancelled()
         job.update_template(key, status="generated", stage="register_output")
         artifact = job.register_output(key, output, plan, new_id)
         if artifact is None:
@@ -1519,6 +1653,8 @@ class Application:
                 try:
                     summary['parameter_advice'] = verified_increase_parameter_advice(
                         raw, options['increase'], new_id)
+                except SearchCancelled:
+                    raise
                 except Exception:
                     summary['parameter_advice'] = {'operation': 'increase',
                         'status': 'unavailable', 'schemes': [], 'source_sha256': digest(raw)}
@@ -1684,6 +1820,8 @@ class Application:
         job.add_log("正在试算可用参数调整方案，并进行独立验收", key)
         try:
             advice = verified_parameter_advice(raw, distribution, placement, new_id)
+        except SearchCancelled:
+            raise
         except Exception:
             advice = {'status': 'unavailable', 'schemes': []}
         summary['parameter_advice'] = advice
@@ -1707,50 +1845,70 @@ class Application:
         return {name: record[name] for name in ("id", "template_key", "new_id", "filename",
                                                 "sha256", "size", "attempt_id") if name in record}
 
+    def template_thumbnail(self, job_id, key):
+        from .preview import thumbnail
+        job = self._job(job_id)
+        if type(key) is not str or not TEMPLATE_RE.fullmatch(key):
+            raise ApiError(404, 'template_not_found', '未找到可预览的模板')
+        state = job.snapshot()
+        row = state['templates'].get(key)
+        if row is None:
+            raise ApiError(404, 'template_not_found', '未找到可预览的模板')
+        try:
+            source = job.read_source(key, snapshot=state)
+            artifacts = row.get('output_artifacts') or []
+            output = job._read_artifact(artifacts[0], checked_state=state) if len(artifacts) == 1 else None
+            return {'source': thumbnail(source), 'output': thumbnail(output) if output is not None else None,
+                    'artifact_id': artifacts[0] if output is not None else None}
+        except (ValueError, OSError, KeyError, TypeError):
+            raise ApiError(409, 'preview_unavailable', '模板未能通过预览校验，请重新生成或导入')
+
     def template_preview(self, job_id, key):
         job = self._job(job_id)
         if type(key) is not str or not TEMPLATE_RE.fullmatch(key):
             raise ApiError(404, "template_not_found", "未找到可预览的模板")
-        with job.lock:
-            state = job.snapshot()
-            row = state['templates'].get(key)
-            if row is None:
-                raise ApiError(404, "template_not_found", "未找到可预览的模板")
-            try:
-                source = job.read_source(key)
-                artifacts = row.get('output_artifacts') or []
-                output = job.read_artifact(artifacts[0]) if len(artifacts)==1 else None
-                offset = 0
-                origins = None
-                translation = {'dx': 0, 'dy': 0}
-                plan=None
-                original_transform=(0,0,0)
-                if output is not None:
-                    from .storage import _unpack
-                    plan = _unpack(state['artifacts'][artifacts[0]]['plan'])
-                    from .manual_edit import source_indices, initial_plan,source_transform
-                    origins = source_indices(source,plan,state['artifacts'][artifacts[0]]['new_id'])
-                    original_transform=source_transform(plan)
-                    if type(plan) is TranslationPlan:
-                        translation.update(dx=plan.dx, dy=plan.dy)
-                        plan = plan.base_plan
-                    baseline = rewrite_template(source, plan, state['artifacts'][artifacts[0]]['new_id'])
-                    translation.update(translation_bounds(decode_template(baseline)))
-                    engine_plan=initial_plan(plan)
-                    if type(engine_plan) is OrdinaryAddPlan:
-                        offset = engine_plan.original_z_offset
-                    elif type(engine_plan) is RewritePlan:
-                        offset = getattr(engine_plan.placement, 'original_z_offset', 0)
-                data = comparison(source, output, original_z_offset=offset,
-                                  original_xy_offset=original_transform[1:],original_quarter_turns=original_transform[0],output_origins=origins)
-                _add_geometry_warnings(data,source,output,plan)
-            except (ValueError, OSError, KeyError, TypeError):
-                raise ApiError(409, "preview_unavailable", "模板未能通过预览校验，请重新生成或导入")
-            data.update(job_id=job_id, template_key=key, revision=state['revision'])
-            data.update(translation=translation, transform=dict(quarter_turns=original_transform[0],dx=original_transform[1],dy=original_transform[2]),
-                        artifact_id=artifacts[0] if len(artifacts) == 1 else None)
-            data['can_undo'] = len(artifacts) == 1 and job.can_undo(artifacts[0])
-            return data
+        initial = job.snapshot()['templates'].get(key)
+        if initial and initial['status'] == 'no_op' and not initial.get('output_artifacts'):
+            return self.manual_recovery(job_id, key, {})
+        state = job.snapshot()
+        row = state['templates'].get(key)
+        if row is None:
+            raise ApiError(404, "template_not_found", "未找到可预览的模板")
+        try:
+            source = job.read_source(key, snapshot=state)
+            artifacts = row.get('output_artifacts') or []
+            output = job.read_artifact(artifacts[0]) if len(artifacts)==1 else None
+            offset = 0
+            origins = None
+            translation = {'dx': 0, 'dy': 0}
+            plan=None
+            original_transform=(0,0,0)
+            if output is not None:
+                from .storage import _unpack
+                plan = _unpack(state['artifacts'][artifacts[0]]['plan'])
+                from .manual_edit import source_indices, initial_plan,source_transform
+                origins = source_indices(source,plan,state['artifacts'][artifacts[0]]['new_id'])
+                original_transform=source_transform(plan)
+                if type(plan) is TranslationPlan:
+                    translation.update(dx=plan.dx, dy=plan.dy)
+                    plan = plan.base_plan
+                baseline = rewrite_template(source, plan, state['artifacts'][artifacts[0]]['new_id'])
+                translation.update(translation_bounds(decode_template(baseline)))
+                engine_plan=initial_plan(plan)
+                if type(engine_plan) is OrdinaryAddPlan:
+                    offset = engine_plan.original_z_offset
+                elif type(engine_plan) is RewritePlan:
+                    offset = getattr(engine_plan.placement, 'original_z_offset', 0)
+            data = comparison(source, output, original_z_offset=offset,
+                              original_xy_offset=original_transform[1:],original_quarter_turns=original_transform[0],output_origins=origins)
+            _add_geometry_warnings(data,source,output,plan)
+        except (ValueError, OSError, KeyError, TypeError):
+            raise ApiError(409, "preview_unavailable", "模板未能通过预览校验，请重新生成或导入")
+        data.update(job_id=job_id, template_key=key, revision=state['revision'])
+        data.update(translation=translation, transform=dict(quarter_turns=original_transform[0],dx=original_transform[1],dy=original_transform[2]),
+                    artifact_id=artifacts[0] if len(artifacts) == 1 else None)
+        data['can_undo'] = len(artifacts) == 1 and job.can_undo(artifacts[0])
+        return data
 
     def undo_template(self, job_id, key, payload):
         """Reissue one independently verified predecessor, consuming one undo step."""
@@ -1816,14 +1974,14 @@ class Application:
             changed=bool(facts['dx'] or facts['dy'])
             if changed:
                 result=self.translate_template(job_id,key,{'artifact_id':payload['artifact_id'],
-                    'dx':facts['absolute_dx'],'dy':facts['absolute_dy']})
+                    'dx':facts['absolute_dx'],'dy':facts['absolute_dy']}, _centering=True)
             else:
                 result=self.template_preview(job_id,key)
                 result['artifact']=self._public_artifact(record)
             result.update(centered=changed,skipped=not changed,centering=facts)
             return result
 
-    def translate_template(self, job_id, key, payload):
+    def translate_template(self, job_id, key, payload, *, _centering=False):
         _strict_object(payload, ('artifact_id', 'dx', 'dy'), ('artifact_id', 'dx', 'dy'))
         if any(type(payload[name]) is not int or not -32 <= payload[name] <= 32 for name in ('dx', 'dy')):
             raise ApiError(400, 'invalid_translation', '整体平移量需为-32到32之间的整数')
@@ -1862,7 +2020,11 @@ class Application:
                 job._save(before)
                 raise ApiError(409, 'translation_verification_failed', '平移结果未通过独立验收')
             summary = deepcopy(row.get('plan_summary') or {})
+            flags = self._edit_flags(summary)
+            changed = (getattr(plan, 'dx', 0), getattr(plan, 'dy', 0)) != (translated.dx, translated.dy)
             summary.update(adjusted=True,translation={'dx': translated.dx, 'dy': translated.dy},
+                           edited=flags['edited'] or (changed and not _centering),
+                           centered=flags['centered'] or (_centering and changed),
                            output_sha256=artifact['sha256'], new_id=record['new_id'])
             job.update_template(key, plan_summary=summary)
             preview = self.template_preview(job_id, key)
@@ -1879,7 +2041,7 @@ class Application:
 
     def manual_recovery(self, job_id, key, payload):
         """Preview a source-bound removal seed, or commit its verified manual draft."""
-        from .manual_edit import TowerRemovalPlan, revise_manual, source_indices
+        from .manual_edit import TowerRemovalPlan, SourceClonePlan, revise_manual, source_indices
         from .verification import verify_output
         _strict_object(payload,('recovery_token','deleted_indices','additions','translation','transform'))
         committing=bool(payload)
@@ -1909,17 +2071,19 @@ class Application:
             artifacts = row.get('output_artifacts') or []
             existing = (row.get('status') in ('verified', 'succeeded', 'exported') and len(artifacts) == 1)
             failed = row.get('status') in ('failed', 'interrupted') and not artifacts
-            if mode != 'reduce' or not (existing or failed):
+            source_edit = row.get('status') == 'no_op' and not artifacts
+            if not source_edit and (mode != 'reduce' or not (existing or failed)):
                 raise ApiError(409,'recovery_unavailable','当前减塔模板尚不能移除全部塔')
             previous_artifact = artifacts[0] if existing else None
             try:
                 source=job.read_source(key);document=decode_template(source)
-                if not document.stacks: raise ValueError('源模板没有可删除的塔')
+                if not document.stacks and not source_edit: raise ValueError('源模板没有可删除的塔')
                 naming=dict(options)
                 if (row.get('naming') or {}).get('new_id'):
                     naming['new_id']=row['naming']['new_id']
                 new_id=_allocated_template_name(job,key,naming,document.template_id,reserve=False)
-                seed=TowerRemovalPlan(digest(source)); output=rewrite_template(source,seed,new_id)
+                seed=(SourceClonePlan if source_edit else TowerRemovalPlan)(digest(source))
+                output=rewrite_template(source,seed,new_id)
                 evidence=[job_id,key,digest(source),row.get('attempt_id',0),new_id,row.get('parameters'),
                           row.get('options'),previous_artifact]
                 token=digest(json.dumps(evidence,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode())
@@ -1927,6 +2091,7 @@ class Application:
                     data=comparison(source,output,output_origins=source_indices(source,seed,new_id))
                     _add_geometry_warnings(data,source,output,seed)
                     data.update(job_id=job_id,template_key=key,revision=before['revision'],manual_recovery=True,
+                                source_edit=source_edit,
                                 recovery_token=token,recovery_base_artifact_id=previous_artifact,artifact_id=None,
                                 translation={'dx':0,'dy':0,**translation_bounds(decode_template(output))})
                     return data
@@ -1954,20 +2119,23 @@ class Application:
             original_layers={t.z for t in document.tiles if t.index in seed_origins}
             added_layers=len({t.z for t in result.tiles}-original_layers)
             removed_tower_tiles=len(document.tiles)-len(seed_origins)
-            summary.update(status='verified',operation='reduce',manual_recovery=True,adjusted=True,
+            summary.update(status='verified',operation=mode if source_edit else 'reduce',manual_recovery=True,adjusted=True,
+                edited=bool(removed_tower_tiles or deleted or additions or translation['dx'] or translation['dy'] or quarter_turns),
+                centered=False,source_edit=source_edit,
                 manual_edit={'added':len(plan.additions),'deleted':removed_tower_tiles+len(plan.deleted_indices),
                              'removed_tower_tiles':removed_tower_tiles,'deleted_ordinary_tiles':len(plan.deleted_indices)},
                 removed_tile_counts=removed_counts,added_tile_counts=added_counts,
                 move_count=0,moved_count=0,move_type=None,destinations=[],added_layers=added_layers,
-                retained_counts=[0]*len(document.stacks),original_z_offset=0,
+                retained_counts=([stack.count for stack in inspection.stacks] if source_edit else [0]*len(document.stacks)),original_z_offset=0,
                 original_total=len(document.tiles),final_total=len(result.tiles),
                 result_tile_counts={'A':inspection.a_count,'B':inspection.b_count},
                 tile_count_changes={'A':inspection.a_count-sum(t.tile_id==-10 for t in document.tiles),
                                     'B':inspection.b_count-sum(t.tile_id==-11 for t in document.tiles)},
-                final_counts=[inspection.a_count,inspection.b_count],final_ratio=0,
-                result_tower_tile_count=0,final_tower_tiles=0,result_tower_ratio=0,
+                final_counts=[inspection.a_count,inspection.b_count],final_ratio=inspection.tower_ratio,
+                result_tower_tile_count=inspection.tower_tile_count,final_tower_tiles=inspection.tower_tile_count,
+                result_tower_ratio=inspection.tower_ratio,
                 source_sha256=digest(source),output_sha256=artifact['sha256'],new_id=new_id)
-            summary['audit']['tower_count_after']=0
+            summary['audit']['tower_count_after']=len(inspection.stacks)
             job.update_template(key,plan_summary=summary)
             self._refresh_job_progress(job)
             data=self.template_preview(job_id,key);data['artifact']=self._public_artifact(artifact)
@@ -2012,7 +2180,10 @@ class Application:
                 raise ApiError(409,'edit_save_failed','保存未完成，原验收产物保持不变')
             original=decode_template(source);result=decode_template(output);inspection=inspect_template(result)
             summary=deepcopy(row.get('plan_summary') or {})
+            flags=self._edit_flags(summary)
             summary.update(adjusted=True,manual_edit={'added':len(plan.additions),'deleted':len(plan.deleted_indices)},
+                edited=flags['edited'] or bool(deleted or additions or translation['dx'] or translation['dy'] or quarter_turns),
+                centered=flags['centered'],
                 original_total=len(original.tiles),final_total=len(result.tiles),
                 result_tile_counts={'A':inspection.a_count,'B':inspection.b_count},
                 tile_count_changes={'A':inspection.a_count-sum(t.tile_id==-10 for t in original.tiles),
@@ -2041,11 +2212,35 @@ class Application:
             preview['artifact']=self._public_artifact(artifact)
             return preview
 
+    @staticmethod
+    def _edit_flags(summary, packed_plan=None):
+        manual=summary.get('manual_edit') or {}
+        legacy_manual = bool(manual.get('added') or manual.get('deleted'))
+        # Old whole-template translations have no provenance: batch centering
+        # and individual moves used exactly the same summary and plan. Only
+        # an actual manual draft/rotation proves a historical individual edit.
+        if 'edited' not in summary and packed_plan:
+            from .storage import _unpack
+            from .manual_edit import ManualEditPlan
+            try:
+                plan=_unpack(packed_plan)
+                for _ in range(17):
+                    if type(plan) is ManualEditPlan:
+                        legacy_manual |= bool(plan.deleted_indices or plan.additions
+                            or plan.quarter_turns or any(plan.translation))
+                    if type(plan) not in (ManualEditPlan,TranslationPlan):
+                        break
+                    plan=plan.base_plan
+            except (ValueError,TypeError,KeyError):
+                pass
+        return {'edited': bool(summary.get('edited', legacy_manual)),
+                'centered': bool(summary.get('centered', False))}
+
     def job_payload(self, job_id):
         job = self._job(job_id)
         try:
             state = job.snapshot()
-            artifacts = [self._public_artifact(row) for row in job.artifact_records()]
+            artifacts = [self._public_artifact(row) for row in job.artifact_records(snapshot=state)]
         except Exception:
             raise ApiError(409, "job_state_invalid", "任务状态已损坏，无法继续")
         artifact_by_id = {row["id"]: row for row in artifacts}
@@ -2055,12 +2250,14 @@ class Application:
                 "key", "source_template_id", "original_names", "status", "stage", "parameters",
                 "options", "naming", "progress", "plan_summary", "interrupted_stage",
                 "attempt_id") if name in row}
-            public["error"] = _public_failure(row.get("error"), row.get('plan_summary'))
+            public["error"] = _public_failure(row.get("error"), row.get('plan_summary'), parameters=row.get('parameters'))
             public["current_attempt_id"] = row.get("attempt_id", 0)
             public["verification"] = _verification_summary(row.get("verification"))
             from .verification import source_geometry_warnings
+            raw = None
             try:
-                public['source_geometry_warnings']=source_geometry_warnings(job.read_source(key))
+                raw = job.read_source(key, snapshot=state)
+                public['source_geometry_warnings']=source_geometry_warnings(raw)
             except (ValueError,TypeError,OSError):
                 public['source_geometry_warnings']=[]
             public['output_geometry_warnings']=public['verification']['facts'].get('source_geometry_warnings',[])
@@ -2072,9 +2269,24 @@ class Application:
             public["artifacts"] = [artifact_by_id[item] for item in row.get("output_artifacts", ())
                                    if item in artifact_by_id]
             summary = row.get("plan_summary") if type(row.get("plan_summary")) is dict else {}
+            current_record=state['artifacts'].get(next(iter(row.get('output_artifacts') or ()), None), {})
+            public.update(self._edit_flags(summary, current_record.get('plan')))
+            facts = self._source_facts.get(row.get('source_sha256'))
+            if facts is None and raw is not None:
+                try:
+                    facts=_inspection_summary(inspect_template(decode_template(raw)))
+                    if len(self._source_facts) >= 256:
+                        self._source_facts.pop(next(iter(self._source_facts)), None)
+                    self._source_facts[row['source_sha256']]=facts
+                except (ValueError,TypeError,OSError):
+                    facts=None
+            if facts is not None:
+                public.update(source_inspection=deepcopy(facts), source_total_tiles=facts['total_tiles'],
+                    source_a_count=facts['a_count'], source_b_count=facts['b_count'],
+                    source_tower_count=facts['tower_count'], source_non_tower_layers=len(facts['non_tower_layers']))
             if summary.get('operation') == 'ordinary_add' and 'original_total' not in summary:
                 try:
-                    original=inspect_template(decode_template(job.read_source(key)))
+                    original=inspect_template(decode_template(raw))
                     summary={**summary,'original_total':original.total_tiles,
                         'original_counts':[original.a_count,original.b_count],
                         'original_tower_tiles':original.tower_tile_count}
@@ -2094,7 +2306,7 @@ class Application:
                     counts = self._source_non_tower_counts.get(source_sha)
                 if counts is None:
                     try:
-                        source_inspection = inspect_template(decode_template(job.read_source(key)))
+                        source_inspection = inspect_template(decode_template(raw))
                         counts = (source_inspection.non_tower_a_count, source_inspection.non_tower_b_count)
                         with self._resource_lock:
                             if len(self._source_non_tower_counts) >= 256:
@@ -2143,8 +2355,12 @@ class Application:
                                        for row in state["templates"].values()),
             "total_templates": len(state["templates"]),
         }
+        with self._worker_lock:
+            execution = self._execution_payload_locked(job_id)
         return {"protocol": PROTOCOL_VERSION, "job_id": job_id, "status": state["status"],
-                "revision": state["revision"], "progress": progress,
+                "execution": execution,
+                "stop_requested": bool(state.get('stop_requested') or self._worker_stops.get(job_id, threading.Event()).is_set()),
+                "revision": state["revision"], "progress": progress, "parameters": _plain(state.get("parameters", {})),
                 "logs": list(state.get("logs", ()))[-200:], "templates": templates,
                 "artifacts": artifacts}
 
@@ -2158,6 +2374,8 @@ class Application:
         job = self._job(job_id)
         try:
             with self._worker_lock:
+                if self._worker_stops.get(job_id) is not None and self._worker_stops[job_id].is_set():
+                    raise ApiError(409, 'job_stopping', '任务正在停止，请稍后重新运行')
                 if key in self._worker_keys.get(job_id, ()):
                     raise ApiError(409, "template_busy", "该模板正在运行或等待运行")
                 if key not in job.snapshot()["templates"]:
@@ -2174,6 +2392,10 @@ class Application:
                     with job.lock:
                         before = job.snapshot()
                         try:
+                            if before.get('stop_requested'):
+                                resumed = deepcopy(before)
+                                resumed['stop_requested'] = False
+                                job._save(resumed)
                             if options['mode'] in ('increase', 'ordinary_add') or inspect_template(source_doc).needs_optimization:
                                 options['new_id'] = _allocated_template_name(job, key, options, source_doc.template_id)
                             job.start_attempt(key, parameters=options, naming={'new_id':options['new_id']} if 'new_id' in options else {})
@@ -2192,7 +2414,6 @@ class Application:
                     self._worker_queues[job_id].append((key,))
                     self._worker_keys[job_id].add(key)
                 else:
-                    self._reserve_job_capacity_locked()
                     self._start_worker(job, (key,), prepare=prepare)
                 attempt_id = job.snapshot()['templates'][key]['attempt_id']
         except ApiError:
@@ -2213,7 +2434,8 @@ class Application:
                 "increase_naming_rule": settings.increase_naming_rule,
                 "default_sync_targets": settings.default_sync_targets,
                 "config_root": settings.config_root,
-                "sync_ready": settings.sync_ready}
+                "sync_ready": settings.sync_ready,
+                "generation_concurrency": settings.generation_concurrency}
 
     def get_settings(self):
         settings = load_settings(self.settings_path)
@@ -2233,7 +2455,7 @@ class Application:
 
     def update_settings(self, payload):
         allowed = {"tile_root", "template_root", "tile_confirmed", "template_confirmed",
-                   "export_root", "naming_rule", "increase_naming_rule", "default_sync_targets", "config_root", "recover"}
+                   "export_root", "naming_rule", "increase_naming_rule", "default_sync_targets", "config_root", "generation_concurrency", "recover"}
         _strict_object(payload, allowed)
         current = load_settings(self.settings_path)
         recover = payload.get("recover", False)
@@ -2242,6 +2464,9 @@ class Application:
         if current.load_error and not recover:
             raise ApiError(409, "settings_recovery_required", "设置文件损坏，需明确选择恢复")
         settings = LocalSettings() if recover else current
+        if 'generation_concurrency' in payload:
+            self._effective_concurrency(payload['generation_concurrency'])
+            settings.generation_concurrency = payload['generation_concurrency']
         if 'default_sync_targets' in payload:
             targets = payload['default_sync_targets']
             if (type(targets) is not list or any(type(t) is not str or t not in ('tile', 'template') for t in targets)
@@ -2275,6 +2500,9 @@ class Application:
             save_settings(settings, self.settings_path)
         except Exception:
             raise ApiError(400, "invalid_settings", "无法保存本机设置")
+        with self._worker_lock:
+            self.generation_concurrency = settings.generation_concurrency
+            self._dispatch_workers_locked()
         return self.get_settings()
 
     # ----- artifacts and ZIP -----

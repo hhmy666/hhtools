@@ -15,7 +15,7 @@ from random import Random
 
 from app import player_model
 from config_paths import require_config
-from fit_replay_behavior import STEP
+from fit_replay_behavior import STEP, normalize_replay
 from mature_cohorts import mature_level_range
 from fuuu import enrich
 from scenario_inputs import Entry, Parameters
@@ -127,7 +127,7 @@ def reconstruct_replay(initial, luck, replay, bag, surface, *, observe=None, bef
     steps = []
     elapsed = 0
     status = "complete"
-    for raw in replay.split("|"):
+    for raw in normalize_replay(replay).split("|"):
         match = STEP.fullmatch(raw)
         if match is None:
             status = "invalid_action"
@@ -254,7 +254,7 @@ def verify_prefix(state, luck, replay, bag, surface, *, capture=True, observe=No
     def finish(status):
         return ReplayCheck(status, verified, tuple(checkpoints.values()))
 
-    actions = replay.split("|")
+    actions = normalize_replay(replay).split("|")
     mark("start")
     for action_index, action in enumerate(actions):
         match = STEP.fullmatch(action)
@@ -321,7 +321,8 @@ def replay_cases(paths, repository, config, audit, *, levels=(1, 10000), client_
                     level = int(row["level_index"])
                     if not levels[0] <= level <= levels[1]:
                         continue
-                    template, level_id, replay = (row[key] for key in ("level_template_id", "level_id", "replay_info"))
+                    template, level_id = row["level_template_id"], row["level_id"]
+                    replay = normalize_replay(row["replay_info"])
                     duplicate = int(row["level_dup_para_id"])
                     params = Parameters(*map(int, row["level_dup_para"].split("|")))
                 except (KeyError, ValueError, TypeError):
@@ -363,6 +364,7 @@ def replay_cases(paths, repository, config, audit, *, levels=(1, 10000), client_
                 state.a_kinds = params.a_kinds
                 luck = (OldLuck(LegacyRandom(1611232022 + params.seed), *factors, params.luck, dda, switch, hidden)
                         if towers and switch else None)
+                row["replay_info"] = replay
                 yield row, state, luck
 
 

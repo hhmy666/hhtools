@@ -88,6 +88,8 @@ function testMixedResultRenderingUsesRealIdsAndKeepsImportFailureAction() {
   const context = {VM: vm, byId, setStatusPill: () => {}, statusLabel: value => value, statusTone: () => "neutral", icon: () => "", escapeHTML: value => String(value), asObject: value => value && typeof value === "object" ? value : {}, asText: (value, fallback = "") => typeof value === "string" && value ? value : fallback, asNumber: (value, fallback = 0) => Number.isFinite(Number(value)) ? Number(value) : fallback};
   context.TERMINAL_TEMPLATE_STATES = new Set(["verified", "failed", "no_op", "interrupted"]);
   sandbox.runInNewContext(code, context);
+  context.state = {pinnedResults:{}};
+  context.reconcileResultRows = (_job, rows) => { byId("result-table-body").innerHTML=rows.map(row=>row.markup).join(""); };
   context.renderJobResults(job);
   assert.match(byId("result-table-body").innerHTML, /lessThr0029/);
   assert.match(byId("result-table-body").innerHTML, /查看 missing_template_test 的生成与验收明细/);
