@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>批量造关工具 · Tile Family</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23542951'/%3E%3Crect x='7' y='11' width='13' height='15' rx='3' fill='%23c9b5c5'/%3E%3Crect x='12' y='7' width='13' height='15' rx='3' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./board.css">
+  <link rel="stylesheet" href="./help.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#workspace">跳到工作区</a>
+  <header class="topbar">
+    <button class="brand" data-nav="home"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>批量造关工具</button>
+    <div class="top-actions"><span class="local-status" id="connection"><i></i>正在连接</span><button class="plain" id="reset-task" data-action="reset" aria-label="重新创建任务" hidden>↻ <span class="reset-long">重新创建任务</span><span class="reset-short">重建</span></button><button class="plain" data-action="help"><span data-icon="book"></span>使用说明</button></div>
+  </header>
+  <aside class="sidebar">
+    <nav aria-label="主要功能">
+      <button data-mode="A"><span data-icon="move"></span><span>局部搬牌</span></button>
+      <button data-mode="B"><span data-icon="layers"></span><span>重排各层与塔</span></button>
+      <button data-mode="C"><span data-icon="plus"></span><span>从零构造</span></button>
+      <button data-mode="D"><span data-icon="crop"></span><span>Tile 放大模板修改</span></button>
+      <button data-nav="jobs"><span data-icon="queue"></span><span>任务队列</span><small id="active-count" hidden></small></button>
+    </nav>
+    <button class="settings-nav" data-nav="settings"><span data-icon="settings"></span><span>设置</span></button>
+  </aside>
+  <aside id="version-notice" class="service-notice" role="status" hidden>当前后台仍在使用旧版本。请关闭启动器窗口，重新运行「启动批量造关工具.command」，再刷新本页。</aside>
+  <main class="workspace" id="workspace" tabindex="-1"></main>
+  <dialog id="board-dialog" aria-label="棋盘详情"><div id="board-host"></div></dialog>
+  <div id="feedback" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

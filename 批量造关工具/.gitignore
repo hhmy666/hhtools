@@ -1,0 +1,5 @@
+/tests/fixtures/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.server.lock
