@@ -126,12 +126,13 @@ class CropRecordTests(unittest.TestCase):
         self.assertEqual(batch_store.crop_errors(board), [])
 
     def test_translate_full_board_when_turning_would_require_cutting(self):
-        # At 11 layers the rotated tower now fits exactly. At 14 it needs translation.
-        self.check_full_board(11, 180)
-        self.check_full_board(14, 0)
+        # The 11-layer towers now turn in place. Fill the space at left
+        # in the taller fixture so a whole-board shift is still required.
+        self.check_full_board(11, [])
+        self.check_full_board(14, [(3,7),(3,9),(5,9)])
 
-    def check_full_board(self, height, rotation):
-        anchors = [(7,13), (11,15), (5,11), (13,15), (5,7), (9,15), (7,11)]
+    def check_full_board(self, height, extra):
+        anchors = [(7,13), (11,15), (5,11), (13,15), (5,7), (9,15), (7,11)] + extra
         towers = [(5,15,height,2), (11,13,3,0), (7,9,height,0)]
         raw = (message(2, b'shift') + b''.join(tile(x,y,0,1001) for x,y in anchors)
                + tile(7,13,1,1001)
@@ -140,8 +141,10 @@ class CropRecordTests(unittest.TestCase):
         board, _, metric = batch_store.produce('D', raw, {}, 2, 'translated')
         self.assertEqual(metric['crop']['removed'], 0)
         self.assertEqual(metric['deliveryErrors'], [])
-        self.assertEqual(metric['crop']['rotation'], rotation)
-        if rotation:
+        self.assertEqual(metric['crop']['rotation'], 0)
+        if not extra:
+            self.assertEqual(metric['crop']['rotationScope'], 'towerDirections')
+            self.assertEqual(metric['crop']['towerRotation'], 90)
             self.assertEqual(len(board['tiles']), len(decode(raw)['tiles']))
             return
         self.assertEqual(metric['crop']['boardShift'], [0, -3])

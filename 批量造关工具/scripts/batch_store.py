@@ -612,9 +612,9 @@ class Store:
             if self.db.execute('PRAGMA user_version').fetchone()[0] == 1:
                 self.recover_crop_center_actions()
                 self.db.execute('PRAGMA user_version=2')
-            if self.db.execute('PRAGMA user_version').fetchone()[0] in (2,3,4,5):
+            if self.db.execute('PRAGMA user_version').fetchone()[0] in (2,3,4,5,6):
                 self.refresh_crop_sizes()
-                self.db.execute('PRAGMA user_version=6')
+                self.db.execute('PRAGMA user_version=7')
             previous_output = json.loads(self.db.execute("SELECT value FROM settings WHERE key='output'").fetchone()[0])
             if isinstance(previous_output,str):
                 # Before portable preferences, both automatic and custom paths were strings.
@@ -1477,7 +1477,7 @@ class Store:
             max_source,max_candidate = self.db.execute('SELECT (SELECT coalesce(max(rowid),0) FROM sources),'
                 '(SELECT coalesce(max(rowid),0) FROM candidates)').fetchone()
             presets = [dict(row) for row in self.db.execute('SELECT id,name,mode FROM presets ORDER BY rowid DESC')]
-            return {'apiVersion':39,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
+            return {'apiVersion':40,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
                     'jobs':list(jobs.values()), 'sources':sources, 'settings':settings,
                     'historyCount':history_count, 'schedulerError':self.scheduler_error}
 

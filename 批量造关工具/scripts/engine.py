@@ -1,7 +1,7 @@
 """Geometry and seeded search on the editor's half-tile anchor grid."""
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from functools import lru_cache
+from functools import lru_cache, partial
 from hashlib import sha256
 from itertools import product
 import math
@@ -221,6 +221,19 @@ def _rect(x, y, h=1, d=0, client=True):
     ex, ey = x + vx * (h - 1) * shift, y + vy * (h - 1) * shift
     return (min(x, ex), min(y, ey) + 1 - height * (1 - pivot),
             max(x, ex) + 2, max(y, ey) + 1 + height * pivot)
+
+
+CROP_SCALE = 5
+
+
+def crop_rect(x, y, h=1, d=0):
+    """Mode D uses only the drawn 2×2 faces, offset by one fifth per layer."""
+    vx, vy = VECTORS[d]
+    ex, ey = x + vx*(h-1)/CROP_SCALE, y + vy*(h-1)/CROP_SCALE
+    return min(x,ex), min(y,ey), max(x,ex)+2, max(y,ey)+2
+
+
+_SPRITE_RECTS = (_rect, partial(_rect, client=False))
 
 
 def _hits(a, b):
@@ -666,7 +679,7 @@ def _editor_structure_warnings(board, crop_projection=False, *, issue_points=Non
     directions = {_xy(t): t['direction'] for t in board['towers']}
     for tile in board['tiles']:
         anchors[_xy(tile)].append(tile['z'])
-    scale, step = (5, 1) if crop_projection else (85, 16)
+    scale, step = (CROP_SCALE, 1) if crop_projection else (85, 16)
     side = 2 * scale
     faces = []
     # Buckets index the half-grid cells touched by each face. Integer edges
@@ -770,15 +783,15 @@ def validate(board,source=None,lineage=None,*,check_groups=True,check_tower_dept
     for i,(x,y,count,d) in enumerate(towers):
         if d not in range(4) or count<1 or sorted(z for xx,yy,z in points if (xx,yy)==(x,y))!=list(range(count)):
             return errors+[f'塔 ({x},{y}) 方向无效或层不连续']
-        for client in (True,False):
-            rect = _rect(x,y,count,d,client)
+        for bounds in ((crop_rect,) if crop_projection else _SPRITE_RECTS):
+            rect = bounds(x,y,count,d)
             if not _inside(rect,w,h):
                 errors.append(f'塔 ({x},{y}) 展开越界')
                 break
-            if any(_hits(rect,_rect(xx,yy,client=client)) for xx,yy in all_xy):
+            if any(_hits(rect,bounds(xx,yy)) for xx,yy in all_xy):
                 errors.append(f'塔 ({x},{y}) 展开与普通牌相交')
                 break
-            if any(_hits(rect,_rect(*t,client)) for t in towers[:i]):
+            if any(_hits(rect,bounds(*t)) for t in towers[:i]):
                 errors.append(f'塔 ({x},{y}) 展开与其他塔相交')
                 break
     if not _normal_symmetries(normal):

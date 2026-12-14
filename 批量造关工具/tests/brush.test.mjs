@@ -117,3 +117,17 @@ test('非 D 模式按原始层号检查不连续塔的实际展示碰撞',()=>{
   assert.throws(()=>brushTransform(b,select(2),{dx:-1,dy:0},'B'),/展开.*相交/);
   assert.doesNotThrow(()=>brushTransform(b,select(2),{dx:-1,dy:0},'D'));
 });
+
+test('放大模式双塔与普通牌留缝、贴边都允许，重叠 0.2 格则拒绝',()=>{
+  for(const height of [5,6,7]){
+    const b=board([tile(8,11,0,0)],[]);
+    for(const x of [7,9]){
+      b.towers.push({x,y:15,direction:0});
+      for(let z=0;z<height;z++)b.tiles.push(tile(x,15,z,b.tiles.length));
+    }
+    const move=mode=>brushTransform(b,select(0),{dx:0,dy:1},mode);
+    if(height===7)assert.throws(()=>move('D'),/相交/);
+    else assert.doesNotThrow(()=>move('D'));
+    assert.throws(()=>move('B'),/相交/);
+  }
+});

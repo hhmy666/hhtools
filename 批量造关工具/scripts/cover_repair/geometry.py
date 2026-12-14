@@ -1,24 +1,30 @@
 """Projected tile geometry for low-disturbance repair.
 
-Use integer units of 1/85 cell for the 16/85 tower shift. Edge contact
-does not block a full cover. Crop delivery checks its own display geometry.
+Use integer fifths for Mode D. Edge contact does not block a full cover.
 """
 from collections import defaultdict
 
+from engine import CROP_SCALE, VECTORS
+
 
 def _geometry(analysis):
-    vectors = ((0, -1), (-1, 0), (0, 1), (1, 0))
+    levels = defaultdict(list)
+    for tile in analysis["tiles"]:
+        if tile["tower_index"] is not None:
+            levels[tile["tower_index"]].append(tile["z"])
+    depths = {(tower, z): i for tower, zs in levels.items() for i, z in enumerate(sorted(zs))}
     result = []
     for tile in analysis["tiles"]:
         tower = tile["tower_index"]
-        vx, vy = vectors[analysis["towers"][tower]["direction"]] if tower is not None else (0, 0)
-        result.append((tile, tile["x"] * 85 + vx * 16 * tile["z"],
-                       tile["y"] * 85 + vy * 16 * tile["z"]))
+        vx, vy = VECTORS[analysis["towers"][tower]["direction"]] if tower is not None else (0, 0)
+        depth = depths.get((tower, tile["z"]), 0)
+        result.append((tile, tile["x"] * CROP_SCALE + vx * depth,
+                       tile["y"] * CROP_SCALE + vy * depth))
     return result
 
 
 def _overlaps(left, right):
-    return abs(left[1] - right[1]) < 170 and abs(left[2] - right[2]) < 170
+    return abs(left[1] - right[1]) < 2*CROP_SCALE and abs(left[2] - right[2]) < 2*CROP_SCALE
 
 
 def _location(tile):
@@ -42,10 +48,10 @@ def _new_unsupported(geometry, original):
 
 
 def _covered(item, higher):
-    """Exact rectangle-union coverage, retaining integer 16/85 tower projection."""
-    left, right, bottom, top = item[1] - 85, item[1] + 85, item[2] - 85, item[2] + 85
-    rectangles = [(max(left, other[1] - 85), min(right, other[1] + 85),
-                   max(bottom, other[2] - 85), min(top, other[2] + 85))
+    """Exact rectangle-union coverage, using projected crop faces."""
+    left, right, bottom, top = item[1] - CROP_SCALE, item[1] + CROP_SCALE, item[2] - CROP_SCALE, item[2] + CROP_SCALE
+    rectangles = [(max(left, other[1] - CROP_SCALE), min(right, other[1] + CROP_SCALE),
+                   max(bottom, other[2] - CROP_SCALE), min(top, other[2] + CROP_SCALE))
                   for other in higher if _overlaps(item, other)]
     if not rectangles:
         return False
@@ -63,10 +69,10 @@ def _covered(item, higher):
 
 
 def _visible_signature(item, geometry):
-    """Canonical exact visible regions of one face, in projected 1/85 units."""
-    left, right, bottom, top = item[1] - 85, item[1] + 85, item[2] - 85, item[2] + 85
-    rectangles = [(max(left, other[1] - 85), min(right, other[1] + 85),
-                   max(bottom, other[2] - 85), min(top, other[2] + 85))
+    """Canonical exact visible regions of one face, in projected fifths."""
+    left, right, bottom, top = item[1] - CROP_SCALE, item[1] + CROP_SCALE, item[2] - CROP_SCALE, item[2] + CROP_SCALE
+    rectangles = [(max(left, other[1] - CROP_SCALE), min(right, other[1] + CROP_SCALE),
+                   max(bottom, other[2] - CROP_SCALE), min(top, other[2] + CROP_SCALE))
                   for other in geometry if other[0]["z"] > item[0]["z"] and _overlaps(item, other)]
     edges = sorted({left, right} | {x for rect in rectangles for x in rect[:2]})
     result = []

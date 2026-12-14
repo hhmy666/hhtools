@@ -189,19 +189,20 @@ function towerMembers(board){
   }
   return members;
 }
-const faceGeometries=[[1/5,2,.5],[1/5,2*1.8/1.48,.5],[16/85,2*203.81146/181.77777,.554]];
+const cropFaces=[[1/5,2,.5]];
+const faceGeometries=[...cropFaces,[1/5,2*1.8/1.48,.5],[16/85,2*203.81146/181.77777,.554]];
 function facePoint(tile,direction,depth,step){
   const shift=depth*step;
   return {x:tile.x+(direction===3?shift:direction===1?-shift:0),
           y:tile.y+(direction===2?shift:direction===0?-shift:0)};
 }
-export function newTower(board,point,direction,brush){
+export function newTower(board,point,direction,brush,mode){
   if(![0,1,2,3].includes(direction)||![-10,-11].includes(brush))throw Error('请选择塔底座方向和 A/B 笔刷。');
   const {x,y}=point;
   if(board.tiles.some(t=>t.x===x&&t.y===y))throw Error('这里已有牌，请把塔底座放在空位。');
   const [plan]=towerPlan(board,{x,y},direction,2,'none');
   const members=towerMembers(board);
-  for(const [step,height,pivot] of faceGeometries){
+  for(const [step,height,pivot] of (mode==='D'?cropFaces:faceGeometries)){
     for(const z of plan.missing){
       const p=facePoint(point,direction,z,step);
       if(p.x<0||p.x>(board.width??17)-1||p.y<height*(1-pivot)-1||p.y>(board.height??19)-height*pivot)
@@ -227,9 +228,9 @@ function regionTransformError(before,after,members,mode,action){
   }
   if(before.towers.some((h,i)=>h.protected&&(xy(h)!==xy(after.towers[i])||h.direction!==after.towers[i].direction)))
     return '含扩展字段的来源塔头需要保留原位和方向。';
-  // Match the gameplay face and both sprite geometries. Within one projection
+  // Only non-crop modes also check the sprite bodies. Within one projection
   // every sprite has the same pivot, so it cancels in the overlap test.
-  const geometries=mode==='D'?faceGeometries:[...faceGeometries,[16/85,2,.5,true]];
+  const geometries=mode==='D'?cropFaces:[...faceGeometries,[16/85,2,.5,true]];
   for(const [step,height,pivot,useSourceZ] of geometries){
     const faces=board=>board.tiles.map((tile,i)=>{
       const {tower,depth}=members[i];
@@ -926,7 +927,7 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
     if(!editing){selected={targets:[{view:current,index:i}]};inspect(draft,i,current.label);refresh();return;}
     if(action==='base'){
       try{
-        const tower=newTower(draft,anchor,towerDirection,brush);
+        const tower=newTower(draft,anchor,towerDirection,brush,mode);
         commit(()=>{
           draft.towers.push(tower.head);draft.tiles.push(...tower.tiles);
           if(single.checked&&+slider.value>1)slider.value=1;

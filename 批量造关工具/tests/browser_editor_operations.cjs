@@ -41,7 +41,7 @@ async function run(){
     });
     await page.route('http://batch.test/**',async route=>{
       const url = new URL(route.request().url());
-      if(url.pathname==='/api/state') return route.fulfill({json:{apiVersion:39,cursor:'1',
+      if(url.pathname==='/api/state') return route.fulfill({json:{apiVersion:40,cursor:'1',
         ...(url.searchParams.get('since')==='1'?{unchanged:true}:{sources:[source],jobs:[job,cropJob],settings:{maxWorkers:2}})}});
       if(url.pathname==='/api/board'){
         const id=url.searchParams.get('id');

@@ -11,14 +11,14 @@ from tower_packing import _choices, _fit_outer_line
 
 class TowerRowRetentionTests(unittest.TestCase):
     def test_fixed_row_keeps_full_towers_when_room_remains_for_ordinary_tiles(self):
-        towers = [Group((x, 5), (x, 5), 9, 0, tuple(range(9)), 0) for x in (0, 4)]
+        towers = [Group((x, 5), (x, 5), 12, 0, tuple(range(12)), 0) for x in (0, 4)]
         stacks = [Group((x, 1), (x, 1), 2, None, (), 0) for x in (0, 4)]
         gap = Group((2, 1), (2, 1), 1, None, (), 0)
         frame = (8, 8)
 
-        # A ninth layer displaces the two ordinary tiles in front of that tower.
+        # Layer eleven just touches the ordinary row. The twelfth layer displaces the two ordinary tiles in front of that tower.
         # A row still needs ordinary tiles outside it in order to be exterior.
-        for normals, depths in [(stacks + [gap], [9, 9]), (stacks, [8, 8])]:
+        for normals, depths in [(stacks + [gap], [12, 12]), (stacks, [11, 11])]:
             with self.subTest(depths=depths):
                 bits = [1 << (7*y + x) for (x, y) in (g.anchor for g in normals)]
                 occupied = sum(bits)
@@ -52,7 +52,7 @@ class TowerRowRetentionTests(unittest.TestCase):
         self.assertEqual([t for t in cropped['tiles'] if (t['x'], t['y']) not in after],
                          [t for t in source['tiles'] if (t['x'], t['y']) not in before])
         self.assertEqual((report['rotationScope'], report['removed'], report['shortenedTowers']),
-                         ('towerLine', 0, 0))
+                         ('towerDirections', 0, 0))
         self.assertEqual([g.count for g in towers], [9, 9, 9])
         self.assertEqual(len({g.direction for g in towers}), 1)
         xs, ys = zip(*(g.anchor for g in towers))

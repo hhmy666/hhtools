@@ -5,8 +5,8 @@ from dataclasses import dataclass, replace
 from itertools import product
 import math
 
-from engine import VECTORS, _hits, _rect
-from tower_packing import SCALE, aligned_corners, best_pack, down_end_units, paired_flanks, side_line
+from engine import CROP_SCALE as SCALE, VECTORS, _hits, crop_rect
+from tower_packing import aligned_corners, best_pack, down_end_units, paired_flanks, side_line
 
 DOWN_TOWER_LIMIT = 16
 FRAME_INTERVALS = (12, 14)
@@ -196,9 +196,8 @@ def _center_shift(board, *, center_visible=True):
     """Choose the closest legal integer shift to the center or to the current position."""
     groups = _groups(board)
     canvas = board.get('width', 17), board.get('height', 19)
-    # Include the last face and both sprite pivots when checking physical bounds.
-    envelopes = [_rect(*g.anchor, g.count, g.direction, client)
-                 for g in groups if g.direction is not None for client in (False, True)]
+    envelopes = [crop_rect(*g.anchor, g.count, g.direction)
+                 for g in groups if g.direction is not None]
     shifts = []
     for axis, (capacity, safe_end) in enumerate(zip(canvas, (14, 16))):
         first = min(g.anchor[axis] for g in groups)
@@ -338,16 +337,12 @@ def _placements(original):
             yield 'regions', na, ta, heads_fixed, apply(normal_change | tower_change)
 
 
-def _face_rects(g, count, client):
-    vx, vy = VECTORS[g.direction] if g.direction is not None else (0, 0)
-    step = 16 / 85 if client is False else .2
+def _face_rects(g, count):
+    if g.direction is None:
+        return [crop_rect(*g.anchor)]
+    vx, vy = VECTORS[g.direction]
     x, y = g.anchor
-    faces = []
-    for depth in range(count if g.direction is not None else 1):
-        px, py = x + vx*depth*step, y + vy*depth*step
-        face = (px, py, px+2, py+2) if client is None else _rect(px, py, client=client)
-        faces.append(face)
-    return faces
+    return [crop_rect(x + vx*depth/SCALE, y + vy*depth/SCALE) for depth in range(count)]
 
 
 def _regional_canvas_caps(original, groups, canvas):
@@ -357,14 +352,13 @@ def _regional_canvas_caps(original, groups, canvas):
         if g.direction is None or (g.anchor == old.anchor and g.direction == old.direction):
             continue
         cap = _projection_cap(g)
-        for client in (True, False):
-            before = _face_rects(old, cap, client)
-            after = _face_rects(g, cap, client)
-            for depth, (first, last) in enumerate(zip(before, after)):
-                if any(last[a] < min(0, first[a]) - 1e-8 or
-                       last[a+2] > max(canvas[a]+1, first[a+2]) + 1e-8 for a in (0, 1)):
-                    cap = depth
-                    break
+        before = _face_rects(old, cap)
+        after = _face_rects(g, cap)
+        for depth, (first, last) in enumerate(zip(before, after)):
+            if any(last[a] < min(0, first[a]) - 1e-8 or
+                   last[a+2] > max(canvas[a]+1, first[a+2]) + 1e-8 for a in (0, 1)):
+                cap = depth
+                break
         caps[g.source] = cap if cap >= 2 else 0
     return caps
 
@@ -375,10 +369,10 @@ def _conflicts(original, groups, checkpoint=None):
     towers = [i for i, g in enumerate(groups) if g.direction is not None]
     faces = {}
     caps = [_projection_cap(g) for g in groups]
-    def geometry(before, i, client):
-        key = before, i, client
+    def geometry(before, i):
+        key = before, i
         if key not in faces:
-            faces[key] = _face_rects((original if before else groups)[i], caps[i], client)
+            faces[key] = _face_rects((original if before else groups)[i], caps[i])
         return faces[key]
 
     for i in towers:
@@ -399,27 +393,19 @@ def _conflicts(original, groups, checkpoint=None):
                        for g, old in ((a, original[i]), (b, original[j])))
                    for ang in (0, 180)):
                 continue
-            limits = {}
-            for client in (True, False, None):
-                # The client body also encloses the 2×2 gameplay face (None).
-                body = client is not False
-                if not _hits(_rect(*a.anchor, caps[i], a.direction, body),
-                             _rect(*b.anchor, caps[j] if b.direction is not None else 1,
-                                   b.direction or 0, body)):
-                    continue
-                new_b = geometry(False, j, client)
-                old_a, old_b = geometry(True, i, client), geometry(True, j, client)
-                for ia, rect in enumerate(geometry(False, i, client), 1):
-                    for ib, other in enumerate(new_b[:limits.get(ia, len(new_b))], 1):
-                        if _hits(rect, other) and not _hits(old_a[ia-1], old_b[ib-1]):
-                            limits[ia] = ib
-                            break
-            # Longer prefixes imply all earlier faces, so discard dominated constraints.
-            lowest = b.count + 1
-            for ia, ib in sorted(limits.items()):
-                if ib < lowest:
-                    rules.append((a.source, ia, b.source, ib))
-                    lowest = ib
+            if not _hits(crop_rect(*a.anchor, caps[i], a.direction),
+                         crop_rect(*b.anchor, caps[j] if b.direction is not None else 1, b.direction or 0)):
+                continue
+            new_b = geometry(False, j)
+            old_a, old_b = geometry(True, i), geometry(True, j)
+            # A longer prefix includes all earlier faces. Keep only tighter limits.
+            lowest = len(new_b) + 1
+            for ia, rect in enumerate(geometry(False, i), 1):
+                for ib, other in enumerate(new_b[:lowest-1], 1):
+                    if _hits(rect, other) and not _hits(old_a[ia-1], old_b[ib-1]):
+                        rules.append((a.source, ia, b.source, ib))
+                        lowest = ib
+                        break
     return rules
 
 
@@ -501,11 +487,10 @@ def _avoid_board_edges(kept, shift, canvas):
     for g, n in kept:
         if g.direction is None:
             continue
-        for client in (True, False):
-            rect = _rect(*g.anchor, n, g.direction, client)
-            for axis, (low, high) in enumerate(bounds):
-                bounds[axis] = [max(low, math.ceil(-rect[axis] - 1e-8)),
-                                min(high, math.floor(canvas[axis] + 1 - rect[axis+2] + 1e-8))]
+        rect = crop_rect(*g.anchor, n, g.direction)
+        for axis, (low, high) in enumerate(bounds):
+            bounds[axis] = [max(low, math.ceil(-rect[axis] - 1e-8)),
+                            min(high, math.floor(canvas[axis] + 1 - rect[axis+2] + 1e-8))]
         if g.direction == DOWN:
             bounds[1][1] = min(bounds[1][1], _down_room(g.anchor[1], n) // SCALE)
     return tuple(max(low, min(d, high)) if low <= high else d

@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from board_codec import decode, encode, integer, message
-from engine import VECTORS, _hits, _rect, validate
+from engine import VECTORS, _hits, validate
 import pure_crop
 from tile_crop import _groups, _rigid_solution, center, dimensions, fit_errors, is_centered, max_width, optimize, projection_dimensions, tower_cut_budget
 
@@ -25,20 +25,19 @@ def board(points=(), towers=(), canvas=(17, 19)):
 
 
 def intersections(anchors, directions, sizes):
-    """Identify individual intersecting source faces using the engine's physical rectangles."""
+    """Identify individual intersecting source faces using independent 2×2 face projections."""
     conflicts = set()
-    for client, step in [(True, .2), (False, 16 / 85), (None, .2)]:
-        faces = []
-        for i, ((x, y), d, n) in enumerate(zip(anchors, directions, sizes)):
-            vx, vy = (0, 0) if d is None else VECTORS[d]
-            for k in range(n if d is not None else 1):
-                px, py = x+k*vx*step, y+k*vy*step
-                rect = (px, py, px+2, py+2) if client is None else _rect(px, py, client=client)
-                faces.append((i, k, rect))
-        for ii, (a, ka, rect) in enumerate(faces):
-            for b, kb, other in faces[ii+1:]:
-                if a != b and (directions[a] is not None or directions[b] is not None) and _hits(rect, other):
-                    conflicts.add((a, ka, b, kb, client))
+    faces = []
+    for i, ((x, y), d, n) in enumerate(zip(anchors, directions, sizes)):
+        vx, vy = (0, 0) if d is None else VECTORS[d]
+        for k in range(n if d is not None else 1):
+            px, py = x+k*vx/5, y+k*vy/5
+            rect = (px, py, px+2, py+2)
+            faces.append((i, k, rect))
+    for ii, (a, ka, rect) in enumerate(faces):
+        for b, kb, other in faces[ii+1:]:
+            if a != b and (directions[a] is not None or directions[b] is not None) and _hits(rect, other):
+                conflicts.add((a, ka, b, kb))
     return conflicts
 
 
@@ -90,15 +89,15 @@ def exhaustive_count(source, target=None):
         if scope == 'local':
             for i in towers:
                 for k in range(sizes[i]):
-                    for client, step in ((False,16/85), (True,.2)):
-                        def face(p, d):
-                            vx, vy = VECTORS[d]
-                            return _rect(p[0]+k*vx*step, p[1]+k*vy*step, client=client)
-                        old = face(points[i], directions[i])
-                        new = face(anchors[i], dirs[i])
-                        if any(new[a]<min(old[a], 0)-1e-8 or new[a+2]>max(old[a+2], edge+1)+1e-8
-                               for a,edge in enumerate((source['width'], source['height']))):
-                            invalid_faces.add((i,k))
+                    def face(p, d):
+                        vx, vy = VECTORS[d]
+                        x,y = p[0]+k*vx/5, p[1]+k*vy/5
+                        return x,y,x+2,y+2
+                    old = face(points[i], directions[i])
+                    new = face(anchors[i], dirs[i])
+                    if any(new[a]<min(old[a], 0)-1e-8 or new[a+2]>max(old[a+2], edge+1)+1e-8
+                           for a,edge in enumerate((source['width'], source['height']))):
+                        invalid_faces.add((i,k))
         for counts in lengths:
             if sum(counts) <= best:
                 break
@@ -129,7 +128,7 @@ def exhaustive_count(source, target=None):
                 continue
             if any(counts[i]>k for i,k in invalid_faces):
                 continue
-            if any(counts[a]>ka and counts[b]>kb for a, ka, b, kb, client in forbidden):
+            if any(counts[a]>ka and counts[b]>kb for a, ka, b, kb in forbidden):
                 continue
             best = sum(counts)
             break
@@ -390,7 +389,7 @@ class TileCropTests(unittest.TestCase):
         self.assertEqual((report['rotationScope'], report['towerRotation'], report['removed']),
                          ('towerDirections', -90, 0))
         self.assertEqual(cropped['towers'][0]['direction'], 3)
-        self.assertFalse(any('展开越界' in w for w in validate(cropped, src, check_groups=False)))
+        self.assertFalse(any('展开越界' in w for w in validate(cropped, src, check_groups=False, crop_projection=True)))
 
     def test_projection_limits_include_every_outward_prefix_in_fifths(self):
         for direction, cap in [(0, 61), (1, 51), (2, 61), (3, 51)]:
@@ -500,21 +499,21 @@ class TileCropTests(unittest.TestCase):
             for n, x, y, d in product(range(2, tower.count+1), range(6), range(6), range(4)):
                 if d == 2 and y+1+(n-1)/5 > 6:
                     continue
-                shapes = [_rect(x, y, n, d, client) for client in (True, False)]
-                if any(min(rect[:2]) < -1e-8 or max(rect[2:]) > 7+1e-8 for rect in shapes):
-                    continue
                 vx, vy = VECTORS[d]
-                yield (n, shapes, [(x, y), (x+vx*(n-1)/5, y+vy*(n-1)/5)], x)
+                ex,ey = x+vx*(n-1)/5, y+vy*(n-1)/5
+                rect = min(x,ex),min(y,ey),max(x,ex)+2,max(y,ey)+2
+                if min(rect[:2]) < -1e-8 or max(rect[2:]) > 7+1e-8:
+                    continue
+                yield (n, rect, [(x, y), (ex,ey)], x)
 
         expected = 0
         for pair in product(*(placements(g) for g in towers)):
             kept = [p for p in pair if p]
-            if len(kept) == 2 and any(_hits(a, b) for a,b in zip(kept[0][1], kept[1][1])):
+            if len(kept) == 2 and _hits(kept[0][1], kept[1][1]):
                 continue
             for keep_optional in (False, True):
                 retained = normals if keep_optional else normals[:1]
-                if any(_hits(_rect(*g.anchor, client=client), p[1][i]) for g in retained
-                       for p in kept for i,client in enumerate((True, False))):
+                if any(_hits((x,y,x+2,y+2), p[1]) for x,y in (g.anchor for g in retained) for p in kept):
                     continue
                 anchors = [g.anchor[0] for g in retained] + [p[3] for p in kept]
                 if max(anchors)-min(anchors)+2 > 4:
@@ -535,7 +534,7 @@ class TileCropTests(unittest.TestCase):
         source = board(points,[(3,13,9,2),(7,12,9,2),(9,12,9,2),(13,13,9,2)])
         cropped,report = optimize(source)
         self.assertEqual([(h['x'],h['y'],h['direction']) for h in cropped['towers']],
-                         [(5,13,1),(7,12,2),(9,12,2),(11,13,3)])
+                         [(3,12,2),(7,11,2),(9,11,2),(13,12,2)])
         self.assertEqual(cropped['tiles'][:len(points)],source['tiles'][:len(points)])
         self.assertEqual(len(cropped['tiles']),108)
         self.assertEqual(report['removed'],0)
@@ -567,7 +566,7 @@ class TileCropTests(unittest.TestCase):
         self.assertIsNone(solve(towers[:-1]))
 
     def test_exterior_tower_rows(self):
-        for name, count, depths in [('n2049',72,[17,17]), ('hr0143',120,[6,8,10,8,6]),
+        for name, count, depths in [('n2049',72,[17,17]), ('hr0143',122,[6,8,10,8,6]),
                                      ('zm0045plus',100,[11,13,13])]:
             with self.subTest(name=name):
                 path = Path.home()/f'tileleveltemplate/Template/{name}_m.bytes'
@@ -598,11 +597,11 @@ class TileCropTests(unittest.TestCase):
                     self.assertEqual(len({g.direction for g in line}),1)
 
     def test_real_region_rotation_and_dense_crop_roundtrip(self):
-        for name, count, retained, size in [('n6226', 102, 102, (10,13.6)),
+        for name, count, retained, size in [('n6226', 102, 102, (10,13)),
                                              ('n2049', 78, 72, (11,14)),
-                                             ('hr0203', 114, 110, (12,14)),
+                                             ('hr0203', 114, 114, (12,14)),
                                              ('fixedzm0015plus', 105, 101, (12,14)),
-                                             ('mxd0001', 108, 99, (12,14))]:
+                                             ('mxd0001', 108, 101, (12,14))]:
             with self.subTest(name=name):
                 path = Path.home() / f'tileleveltemplate/Template/{name}_m.bytes'
                 if not path.is_file():
@@ -615,11 +614,10 @@ class TileCropTests(unittest.TestCase):
                 self.assertEqual((r['shortenedTowers'], r['removedTowers']), (0, 0))
                 self.assertEqual(len(cropped['towers']), len(src['towers']))
                 if name == 'n6226':
-                    self.assertEqual(len(r['towerMoves']), 5)
-                    for move in r['towerMoves']:
-                        x, y = move['source']
-                        self.assertEqual(move['anchor'], [x, y-1])
-                        self.assertEqual(move['direction'], move['fromDirection'])
+                    self.assertEqual(r['rotationScope'], 'towerDirections')
+                    self.assertEqual([(t['x'],t['y']) for t in cropped['towers']],
+                                     [(t['x'],t['y']) for t in src['towers']])
+                    self.assertEqual([t['direction'] for t in cropped['towers']], [0]*5)
                     self.assertEqual(r['normalRotation'], 0)
                 if name == 'n2049':
                     heads = {(h['x'], h['y']) for h in src['towers']}
@@ -628,7 +626,7 @@ class TileCropTests(unittest.TestCase):
                     upper = max(sum(x <= px <= x+w-2 and y <= py <= y+h-2 for px,py in points)
                                 for w,h in [(12,14), (14,12)] for x,_ in points for _,y in points)
                     self.assertEqual(upper + 2*17, retained)
-                self.assertFalse(any('展开越界' in w for w in validate(cropped, src, check_groups=False)))
+                self.assertFalse(any('展开越界' in w for w in validate(cropped, src, check_groups=False, crop_projection=True)))
                 self.assert_preserves_overlaps(src, cropped)
                 reread = decode(encode(cropped, name + 'crop', raw))
                 self.assertEqual(projection_dimensions(reread), size)
@@ -648,8 +646,7 @@ class TileCropTests(unittest.TestCase):
                         self.assertEqual((h1,h2), (6,6) if i == 0 else (7,7))
                         self.assertEqual(d2, (2,1,0,3)[d1])
                 if name == 'fixedzm0015plus':
-                    self.assertEqual(towers, [((x,15),6,d) for x,d in
-                                              [(3,0),(6,1),(8,0),(10,3),(13,0)]])
+                    self.assertEqual(towers, [((x,15),6,0) for x in (4,6,8,10,12)])
                 centered, shift = center(cropped)
                 self.assertTrue(is_centered(centered))
                 self.assertEqual(projection_dimensions(decode(encode(centered, 'centered', raw))), size)

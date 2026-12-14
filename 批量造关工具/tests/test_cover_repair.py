@@ -19,9 +19,12 @@ def source(tiles, heads=()):
 
 class CoverRepairTests(unittest.TestCase):
     def test_tower_shift_only_blocks_gap_with_positive_overlap(self):
+        # The first member stays at the base even when its source Z is nonzero.
+        raw = source([(4,4,0,-10),(4,4,2,-10),(6,4,1,-10)], [(6,4,1)])
+        self.assertEqual(len(analyze(board_codec.decode(raw))['issues']), 1)
         for direction, expected in [(1, 0), (0, 1), (3, 1)]:
             with self.subTest(direction=direction):
-                raw = source([(4, 4, 0, -10), (4, 4, 2, -10), (6, 4, 1, -10)], [(6, 4, direction)])
+                raw = source([(4, 4, 0, -10), (4, 4, 2, -10), (6, 4, 0, -10), (6, 4, 1, -10)], [(6, 4, direction)])
                 self.assertEqual(len(analyze(board_codec.decode(raw))['issues']), expected)
 
     def test_tower_fallback_preserves_rank_grouping_and_roundtrip(self):

@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from itertools import combinations, combinations_with_replacement
 import time
 
-from .geometry import _geometry, _overlaps, _covered, _unsupported, _new_unsupported, cover_pairs
+from .geometry import CROP_SCALE, _geometry, _overlaps, _covered, _unsupported, _new_unsupported, cover_pairs
 from .audit import audit_layout
 
 
@@ -194,7 +194,7 @@ def _slots(tiles, towers, source_layers, budget):
                     continue
                 tile = {"index": None, "x": x, "y": y, "z": z,
                         "tile_id": 0, "tower_index": None}
-                item = (tile, x * 85, y * 85)
+                item = (tile, x * CROP_SCALE, y * CROP_SCALE)
                 if any(_overlaps(item, other) for other in by_z[z]) or not _covered(item, higher):
                     continue
                 # Same-XY adjacent pairs cannot acquire an intermediate blocker.

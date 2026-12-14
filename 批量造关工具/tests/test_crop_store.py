@@ -60,6 +60,33 @@ class CropStoreTests(unittest.TestCase):
         self.assertEqual(self.store.board(cid),board)
         self.assertEqual(len(self.store.preview_export(dict(ids=[cid]))['files']),1)
 
+    def test_pure_twin_towers_gap_touch_and_overlap(self):
+        heads = [dict(x=x,y=15,direction=0) for x in (7,9)]
+        raw = source_bytes('twins',[(6,11,0,-10),(8,11,0,-10)] +
+                           [(x,15,z,-10) for x in (7,9) for z in range(5)],heads)
+        c, = self.run_crop(raw,params={'cropStrategy':'pure'})['candidates']
+        board = board_codec.decode(raw)
+        for t in board['tiles']:
+            if t['y']==11:
+                t['y']=12
+        req = dict(id=c['id'],board=board)
+        self.assertEqual(self.store.validate_draft(req)['errors'],[])
+        saved = self.store.edit(req)
+        self.assertEqual(len(self.store.preview_export(dict(ids=[saved['id']]))['files']),1)
+        with self.store.db:
+            metric = saved['metrics']
+            metric['deliveryErrors'] = ['塔 (7,15) 展开与普通牌相交']
+            self.store.db.execute('UPDATE candidates SET metrics=? WHERE id=?',(json.dumps(metric),saved['id']))
+            self.store.db.execute('PRAGMA user_version=6')
+        self.store.db.close()
+        self.store = batch_store.Store(self.folder)
+        self.assertEqual(json.loads(self.store.candidate_details(saved['id'])['metrics'])['deliveryErrors'],[])
+        for depth in (5,6):
+            board['tiles'].append(dict(x=7,y=15,z=depth,tile_id=-10))
+            errors = self.store.validate_draft(req)['errors']
+            self.assertEqual([e for e in errors if '相交' in e],
+                             [] if depth==5 else ['塔 (7,15) 展开与普通牌相交'])
+
     def test_pure_crop_warnings_allow_delivery_and_reopen_legacy_results(self):
         raw = source_bytes('warning',[(2,5,0,-10),(3,5,1,-11),(7,5,0,-10),(7,5,1,-10)])
         c, = self.run_crop(raw,params={'cropStrategy':'pure'})['candidates']

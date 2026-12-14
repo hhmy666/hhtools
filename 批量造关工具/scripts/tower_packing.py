@@ -5,10 +5,7 @@ from itertools import chain
 from math import ceil, floor
 from functools import lru_cache
 
-from engine import VECTORS, _hits, _rect
-
-
-SCALE = 5
+from engine import CROP_SCALE as SCALE, VECTORS, _hits, crop_rect
 
 
 def down_end_units(y, count):
@@ -23,16 +20,8 @@ class Shape:
     direction: int
     count: int
     body: tuple
-    editor: tuple
     phases: tuple
     blocked: int
-
-
-@lru_cache(maxsize=4096)
-def _geometry(count, direction):
-    body = _rect(0, 0, count, direction)
-    editor = _rect(0, 0, count, direction, False)
-    return body, editor
 
 
 def _at(rect, x, y):
@@ -93,13 +82,13 @@ def _cell_mask(left, top, right, bottom, stride, rows):
 @lru_cache(maxsize=256)
 def _catalog(count, frame, width_limit):
     # All windows reuse these shapes. Each bit identifies an ordinary anchor
-    # touched by a tower in at least one of the two supported sprite geometries.
+    # overlapped by the projected 2×2 faces of this tower.
     options = []
     cols, rows = width_limit-1, frame[1]-1
     for d,(vx,vy) in enumerate(VECTORS):
         if (count-1)*abs(vx)+10>frame[0]*5 or (count-1)*abs(vy)+10>frame[1]*5:
             continue
-        base,other = _geometry(count,d)
+        base = crop_rect(0,0,count,d)
         for x in range(cols):
             px = _phases(x,vx,count,0,frame[0]) if width_limit==frame[0] else (0,4)
             if px[0]>px[1]:
@@ -108,13 +97,9 @@ def _catalog(count, frame, width_limit):
                 py = _phases(y,vy,count,0,frame[1])
                 if py[0]>py[1]:
                     continue
-                a,b = _at(base,x,y),_at(other,x,y)
-                mask = 0
-                for rect,face in ((a,_rect(0,0)),(b,_rect(0,0,client=False))):
-                    mask |= _cell_mask(floor(rect[0]-face[2]+1e-8)+1,
-                                       floor(rect[1]-face[3]+1e-8)+1,
-                                       ceil(rect[2]-face[0]-1e-8)-1,
-                                       ceil(rect[3]-face[1]-1e-8)-1,cols,rows)
+                rect = _at(base,x,y)
+                mask = _cell_mask(floor(rect[0]+1e-8)-1, floor(rect[1]+1e-8)-1,
+                                  ceil(rect[2]-1e-8)-1, ceil(rect[3]-1e-8)-1,cols,rows)
                 if width_limit<frame[0]:
                     lo = x*5 + min(0,vx*(count-1))
                     hi = x*5 + max(0,vx*(count-1))+10
@@ -124,7 +109,7 @@ def _catalog(count, frame, width_limit):
                     mask |= _cell_mask(0,0,0,rows-1,cols,rows)
                 if py[0]:
                     mask |= (1<<cols)-1
-                options.append(Shape(x,y,d,count,a,b,(px,py),mask))
+                options.append(Shape(x,y,d,count,rect,(px,py),mask))
     return options
 
 
@@ -142,9 +127,9 @@ def _choices(g,x0,y0,occupied,locked,weights,frame,canvas,width_limit,down_limit
             blocked = s.blocked & occupied
             if blocked & locked or sum((blocked & level).bit_count() for level in weights)+g.count-count>loss_limit:
                 continue
-            if not all(rect[0]+x0>=-1e-8 and rect[1]+y0>=-1e-8 and
-                       rect[2]+x0<=canvas[0]+1+1e-8 and rect[3]+y0<=canvas[1]+1+1e-8
-                       for rect in (s.body,s.editor)):
+            rect = s.body
+            if (rect[0]+x0 < -1e-8 or rect[1]+y0 < -1e-8 or
+                    rect[2]+x0 > canvas[0]+1+1e-8 or rect[3]+y0 > canvas[1]+1+1e-8):
                 continue
             slots.append(s)
     return sorted(slots,key=lambda s:(g.count-s.count+sum((s.blocked & level).bit_count() for level in weights),
@@ -158,7 +143,7 @@ def _compatible(a, b, a_extent, b_extent, frame):
     bl, bh = b_extent
     return (ax[0] <= bx[1] and bx[0] <= ax[1] and ay[0] <= by[1] and by[0] <= ay[1]
             and hi-bl <= frame[0]*5 and bh-lo <= frame[0]*5
-            and not _hits(a.body,b.body) and not _hits(a.editor,b.editor))
+            and not _hits(a.body,b.body))
 
 
 def _x_extent(s):

@@ -218,6 +218,9 @@ test('四向塔底座放置两张所选牌型，拒绝占位、展开相交和�
     assert.deepEqual(created.head,{x:10,y:10,direction});
     assert.deepEqual(created.tiles,[0,1].map(z=>({x:10,y:10,z,tile_id:-11})));
   }
+  assert.doesNotThrow(()=>newTower(board,{x:5,y:7},2,-10,'D'));
+  assert.throws(()=>newTower(board,{x:5,y:7},0,-10,'D'),/碰到/);
+  assert.throws(()=>newTower(board,{x:5,y:7},2,-10,'B'),/碰到/);
   assert.throws(()=>newTower(board,{x:5,y:5},0,-10),/已有牌/);
   assert.throws(()=>newTower(board,{x:7,y:5},1,-10),/碰到/);
   assert.throws(()=>newTower(board,{x:0,y:8},1,-10),/超出/);
