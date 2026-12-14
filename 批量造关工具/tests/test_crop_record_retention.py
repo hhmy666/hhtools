@@ -65,12 +65,12 @@ class CropRecordTests(unittest.TestCase):
             # Simulate a candidate stored before permissions were exposed to the UI.
             for record in board['tiles']:
                 record.pop('cropRemovable', None)
-            metrics['deliveryErrors'] = []
             with store.db:
                 store.db.execute('UPDATE candidates SET board=?,metrics=? WHERE id=?',
                                  (json.dumps(board), json.dumps(metrics), cid))
             summary, = store.state()['jobs'][0]['candidates']
-            self.assertTrue(any('固定图案' in issue for issue in summary['metrics']['deliveryErrors']))
+            self.assertTrue(any('固定图案' in issue for issue in summary['metrics']['structureWarnings']))
+            self.assertTrue(any('总量' in issue for issue in summary['metrics']['deliveryErrors']))
             draft = store.board(cid)
             self.assertFalse(draft['tiles'][0].get('cropRemovable'))
             self.assertTrue(all(t['cropRemovable'] for t in draft['tiles'][1:]))
@@ -117,10 +117,10 @@ class CropRecordTests(unittest.TestCase):
                + tile(14, 16, 0, 1002) + tile(15, 17, 1, 1002) + tile(16, 16, 0, 1001))
         board, _, metric = batch_store.produce('D', raw, {}, 2, 'crop')
         self.assertEqual(len(board['tiles']), 3)
-        self.assertEqual(len(metric['deliveryErrors']), 2)
-        self.assertTrue(all('固定图案' in err for err in metric['deliveryErrors']))
-        with self.assertRaisesRegex(ValueError, '固定图案'):
-            batch_store.verified_bytes('D', board, 'crop', decode(raw), raw)
+        self.assertEqual(metric['deliveryErrors'], [])
+        encoded,warnings = batch_store.verified_bytes('D', board, 'crop', decode(raw), raw)
+        self.assertEqual(sum('固定图案' in w for w in warnings), 2)
+        self.assertEqual(len(decode(encoded)['tiles']),3)
         for t in board['tiles']:
             t['tile_id'] = 10000 + t['index']
         self.assertEqual(batch_store.crop_errors(board), [])

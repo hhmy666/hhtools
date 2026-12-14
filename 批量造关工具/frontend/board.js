@@ -1,7 +1,7 @@
 import {boardState, cropDimensions, cropFrame, drawBoard, eventPoint, invalidate, labelOf, projection, tileAt, xy, xyz} from './board-view.js';
 import { boardIssueGroups, renderIssueControls } from './board-issues.js';
 import {createMagicBrush} from './magic-brush.js';
-import {fixedFaceIssues,openPlay} from './play.js';
+import {openPlay} from './play.js';
 export {drawBoard, hitTile} from './board-view.js';
 
 const copy=value=>structuredClone(value);
@@ -542,16 +542,12 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
     const c=counts(draft);
     const manualDraft=fromSource||metrics?.crop?.manualReview?.pending;
     if(!c.total){report('未保存，草稿上没有牌。请至少放置一组三张牌。','error');return false;}
-    if(!manualDraft&&[c.A,c.B].some(n=>n%3)){
+    if(mode!=='D'&&[c.A,c.B].some(n=>n%3)){
       report('未保存，草稿已保留。A '+c.A+' 张（还差 '+missingGroup(c.A)+' 张），B '+c.B+' 张（还差 '+missingGroup(c.B)+' 张）。A、B 各自需要三张成组。','error');
       return false;
     }
     if(mode==='D'&&!manualDraft&&c.total%3){
       report('未保存，草稿已保留。总牌数 '+c.total+' 张，还差 '+missingGroup(c.total)+' 张成组。','error');return false;
-    }
-    if(mode==='D'&&!manualDraft){
-      const issues=fixedFaceIssues(draft.tiles);
-      if(issues.length){report('未保存，'+issues.join('；'),'error');return false;}
     }
     const sourceSave=fromSource?await new Promise(resolve=>ask('如何保存本次编辑？',
       '另存会在本批增加一行。替换会更新你打开编辑时的候选。',[
@@ -692,7 +688,7 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
       if(disposed||checkedRevision!==revision)return;
       const problem=j.error||j.errors?.join(' · ')||(!r.ok?'阵型检查失败（'+r.status+'）':'');
       const warnings=j.warnings||[];
-      const result=problem&&j.canSaveDraft?'可保存人工草稿。导出前还需处理：'+problem:problem||'A、B 均已成组，可保存。';
+      const result=problem&&j.canSaveDraft?'可保存人工草稿。导出前还需处理：'+problem:problem||(mode==='D'?'总牌数已成组，可保存。':'A、B 均已成组，可保存。');
       report(result,problem&&!j.canSaveDraft?'error':problem||warnings.length?'info':'success',warnings);
     }catch(e){if(!disposed&&checkedRevision===revision)report(e.message,'error');}
   });

@@ -299,6 +299,9 @@ select,input:not([type=checkbox]),textarea {font-size:14px}
 #board-dialog:has(.compact-dialog) {width:min(510px,calc(100vw - 24px));padding:20px}
 .compact-dialog .bulk-choices {padding:16px 0 0}
 .compact-dialog .receipt-summary {margin:12px 0}
+.delivery-items {margin-top:10px;font-size:13px}
+.delivery-items summary {font-weight:600;cursor:pointer}
+.delivery-items ul {max-height:20vh;overflow:auto;overflow-wrap:anywhere;line-height:1.7;margin:6px 0;padding-left:22px}
 .compact-dialog .end-actions {margin-top:16px;flex-wrap:wrap}
 
 button.warning-tag {border:0;cursor:help;line-height:inherit;font-weight:inherit}
@@ -368,6 +371,10 @@ button.warning-tag {border:0;cursor:help;line-height:inherit;font-weight:inherit
 .source-preview-dialog .compare-grid canvas {width:min(100%,var(--board-width));aspect-ratio:18 / 20}
 .source-preview-dialog .review-toolbar {gap:8px 16px}
 
+.crop-source-heading {flex-wrap:wrap}
+.crop-source-heading .search-field {width:min(265px,100%);margin-right:auto}
+.crop-source-heading .search-field input {width:100%}
+#source-search-result:not(:empty) {display:block;margin-top:8px}
 .crop-source-table {margin-top:12px}
 .crop-source-table td,.crop-source-table th {vertical-align:middle}
 .crop-source-table th[scope=row] {color:var(--ink);background:transparent}

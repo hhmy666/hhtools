@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from concurrent.futures.process import BrokenProcessPool
+import errno
 import json
 import logging
 import mimetypes
@@ -16,13 +17,15 @@ import subprocess
 import sqlite3
 import sys
 import threading
+import time
 import traceback
 from http import HTTPStatus
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
-from batch_store import MAX_WORKERS, ROOT, Store, dump, produce
+from batch_store import MAX_WORKERS, ROOT, PartialCropExport, Store, dump, produce
 from repository_paths import completed_folders, confirmed_folder
 
 def pick_directory(body):
@@ -241,6 +244,8 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(target.path)
         store = self.server.store
         if self.command in ('GET','HEAD'):
+            if path == '/api/instance':
+                return self.reply({'instance':store.instance})
             if path == '/api/job-receipt':
                 ident = parse_qs(target.query).get('id',[''])[0]
                 return self.reply(store.lookup_job_receipt(ident))
@@ -342,6 +347,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         except PermissionError as exc:
             self.reply({'error':str(exc)},HTTPStatus.FORBIDDEN)
+        except PartialCropExport as exc:
+            self.reply({'error':str(exc),'partialExport':exc.receipt},HTTPStatus.BAD_REQUEST)
         except (ValueError,KeyError,TypeError,OSError) as exc:
             self.reply({'error':str(exc)},HTTPStatus.BAD_REQUEST)
         except Exception:
@@ -349,6 +356,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({'error':'本地服务处理失败，详情见启动终端。'},500)
 
     do_GET = do_POST = do_HEAD = handle_request
+
+class ProfileBusy(ValueError):
+    pass
 
 def acquire_profile(data):
     data.mkdir(parents=True,exist_ok=True)
@@ -363,8 +373,43 @@ def acquire_profile(data):
             fcntl.flock(stream,fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         stream.close()
-        raise ValueError('此数据目录已有运行中的服务，请使用已打开的工作台。') from exc
+        if exc.errno not in (errno.EAGAIN,errno.EWOULDBLOCK,errno.EACCES):
+            raise
+        raise ProfileBusy('此数据目录已有运行中的服务。') from exc
     return stream
+
+def open_workbench(port):
+    url = f'http://127.0.0.1:{port}/'
+    print(url,flush=True)
+    if not webbrowser.open(url):
+        print('浏览器未自动打开，请复制上方地址访问工作台。',file=sys.stderr)
+
+def existing_port(info):
+    # A simultaneous launch may hold the profile while still opening the database.
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            record = json.loads(info.read_text(encoding='utf-8'))
+            if not isinstance(record,dict) or not record.get('instance'):
+                raise ValueError('服务标识无效')
+            port = record.get('port')
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError('端口无效')
+            # Never follow redirects or open an address supplied by the data directory.
+            connection = HTTPConnection('127.0.0.1',port,timeout=1)
+            try:
+                connection.request('GET','/api/instance')
+                response = connection.getresponse()
+                if response.status != 200 or json.loads(response.read(256)) != {'instance':record['instance']}:
+                    raise ValueError('工作台标识不匹配')
+                return port
+            finally:
+                connection.close()
+        except (OSError,ValueError,HTTPException) as exc:
+            if time.monotonic() >= deadline:
+                raise ValueError(f'数据目录正在使用，无法确认工作台地址（{exc}）。请稍后重试，'
+                                 '若仍无响应，请在原服务终端按 Ctrl+C 后重新启动。') from exc
+            time.sleep(0.15)
 
 def main():
     parser = argparse.ArgumentParser(description='Tile Family 批量造关工具')
@@ -374,19 +419,29 @@ def main():
     parser.add_argument('--verbose',action='store_true')
     args = parser.parse_args()
     data = (args.data or ROOT / '运行数据').expanduser().resolve()
-    profile = acquire_profile(data)
+    info = data / '.workbench.json'
     try:
+        profile = acquire_profile(data)
+    except ProfileBusy:
+        if not args.open:
+            raise
+        open_workbench(existing_port(info))
+        return
+    with profile:
+        info.unlink(missing_ok=True)
         with LocalServer(('127.0.0.1',args.port),Handler) as server:
             store = Store(data, default_output=ROOT / '输出模板' if not args.data else None)
             server.store = store
             server.verbose = args.verbose
             server.scheduler = Scheduler(store)
-            url = f'http://127.0.0.1:{server.server_port}/'
-            print(url,flush=True)
-            if args.open:
-                webbrowser.open(url)
-            signal.signal(signal.SIGTERM,lambda *_:threading.Thread(target=server.shutdown,daemon=True).start())
             try:
+                with info.open('x',encoding='utf-8') as stream:
+                    stream.write(dump({'port':server.server_port,'instance':store.instance}))
+                signal.signal(signal.SIGTERM,lambda *_:threading.Thread(target=server.shutdown,daemon=True).start())
+                if args.open:
+                    open_workbench(server.server_port)
+                else:
+                    print(f'http://127.0.0.1:{server.server_port}/',flush=True)
                 server.serve_forever()
             except KeyboardInterrupt:
                 pass
@@ -397,8 +452,7 @@ def main():
                     store.flush_download_receipt()
                 finally:
                     store.db.close()
-    finally:
-        profile.close()
+                    info.unlink(missing_ok=True)
 
 if __name__ == '__main__':
     multiprocessing.freeze_support()

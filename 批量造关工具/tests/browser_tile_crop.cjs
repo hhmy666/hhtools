@@ -23,6 +23,11 @@ for fixture in (n6244,xkd061):
     (pathlib.Path(sys.argv[1])/(fixture.__name__+'_m.bytes')).write_bytes(fixture())
 only_clip=dict(tiles=[dict(x=x,y=y,z=0,tile_id=-10) for x,y in [(2,5),(4,5),(6,5),(8,5),(14,5),(8,17)]],towers=[])
 (pathlib.Path(sys.argv[1])/'onlyClip_m.bytes').write_bytes(encode(only_clip,'onlyClip'))
+manual_clip=dict(tiles=[dict(x=x,y=5,z=0,tile_id=10000 if x==2 else -10) for x in (2,4,6,8)],towers=[])
+(pathlib.Path(sys.argv[1])/'manualClip_m.bytes').write_bytes(encode(manual_clip,'manualClip'))
+valid_clip=dict(tiles=[dict(x=x,y=5,z=z,tile_id=k) for x,z,k in
+    [(2,0,-10),(3,1,-11),(7,0,-10),(7,1,-10)]],towers=[])
+(pathlib.Path(sys.argv[1])/'validClip_m.bytes').write_bytes(encode(valid_clip,'validClip'))
 for name,points in {
     'rotate15':[(0,1),(12,1),(0,11),(12,11),(6,7),(8,7)],
     'rotateTrim':[(0,0),(0,2),(0,4),(12,0),(12,2),(12,4),(3,18),(7,18),(10,18)],
@@ -38,6 +43,9 @@ for name,points in {
     if name=='trimOne':
         board['tiles'][-1].update(x=8,y=5,z=1)
     (pathlib.Path(sys.argv[1])/(name+'_m.bytes')).write_bytes(encode(board,name))
+    if name=='skipTower':
+        (pathlib.Path(sys.argv[1])/'alias_m.bytes').write_bytes(encode(board,'towerAlias'))
+        (pathlib.Path(sys.argv[1])/'copy_m.bytes').write_bytes(encode(board,name))
 for name,extra in [('repeatLeft',(0,18)),('repeatRight',(14,18))]:
     points=[(x,y) for x in range(2,13,2) for y in range(2,13,2)]+[extra]
     board={'tiles':[dict(x=x,y=y,z=0,tile_id=-10) for x,y in points],'towers':[]}
@@ -98,12 +106,32 @@ print(json.dumps(dict(job=job,id=candidate['id'],manualJob=manual_job)))
     await page.locator('#reset-task').click();
     await page.waitForURL('**/#import/D');
     await page.locator('[data-import-tab=files]').click();
-    await page.locator('#source-files').setInputFiles(['rotate15','rotateTrim','trimOne','skipTower'].map(n=>path.join(profile,n+'_m.bytes')));
+    await page.locator('#source-files').setInputFiles(['rotate15','rotateTrim','trimOne','skipTower','alias','copy'].map(n=>path.join(profile,n+'_m.bytes')));
     await page.locator('#import-button').click();
     await page.waitForURL('**/#config/D');
     const choices=page.locator('.crop-source-table');
     assert.equal(await choices.locator('tbody tr').count(),4);
     const skipRow=choices.getByRole('row').filter({has:page.getByRole('rowheader',{name:'skipTower',exact:true})});
+    const receipt=page.getByRole('region',{name:'本次导入'});
+    await receipt.getByText(/查看合并明细/).click();
+    assert.match(await receipt.innerText(),/towerAlias.*alias_m.bytes.*skipTower.*ID 不同，牌面内容相同/);
+    assert.match(await receipt.innerText(),/skipTower.*copy_m.bytes.*skipTower.*ID 和牌面内容均相同/);
+    const search=page.getByRole('searchbox',{name:'搜索模板 ID'});
+    await search.fill(' TOWERALIAS ');
+    await skipRow.waitFor();
+    assert.equal(await choices.locator('tbody tr:visible').count(),1);
+    await page.locator('#process-all').uncheck();
+    assert.equal(await page.locator('#process-count').innerText(),'3');
+    await search.fill('no-such-id');
+    await page.getByText(/未找到匹配模板/).waitFor();
+    assert.ok(await page.locator('#process-all').isDisabled());
+    await search.fill('rotate');
+    assert.equal(await choices.locator('tbody tr:visible').count(),2);
+    assert.ok(await page.locator('#process-all').isChecked());
+    await search.fill('');
+    assert.equal(await choices.locator('tbody tr:visible').count(),4);
+    assert.ok(!(await skipRow.getByRole('checkbox').isChecked()));
+    await skipRow.getByRole('checkbox').check();
     await choices.getByRole('columnheader',{name:'原外沿宽 × 高（间隔）'}).waitFor();
     await skipRow.getByText('2 × 8.6',{exact:true}).waitFor();
     assert.equal(await page.locator('#crop-columns').count(),0);
@@ -255,9 +283,15 @@ print(json.dumps(dict(job=job,id=candidate['id'],manualJob=manual_job)))
       assert.ok(await tags.evaluate(el=>Math.abs(el.getBoundingClientRect().right-el.parentElement.getBoundingClientRect().right)<2));
       await modal.getByRole('button',{name:'返回候选列表'}).click();
     }
-    const center=page.locator('[data-center-job]'),recommend=page.getByRole('button',{name:'选择推荐方案'}),clearCrop=page.getByRole('button',{name:'清空选择'});
+    const center=page.locator('[data-center-job]'),recommend=page.getByRole('button',{name:'仅全选推荐方案'}),clearCrop=page.getByRole('button',{name:'清空选择'});
+    const allCrop=page.getByRole('button',{name:'全选',exact:true});
+    assert.ok(await allCrop.evaluate(el=>el.nextElementSibling.dataset.action==='recommend-crop'));
     assert.equal(await table.locator('#export-check-all').count(),0);
     assert.ok(await center.isDisabled());
+    await allCrop.click();
+    assert.equal(await table.locator('[data-export-check]:checked').count(),4);
+    assert.match(await page.locator('#export-selection-count').innerText(),/已选 4 个 · 可居中 4 个 · 可导出 3 个/);
+    await page.locator('#crop-receipt summary').getByText('不参与导出（1）').waitFor();
     await recommend.click();
     assert.equal(await table.locator('[data-export-check]:checked').count(),3);
     const grouped=jobs().candidates.find(c=>c.metrics.cropPlan?.kind==='grouping'&&c.metrics.cropPlan.recommended);
@@ -290,8 +324,8 @@ print(json.dumps(dict(job=job,id=candidate['id'],manualJob=manual_job)))
     for(const action of ['zip','confirm-export'])assert.ok(await page.locator('[data-action="'+action+'"]').isDisabled());
     await row(item('rotateTrim').id).getByRole('checkbox').check();
     await recommend.click();
-    assert.ok(await row(item('trimOne').id).getByRole('checkbox').isChecked());
-    assert.equal(await row(grouped.id).getByRole('checkbox').isChecked(),false);
+    assert.equal(await row(item('trimOne').id).getByRole('checkbox').isChecked(),false);
+    assert.ok(await row(grouped.id).getByRole('checkbox').isChecked());
     await clearCrop.click();
     for(const name of ['trimOne','rotateTrim'])await row(item(name).id).getByRole('checkbox').check();
     await center.click();
@@ -365,6 +399,8 @@ print(json.dumps(dict(job=job,id=candidate['id'],manualJob=manual_job)))
     assert.equal(await row(edited.id).getByRole('checkbox').isChecked(),true);
     assert.equal(await row(item('rotate15').id).locator('[data-download]').isDisabled(),true);
     assert.deepEqual((await page.locator('#export-files .break').allTextContents()).map(f=>path.basename(f)).sort(),['deliveryrotateTrim_m.bytes','deliverytrimOne_m.bytes']);
+    assert.equal(await row(item('rotate15').id).locator('[data-export-name]').innerText(),'deliveryrotate15');
+    assert.equal(await row(edited.id).locator('[data-export-name]').innerText(),'deliverytrimOne');
 
     const exportRow=page.locator('tr').filter({has:page.locator('[data-export-check="'+centered.id+'"]')});
     for(const action of ['trimmed','rotated','centered']){
@@ -468,7 +504,14 @@ assert w<=12 and h<=14
     await duplicates.last().waitFor();
     assert.equal(await duplicates.count(),2);
     const left=duplicates.nth(0).locator('[data-export-check]'), right=duplicates.nth(1).locator('[data-export-check]');
-    await page.getByRole('button',{name:'选择推荐方案'}).click();
+    await allCrop.click();
+    await page.reload();
+    await page.waitForFunction(()=>document.querySelectorAll('#export-files .break').length===2);
+    assert.ok(await left.isChecked()&&await right.isChecked());
+    assert.equal(await table.locator('[data-export-check]:checked').count(),3);
+    await page.locator('#crop-receipt summary').click();
+    await page.locator('#crop-receipt').getByText(/本批重复/).waitFor();
+    await recommend.click();
     await page.getByText('只导出已勾选且标有「可导出」的新模板。',{exact:true}).waitFor();
     await page.waitForFunction(()=>!document.querySelector('[data-action=confirm-export]').disabled);
     assert.ok(await left.isChecked());
@@ -508,7 +551,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     await page.getByRole('tooltip').getByText(/与已导入来源模板 fitCollision/).waitFor();
     assert.ok(await blocked.locator('[data-download]').isDisabled());
     await valid.locator('[data-batch-duplicate]').getByText(/默认保留此项/).waitFor();
-    await page.getByRole('button',{name:'选择推荐方案'}).click();
+    await recommend.click();
     await page.waitForFunction(()=>!document.querySelector('[data-action=confirm-export]').disabled);
     assert.ok(await page.locator('[data-action=zip]').isEnabled());
     assert.equal(await blocked.locator('[data-export-check]').isChecked(),false);
@@ -533,7 +576,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     const coverJob=new URL(page.url()).hash.split('/').at(-1);
     const coverResults=async()=> (await state()).jobs.find(j=>j.id===coverJob).candidates;
     const prior=await coverResults();
-    await page.getByRole('button',{name:'选择推荐方案'}).click();
+    await allCrop.click();
     await page.getByRole('button',{name:'一键修复全遮盖（3）'}).click();
     await page.locator('[data-repair-progress] summary').getByText(/100%.*3\/3/).waitFor();
     await page.locator('[data-repair-progress]').getByText(/已修复 1 个模板，1 个无需修复。有 1 个未能修复/).waitFor();
@@ -592,7 +635,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     await planRows.nth(0).getByText('总牌 102 → 96 张',{exact:false}).waitFor();
     await planRows.nth(1).getByText('总牌 102 → 93 张',{exact:false}).waitFor();
     await planRows.nth(2).getByText('总牌 96 → 96 张',{exact:false}).waitFor();
-    await page.getByRole('button',{name:'选择推荐方案'}).click();
+    await recommend.click();
     assert.equal(await planRows.nth(0).getByRole('checkbox').isChecked(),false);
     assert.equal(await planRows.nth(1).getByRole('checkbox').isChecked(),true);
     await page.waitForFunction(()=>document.querySelectorAll('#export-files .break').length===2);
@@ -673,7 +716,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     assert.equal(await planRows.count(),1);
     const pureCandidate=(await state()).jobs.find(j=>j.id===pureJob).candidates[0];
     assert.equal(pureCandidate.metrics.crop.clipRemoved,3);
-    await page.getByRole('button',{name:'选择推荐方案'}).click();
+    await recommend.click();
     await page.waitForFunction(()=>!document.querySelector('[data-action=confirm-export]').disabled);
     await page.locator('[data-step=config]').click();
     await page.waitForURL('**/#config/D');
@@ -682,7 +725,46 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     assert.deepEqual((await regularRequest).postDataJSON().params,{});
     await page.waitForURL(url=>url.hash.startsWith('#review/')&&!url.hash.endsWith(pureJob));
     assert.equal(await table.locator('[data-crop-tag=pure]').count(),0);
+    await page.locator('#reset-task').click();
+    await page.waitForURL('**/#import/D');
+    await page.locator('[data-import-tab=files]').click();
+    await page.locator('#source-files').setInputFiles(['manualClip','validClip'].map(n=>path.join(profile,n+'_m.bytes')));
+    await page.locator('#import-button').click();
+    await pureButton.click();
+    await page.waitForURL('**/#review/*');
+    await table.getByText('待人工处理',{exact:true}).waitFor();
+    await page.locator('#export-rule').fill('result{序号}');
+    await page.getByRole('button',{name:'更新预览'}).click();
+    await table.getByText('result2',{exact:true}).waitFor();
+    assert.deepEqual(await table.locator('[data-export-name]').allTextContents(),['result1','result2']);
+    assert.ok(await page.locator('[data-action=confirm-export]').isDisabled());
+    await allCrop.click();
+    await page.locator('#export-files').getByText(/result2_m.bytes/).waitFor();
+    assert.equal(await table.locator('[data-export-check]:checked').count(),2);
+    assert.match(await page.locator('#export-selection-count').innerText(),/已选 2 个 · 可居中 1 个 · 可导出 1 个/);
+    assert.ok(await planRows.first().locator('[data-download]').isDisabled());
+    const warningRow=planRows.last();
+    await warningRow.getByRole('button',{name:/可导出，查看/}).click();
+    for(const text of ['悬空','全遮盖'])await page.getByRole('tooltip').getByText(new RegExp(text)).first().waitFor();
+    await page.keyboard.press('Escape');
+    const warningDownload=page.waitForEvent('download');
+    await warningRow.locator('[data-download]').click();
+    const downloadedWarning=await warningDownload;
+    assert.equal(downloadedWarning.suggestedFilename(),'result2_m.bytes');
+    assert.equal(await downloadedWarning.failure(),null);
+    const mixedZip=page.waitForEvent('download');
+    await page.locator('[data-action=zip]').click();
+    assert.equal(await (await mixedZip).failure(),null);
+    await page.locator('#crop-receipt').getByText(/manualClip.*待人工处理/).waitFor();
+    const mixedExport=page.waitForRequest(r=>r.url().endsWith('/api/export'));
+    await page.locator('[data-action=confirm-export]').click();
+    assert.deepEqual((await mixedExport).postDataJSON().ids,[await planRows.last().locator('[data-export-check]').getAttribute('data-export-check')]);
+    await modal.getByText('已导出（1）',{exact:true}).waitFor();
+    await modal.getByText(/validClip.*result2_m.bytes/).waitFor();
+    await modal.getByText('未导出（1）',{exact:true}).waitFor();
+    await modal.getByText(/manualClip.*待人工处理/).waitFor();
     assert.deepEqual(errors,[]);
+    await page.close();
     console.log('D 模式纯削与一键处理、双方案、批量居中、全遮盖修复、编辑及导出通过');
   }finally{
     await browser?.close();

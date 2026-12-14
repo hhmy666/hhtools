@@ -3,3 +3,5 @@
 *.sqlite3-wal
 *.sqlite3-shm
 .server.lock
+/运行数据/
+/输出模板/

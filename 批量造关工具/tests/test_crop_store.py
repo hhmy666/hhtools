@@ -39,6 +39,34 @@ class CropStoreTests(unittest.TestCase):
             self.store.finish(slot,args,result,None)
         return next(job for job in self.store.state()['jobs'] if job['id']==jid)
 
+    def test_pure_crop_warnings_allow_delivery_and_reopen_legacy_results(self):
+        raw = source_bytes('warning',[(2,5,0,-10),(3,5,1,-11),(7,5,0,-10),(7,5,1,-10)])
+        c, = self.run_crop(raw,params={'cropStrategy':'pure'})['candidates']
+        metric = c['metrics']
+        self.assertEqual(metric['deliveryErrors'],[])
+        self.assertFalse(batch_store.pending_manual_review(metric))
+        for prefix in ('悬空','全遮盖','A 有','B 有'):
+            self.assertTrue(any(w.startswith(prefix) for w in metric['structureWarnings']))
+        board = self.store.board(c['id'])
+        self.assertEqual(self.store.validate_draft(dict(id=c['id'],board=board))['errors'],[])
+        metric['crop']['manualReview'] = batch_store.tile_crop.manual_review(board,reason='纯削后有需要修补的结构，请检查阵型。')
+        metric['deliveryErrors'] = [w for w in metric['structureWarnings'] if w.startswith('悬空')]
+        with self.store.db:
+            self.store.db.execute('UPDATE candidates SET metrics=? WHERE id=?',(json.dumps(metric),c['id']))
+            self.store.db.execute('PRAGMA user_version=4')
+        self.store.db.close()
+        self.store = batch_store.Store(self.folder)
+        current, = self.store.state()['jobs'][0]['candidates']
+        self.assertFalse(batch_store.pending_manual_review(current['metrics']))
+        self.assertEqual(current['metrics']['deliveryErrors'],[])
+        request = dict(ids=[c['id']])
+        self.assertEqual(len(self.store.preview_export(request)['files']),1)
+        for zipped in (False,True):
+            with self.store.download(request,as_zip=zipped)[0] as stream:
+                self.assertTrue(stream.read())
+        path, = self.store.export(request)['files']
+        self.assertEqual(len(board_codec.decode(Path(path).read_bytes())['tiles']),3)
+
     def test_pure_crop_has_separate_plan_keeps_protected_sources_and_checks_absolute_frame(self):
         raw = source_bytes('pureFixture',[(2,5,0,-10),(4,5,0,-10),(6,5,0,-10),
                                          (8,5,0,-10),(14,5,0,-10),(8,17,0,-10)])
@@ -478,6 +506,43 @@ class CropStoreTests(unittest.TestCase):
         out = Path(self.store.export({'ids':[edited['id']]})['files'][0])
         self.assertEqual(board_codec.decode(out.read_bytes())['towers'][0]['direction'],1)
 
+    def test_preview_names_cover_unchecked_and_manual_without_authorizing_delivery(self):
+        manual = source_bytes('protected',[(2,5,0,10000),(4,5,0,-10),(6,5,0,-10),(8,5,0,-10)])
+        fit = source_bytes('good',[(4,6,0,-10),(6,6,0,-10),(5,6,1,-10)])
+        job = self.run_crop(manual,fit,params={'cropStrategy':'pure'})
+        blocked,valid = [c['id'] for c in job['candidates']]
+        request = dict(scope={'mode':'D','jobId':job['id']},ids=[],namingRule='custom')
+        names = {blocked:'custom',valid:'customv2'}
+        empty = self.store.preview_export(request)
+        self.assertEqual(empty['cropNames'],names)
+        self.assertEqual(empty['files'],[])
+        self.assertNotIn('previewToken',empty)
+        with self.assertRaisesRegex(ValueError,'勾选'):
+            self.store.export(request)
+        with self.assertRaisesRegex(ValueError,'待人工处理'):
+            self.store.preview_export(dict(request,ids=[blocked]))
+        preview = self.store.preview_export(dict(request,ids=[valid]))
+        self.assertEqual(preview['cropNames'],names)
+        self.assertEqual([Path(p).name for p in preview['files']],['customv2_m.bytes'])
+        with self.assertRaisesRegex(ValueError,'批次'):
+            self.store.preview_export(dict(request,scope={'mode':'D','jobId':'missing'}))
+
+    def test_interrupted_crop_export_reports_only_completed_files(self):
+        job = self.run_crop(*(source_bytes(name,[(4,y,0,-10),(6,y,0,-10),(5,y,1,-10)])
+                              for name,y in [('first',4),('second',6),('third',8)]))
+        request = dict(scope={'mode':'D','jobId':job['id']},ids=[c['id'] for c in job['candidates']])
+        preview = self.store.preview_export(request)
+        publish = self.store.export_one
+        def fail_second(row,*args):
+            if row['id']==request['ids'][1]:
+                raise OSError('模拟写入失败')
+            return publish(row,*args)
+        with patch.object(self.store,'export_one',fail_second), self.assertLogs(level='ERROR'), \
+                self.assertRaises(batch_store.PartialCropExport) as error:
+            self.store.export(dict(request,previewToken=preview['previewToken']))
+        self.assertEqual(error.exception.receipt['files'],preview['files'][:1])
+        self.assertEqual([Path(p).exists() for p in preview['files']],[True,False,False])
+
     def test_existing_crop_names_follow_settings_and_collisions_for_every_delivery(self):
         draft = source_bytes('BiG',[(3,4,0,-10)])
         fit = source_bytes('fit',[(4,5,0,-10),(6,5,0,-10),(5,5,1,-10)])
@@ -503,6 +568,7 @@ class CropStoreTests(unittest.TestCase):
         request = dict(ids=[second['id'],first['id']])
         preview = self.store.preview_export(request)
         self.assertEqual([Path(p).name for p in preview['files']],['bigv5_m.bytes','bigv4_m.bytes'])
+        self.assertEqual(preview['cropNames'],dict(zip(old_ids,['bigv2','bigv4','bigv5'])))
         request['previewToken'] = preview['previewToken']
         with self.store.download(request,as_zip=True)[0] as stream, zipfile.ZipFile(stream) as archive:
             for name in ('bigv5','bigv4'):
@@ -702,7 +768,9 @@ class CropStoreTests(unittest.TestCase):
         self.assertTrue(moved['metrics']['crop']['centered'])
         self.assertFalse(moved['metrics']['crop']['edited'])
         self.assertEqual(moved['metrics']['deliveryErrors'],first['metrics']['deliveryErrors'])
-        self.assertEqual(len(moved['metrics']['deliveryErrors']),4)
+        self.assertEqual(len(moved['metrics']['deliveryErrors']),1)
+        self.assertIn('总量',moved['metrics']['deliveryErrors'][0])
+        self.assertEqual(sum('成组' in w for w in moved['metrics']['structureWarnings']),3)
         original = self.store.board(first['id'])
         current = self.store.board(moved['id'])
         self.assertEqual(current['tiles'],[dict(t,x=t['x']+moved['dx'],y=t['y']+moved['dy']) for t in original['tiles']])

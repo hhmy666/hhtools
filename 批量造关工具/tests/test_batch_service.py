@@ -310,10 +310,25 @@ class BatchServiceTests(unittest.TestCase):
                  [('first.bytes',raw),('alias.bytes',alias),('copy.bytes',raw),('revision.bytes',revision)]]
         result = self.store.import_sources({'files':files})
         self.assertEqual(len(result['sources']),2)
-        self.assertEqual(result['duplicates'],[{'name':name,'kept':'sourceFirst'} for name in ('alias.bytes','copy.bytes')])
+        first = result['sources'][0]['id']
+        self.assertEqual(result['duplicates'],[
+            dict(name=name,templateId=tid,kept='sourceFirst',keptId=first,keptInput='first.bytes',reason=reason)
+            for name,tid,reason in [('alias.bytes','sourceAlias','sameContent'),('copy.bytes','sourceFirst','sameIdAndContent')]])
         self.assertNotEqual(result['sources'][0]['id'],result['sources'][1]['id'])
         self.assertEqual(len(self.store.state()['sources']),2)
         self.assertEqual(self.store.import_sources({'files':[files[0]]})['sources'],result['sources'][:1])
+
+    def test_repeat_repo_alias_points_to_original_board(self):
+        repo = self.root / 'templates'
+        repo.mkdir()
+        self.store.update_settings({'repo':str(repo)})
+        for name in ('first','alias'):
+            (repo / (name+'_m.bytes')).write_bytes(board_codec.encode(self.base,name))
+        result = self.store.import_sources({'ids':['first','alias','alias_m.bytes','first','missing']})
+        kept, = result['sources']
+        self.assertEqual([(d['templateId'],d['keptId'],d['reason']) for d in result['duplicates']],
+                         [('alias',kept['id'],'sameContent')]*2+[('first',kept['id'],'sameIdAndContent')])
+        self.assertEqual(result['errors'][0]['name'],'missing')
 
     def test_import_ids_upload_and_protect_repository(self):
         repo = self.root / 'templates'

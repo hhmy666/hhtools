@@ -106,17 +106,21 @@ def same_pieces(left, right):
             return False
     return True
 
-def fixed_face_errors(board):
+def fixed_face_warnings(board):
     fixed_faces = Counter(t['tile_id'] for t in board['tiles'] if 1000 <= t['tile_id'] <= 9999)
     return [f'固定图案 {kind} 有 {amount} 张，还差 {-amount % 3} 张成组'
             for kind, amount in sorted(fixed_faces.items()) if amount % 3]
 
 def crop_group_errors(board):
-    errors = engine.edit_errors(board) + fixed_face_errors(board)
     count = len(board['tiles'])
     if not count or count % 3:
-        errors.append(f'总量有 {count} 张，需为非零的 3 的倍数')
-    return errors
+        return [f'总量有 {count} 张，需为非零的 3 的倍数才能成组']
+    return []
+
+def pure_blockers(warnings, source):
+    # Keep support and coverage in the layout scoring, never in the delivery gate.
+    alerts = {w for w in pure_crop.structural_alerts(warnings) if not w.startswith(('全遮盖：','悬空：'))}
+    return alerts - pure_crop.issues(source) if alerts else set()
 
 def crop_structure_errors(board, target_columns=None, *, strategy=None):
     errors = []
@@ -164,7 +168,7 @@ def restore_crop_flags(board, source):
                 head.pop('protected',None)
     return board
 
-def review_bytes(mode, board, name, source, source_raw, measured=None, params=None, *, manual=False):
+def review_bytes(mode, board, name, source, source_raw, measured=None, params=None, *, manual=False, optimize_groups=False):
     checked_board(board)
     raw = board_codec.encode(board, name, source_raw, crop=mode=='D')
     reread = board_codec.decode(raw)
@@ -186,7 +190,11 @@ def review_bytes(mode, board, name, source, source_raw, measured=None, params=No
         warnings = engine.validate(reread,source,board,check_groups=False,check_tower_depth=False,crop_projection=True)
         errors = crop_errors(reread,params.get('targetColumns'),strategy=params.get('cropStrategy'))
         if params.get('cropStrategy')=='pure':
-            errors.extend(sorted(pure_crop.structural_alerts(warnings)-pure_crop.issues(source)))
+            errors.extend(sorted(pure_blockers(warnings,source)))
+        # Generation still searches for playable groups. Export needs only a complete total.
+        grouping = errors if optimize_groups else warnings
+        grouping.extend(engine.edit_errors(reread))
+        grouping.extend(fixed_face_warnings(reread))
         return raw,errors,warnings
     if measured and not {'revealDelta','towerA','towerB'}.issubset(measured):
         measured = None  # Older snapshots predate these measures.
@@ -217,7 +225,7 @@ def require_review_complete(metrics):
 
 
 def crop_fit_candidate(board, source, source_raw, name, params):
-    raw,errors,warnings = review_bytes('D',board,name,source,source_raw,params=params)
+    raw,errors,warnings = review_bytes('D',board,name,source,source_raw,params=params,optimize_groups=True)
     return board_codec.content_digest(raw),errors,warnings
 
 
@@ -343,7 +351,9 @@ def refresh_crop_plans(pair):
     plan = second['cropPlan']
     grouping = plan.get('kind')=='grouping'
     if grouping:
-        comparable = bool(first['deliveryErrors']) and not second['deliveryErrors'] and extra>0
+        def needs_grouping(metric):
+            return bool(metric['deliveryErrors'] or metric['a']%3 or metric['b']%3)
+        comparable = needs_grouping(first) and not needs_grouping(second) and extra>0
     else:
         comparable = (extra>=0 and not first['deliveryErrors'] and not second['deliveryErrors']
                       and second['towerCount']>=2
@@ -364,12 +374,13 @@ def pure_crop_plan(source, source_raw, name, params, checkpoint):
     board,report = pure_crop.clip(source,target,checkpoint)
     board,moves = pure_crop.align(board,target,checkpoint)
     _,errors,warnings = crop_fit_candidate(board,source,source_raw,name,params)
-    if errors and not pure_crop.structural_alerts(warnings)-pure_crop.issues(source):
+    blockers = pure_blockers(warnings,source)
+    if errors and not blockers:
         completed = complete_crop_groups(board,source,source_raw,name,params,warnings,checkpoint)
         if completed:
             report['repairRemoved'] = len(board['tiles'])-len(completed['tiles'])
             board = completed
-    if pure_crop.issues(board)-pure_crop.issues(source):
+    if blockers:
         report['manualReview'] = tile_crop.manual_review(board,target,reason='纯削后有需要修补的结构，请检查阵型。')
     report.update(after=list(tile_crop.projection_dimensions(board)),alignmentMoves=moves,
                   removed=len(source['tiles'])-len(board['tiles']))
@@ -484,6 +495,11 @@ CREATE TABLE IF NOT EXISTS history(
     geometry TEXT PRIMARY KEY, path TEXT NOT NULL, sha TEXT NOT NULL);
 """
 
+class PartialCropExport(ValueError):
+    def __init__(self, message, folder, files):
+        super().__init__(message)
+        self.receipt = dict(output=str(folder), files=files)
+
 class DeliveredContentConflict(ValueError):
     def __init__(self, candidate, delivered):
         self.delivered = delivered
@@ -596,9 +612,9 @@ class Store:
             if self.db.execute('PRAGMA user_version').fetchone()[0] == 1:
                 self.recover_crop_center_actions()
                 self.db.execute('PRAGMA user_version=2')
-            if self.db.execute('PRAGMA user_version').fetchone()[0] in (2,3):
+            if self.db.execute('PRAGMA user_version').fetchone()[0] in (2,3,4):
                 self.refresh_crop_sizes()
-                self.db.execute('PRAGMA user_version=4')
+                self.db.execute('PRAGMA user_version=5')
             previous_output = json.loads(self.db.execute("SELECT value FROM settings WHERE key='output'").fetchone()[0])
             if isinstance(previous_output,str):
                 # Before portable preferences, both automatic and custom paths were strings.
@@ -687,6 +703,12 @@ class Store:
             metrics['crop'].update(before=list(tile_crop.projection_dimensions(source)),after=list(tile_crop.projection_dimensions(board)),
                                    targetColumns=params.get('targetColumns'),scale=tile_crop.reference_scale(board,params.get('targetColumns')))
             _,errors,warnings = review_bytes('D',board,row['name'],source,row['raw'],params=params)
+            crop = metrics['crop']
+            if pending_manual_review(metrics):
+                if 'clipRemoved' in crop and not crop.get('edited') and not pure_blockers(warnings,source):
+                    del crop['manualReview']
+                elif not errors:
+                    crop['manualReview']['pending'] = False
             metrics.update(deliveryErrors=errors,structureWarnings=warnings)
             self.update_crop_metrics(row,metrics)
 
@@ -790,12 +812,6 @@ class Store:
 
     def candidate_summary(self, row, name=None):
         metrics = json.loads(row['metrics'])
-        if 'crop' in metrics and metrics.get('count', 0) > metrics.get('a', 0) + metrics.get('b', 0):
-            # A pre-existing revision may predate the fixed-face grouping check.
-            raw_board = row['board'] if 'board' in row.keys() else self.db.execute(
-                'SELECT board FROM candidates WHERE id=?',(row['id'],)).fetchone()[0]
-            errors = metrics.setdefault('deliveryErrors', [])
-            errors.extend(issue for issue in fixed_face_errors(json.loads(raw_board)) if issue not in errors)
         summary = {'id':row['id'], 'name':name or row['name'], 'sourceId':row['source'], 'parentId':row['parent'],
                    'metrics':metrics}
         if 'crop' in metrics:
@@ -852,9 +868,16 @@ class Store:
             raise ValueError('请选择或输入 1–500 个模板。')
         repo = self.get_settings()['repo']
         sources, errors, duplicates = {}, [], []
-        imported_files = {}
+        imported_files, first_inputs = {}, {}
+
+        def record_merge(label, template_id, content):
+            kept = sources[content]
+            duplicates.append({'name':label,'templateId':template_id,'kept':kept['name'],
+                               'keptId':kept['id'],'keptInput':first_inputs[content],
+                               'reason':'sameIdAndContent' if template_id == kept['name'] else 'sameContent'})
+
         for is_file, item in [(True, f) for f in files] + [(False, s) for s in repo_ids]:
-            label = str(item.get('name', '上传文件')) if is_file and isinstance(item, dict) else str(item)[:140] if not is_file else '上传文件'
+            label = str(item.get('name', '上传文件')) if is_file and isinstance(item, dict) else item[:188] if not is_file else '上传文件'
             try:
                 if is_file:
                     if not isinstance(item, dict) or not isinstance(item.get('data'), str):
@@ -870,7 +893,7 @@ class Store:
                         raise ValueError('模板 ID 含无效字符。')
                     filename = item if item.endswith('.bytes') else item + '_m.bytes'
                     if filename in imported_files:
-                        duplicates.append({'name':label,'kept':imported_files[filename]})
+                        record_merge(label,*imported_files[filename])
                         continue
                     path = (Path(repo) / filename).resolve()
                     if path.parent != Path(repo).resolve() or not path.is_file():
@@ -881,12 +904,14 @@ class Store:
                     raise ValueError('模板为空或超过 2 MiB。')
                 content = board_codec.content_digest(raw)
                 if content in sources:
-                    board_codec.decode_id(raw)
-                    duplicates.append({'name':label,'kept':sources[content]['name']})
+                    template_id = board_codec.decode_id(raw)
+                    record_merge(label,template_id,content)
                 else:
                     sources[content] = self.import_one(raw,content)
+                    first_inputs[content] = label
+                    template_id = sources[content]['name']
                 if not is_file:
-                    imported_files[filename] = sources[content]['name']
+                    imported_files[filename] = (template_id,content)
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 errors.append({'name':label, 'error':str(exc)})
         if not sources:
@@ -1451,7 +1476,7 @@ class Store:
             max_source,max_candidate = self.db.execute('SELECT (SELECT coalesce(max(rowid),0) FROM sources),'
                 '(SELECT coalesce(max(rowid),0) FROM candidates)').fetchone()
             presets = [dict(row) for row in self.db.execute('SELECT id,name,mode FROM presets ORDER BY rowid DESC')]
-            return {'apiVersion':35,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
+            return {'apiVersion':38,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
                     'jobs':list(jobs.values()), 'sources':sources, 'settings':settings,
                     'historyCount':history_count, 'schedulerError':self.scheduler_error}
 
@@ -2029,7 +2054,7 @@ class Store:
             head = row['retained_from'] if mode != 'D' else None
         return mode,batches
 
-    def planned_exports(self, body):
+    def planned_exports(self, body, *, preview_names=None):
         settings = self.get_settings()
         output = body.get('output')
         if output is not None and output!='':
@@ -2039,22 +2064,22 @@ class Store:
         folder = self.check_output(settings)
         if folder.exists() and not folder.is_dir():
             raise ValueError('本次输出路径需要是目录。')
-        plans = self.plan_delivery(body,settings['namingRules'],folder)
+        plans = self.plan_delivery(body,settings['namingRules'],folder,preview_names=preview_names)
         snapshot = dump([str(folder),body.get('scope'),[(cid,base,name) for cid,base,name,_ in plans]]).encode()
         token = hmac.new(self.export_key,snapshot,hashlib.sha256).hexdigest()
         return folder,plans,token
 
-    def plan_delivery(self, body, rules, folder=None):
+    def plan_delivery(self, body, rules, folder=None, *, preview_names=None):
         self.flush_download_receipt()
         ids = ids_in(body,'ids',5000)
-        if not ids:
-            raise ValueError('请先勾选候选。')
         override = valid_rule(body['namingRule']) if 'namingRule' in body else None
         plans,occupied = [],set()
         next_versions = {}
         selected,by_geometry = [],{}
         with self.lock:
             scope = self.delivery_scope(body)
+            if not ids and (preview_names is None or scope[0]!='D'):
+                raise ValueError('请先勾选候选。')
             for cid in ids:
                 row = self.db.execute("""SELECT c.id,c.job,c.name,c.parent,c.geometry,c.source AS source_id,s.name AS source,j.mode FROM candidates c JOIN jobs j
                     ON c.job=j.id LEFT JOIN sources s ON c.source=s.id WHERE c.id=?""",(cid,)).fetchone()
@@ -2075,11 +2100,19 @@ class Store:
                 by_geometry.setdefault(row['geometry'],[]).append(row)
         crop_names,crop_name_errors = {},{}
         crop_jobs = dict.fromkeys(row['job'] for row in selected if row['mode']=='D')
+        if not ids:
+            # A scoped D preview can name the table without authorizing any delivery.
+            crop_jobs = dict.fromkeys(scope[1])
         for job in crop_jobs:
             names,errors = self.crop_result_names(job,rules.get('D','') if override is None else override,
                                                  folder,occupied,next_versions)
             crop_names.update(names)
             crop_name_errors.update(errors)
+        if preview_names is not None:
+            if not ids and crop_name_errors:
+                raise ValueError(next(iter(crop_name_errors.values())))
+            preview_names.update({cid:plan[1] for cid,plan in crop_names.items()})
+            preview_names.update(dict.fromkeys(crop_name_errors,'待调整命名规则'))
         for row in selected:
             if row['mode']=='D':
                 cid = row['id']
@@ -2146,6 +2179,8 @@ class Store:
                     if not files:
                         raise
                     message = f'已完成 {len(files)}/{len(plans)} 份，{name} 导出中断，已完成的文件保留，可重试。{exc}'
+                    if (body.get('scope') or {}).get('mode')=='D':
+                        raise PartialCropExport(message,folder,files) from exc
                     raise (OSError if isinstance(exc,OSError) else ValueError)(message) from exc
             return {'files':files,'output':str(folder)}
 
@@ -2217,9 +2252,14 @@ class Store:
 
     def preview_export(self, body):
         with self.history_lock,self.export_lock:
-            folder,plans,token = self.planned_exports(body)
-            return {'files':[str(folder/(name+'_m.bytes')) for _,_,name,_ in plans],
-                    'output':str(folder),'previewToken':token}
+            names = {}
+            folder,plans,token = self.planned_exports(body,preview_names=names)
+            result = {'files':[str(folder/(name+'_m.bytes')) for _,_,name,_ in plans],'output':str(folder)}
+            if names:
+                result['cropNames'] = names
+            if plans:
+                result['previewToken'] = token
+            return result
 
     def claim_name(self, candidate, base, name, sha):
         self.db.execute('INSERT OR IGNORE INTO issued_names VALUES(?,?,?,?)',(name,candidate,base,sha))

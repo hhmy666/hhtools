@@ -39,7 +39,7 @@ async function run(){
           return route.fulfill({status:503,json:{error:'刷新失败'}});
         }
         if(resource==='/api/state')return route.fulfill({json:{
-          apiVersion:35,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
+          apiVersion:38,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
         }});
         if(resource==='/api/import'){
           const {files,ids}=route.request().postDataJSON();
@@ -49,7 +49,8 @@ async function run(){
             ...files.map(file=>file.name.replace('_m.bytes',''))].map(name=>({id:'s_'+name,name,metrics}));
           for(const row of added)if(!sources.some(previous=>previous.id===row.id))sources.push(row);
           const errors=ids.includes('missingID')?[{name:'missingID',error:'仓库未找到该模板。'}]:[];
-          const duplicates=ids.includes('sameBoard')?[{name:'sameBoard',kept:'backgroundOK'}]:[];
+          const duplicates=ids.includes('sameBoard')?[{name:'sameBoard',templateId:'sameBoard',kept:'backgroundOK',
+            keptId:'s_backgroundOK',keptInput:'backgroundOK',reason:'sameContent'}]:[];
           return route.fulfill({json:{sources:added,errors,duplicates}});
         }
         if(resource==='/api/jobs'||resource==='/api/control'){
@@ -379,12 +380,16 @@ async function run(){
         await page.waitForURL('**/#config/A');
         const summary=page.getByRole('region',{name:'本次导入'});
         await summary.getByText('成功 1 份 · 合并重复 1 份 · 失败 1 份',{exact:true}).waitFor();
-        await summary.locator('summary').click();
+        await summary.getByText(/查看合并明细/).click();
+        await summary.getByText(/ID 不同，牌面内容相同/).waitFor();
+        await summary.getByText(/查看失败项/).click();
         await summary.getByText('missingID',{exact:true}).waitFor();
         await summary.getByText(/仓库未找到该模板/).waitFor();
         await page.reload();
         await summary.getByText('成功 1 份 · 合并重复 1 份 · 失败 1 份',{exact:true}).waitFor();
-        await summary.locator('summary').click();
+        await summary.getByText(/查看合并明细/).click();
+        await summary.getByText('sameBoard',{exact:true}).waitFor();
+        await summary.getByText(/查看失败项/).click();
         await summary.getByText('missingID',{exact:true}).waitFor();
         await page.locator('[data-action=back-entry]').click();
         await page.locator('[data-import-tab=files]').click();
@@ -456,7 +461,7 @@ async function run(){
         await page.getByRole('button',{name:/已有相同成品/}).hover();
         await page.getByRole('tooltip').getByText(/previousDelivery/).waitFor();
         assert.equal(await page.locator('[data-download=duplicateD]').isDisabled(),true);
-        await page.getByRole('button',{name:'选择推荐方案'}).click();
+        await page.getByRole('button',{name:'仅全选推荐方案'}).click();
         await page.locator('#export-files').getByText(/choiceD_m.bytes/).waitFor();
         assert.deepEqual(exportIds,['choiceD']);
         await page.goto('http://batch.test/#review/isolatedC');
