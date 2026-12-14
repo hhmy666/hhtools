@@ -154,7 +154,7 @@ function note(message,error=false,source='') {
   box.dataset.source=source;box.textContent=message; box.classList.toggle('error',error);
   notificationTimer=setTimeout(()=>{box.textContent='';},error?11000:5000);
 }
-const minimumApiVersion=38;
+const minimumApiVersion=39;
 async function requireCurrentService(){
   if(!stateCursor)await syncTail;
   if(Number(data.apiVersion||0)<minimumApiVersion)throw new Error('请重新启动批量造关工具并刷新页面，以使用新版后台。');

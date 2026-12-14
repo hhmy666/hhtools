@@ -1,5 +1,5 @@
 const dirs = [[0,-1],[-1,0],[0,1],[1,0]];
-export const cropFrame=Object.freeze({width:12,height:14});
+export const cropFrame=Object.freeze({width:12,height:14,downLimit:16});
 const fonts = '"Inter Local","Source Han Sans SC Local",sans-serif';
 const cache = new WeakMap();
 export const xy = t => t.x+','+t.y;
@@ -13,7 +13,7 @@ export const projection = (t,tower,mode,depth=t.z) => {
 export function cropDimensions(board){
   if(!board.tiles.length)return null;
   const stacks=new Map(board.towers.map(head=>[xy(head),{head,count:0}]));
-  let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+  let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity,downEnd=0;
   // Work in fifths of a grid interval. For each straight tower, its first
   // and last 2×2 faces give the exact extrema even when source Z has gaps.
   function face(x,y){
@@ -28,10 +28,14 @@ export function cropDimensions(board){
   for(const {head,count} of stacks.values()){
     if(count<2)continue;
     const [dx,dy]=dirs[head.direction];
-    face(head.x*5+dx*(count-1),head.y*5+dy*(count-1));
+    const tipY=head.y*5+dy*(count-1);
+    face(head.x*5+dx*(count-1),tipY);
+    if(dy===1)downEnd=Math.max(downEnd,tipY+5);
   }
   const width=(right-left)/5,height=(bottom-top)/5;
-  return {width,height,fits:width<=cropFrame.width&&height<=cropFrame.height};
+  const size={width,height,fits:width<=cropFrame.width&&height<=cropFrame.height};
+  if(downEnd>cropFrame.downLimit*5)size.downOverflow=downEnd/5;
+  return size;
 }
 export function invalidate(board){cache.delete(board);}
 // Use the scorer's integer coordinate system. One tile spans two anchor steps.
@@ -186,8 +190,8 @@ export function outlineSegments(board,options={}){
 }
 const colors={field:'#e0f8e2',open:'#fffbed',covered:'#77786d',border:'#937c47',ink:'#765217',
   fullyCovered:'#b42338',floating:'#245edb'};
-export function drawBackdrop(canvas,mode){
-  const {w,h,unit,left,top}=frame(canvas),dpr=window.devicePixelRatio||1;
+export function drawBackdrop(canvas,mode,minPixelRatio=1){
+  const {w,h,unit,left,top}=frame(canvas),dpr=Math.max(minPixelRatio,window.devicePixelRatio||1);
   const width=Math.round(w*dpr),height=Math.round(h*dpr);
   if(canvas.width!==width)canvas.width=width;
   if(canvas.height!==height)canvas.height=height;
@@ -216,7 +220,7 @@ function tileBorder(g,x,y,side,inset,width,color){
 }
 export function drawBoard(canvas,board,opt={}){
   if(!canvas||!board)return;
-  const {g,unit}=drawBackdrop(canvas,opt.mode);
+  const {g,unit}=drawBackdrop(canvas,opt.mode,opt.minPixelRatio);
   const {order,state}=boardState(board,opt),locked=new Set(opt.lockedIndices||[]),side=2*unit;
   for(const i of order){
     const t=board.tiles[i],f=state[i],x=f.x/scale*unit,y=f.y/scale*unit;

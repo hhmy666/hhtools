@@ -6,12 +6,16 @@ from itertools import product
 import math
 
 from engine import VECTORS, _hits, _rect
-from tower_packing import aligned_corners, best_pack, paired_flanks, side_line
+from tower_packing import SCALE, aligned_corners, best_pack, down_end_units, paired_flanks, side_line
 
-SCALE = 5  # A tower advances one fifth of an interval per additional tile.
 DOWN_TOWER_LIMIT = 16
 FRAME_INTERVALS = (12, 14)
 DOWN = 2
+
+
+def _down_room(y, count):
+    """Remaining fifths, one per extra tile or SCALE per row of translation."""
+    return DOWN_TOWER_LIMIT * SCALE - down_end_units(y, count)
 
 
 class ManualCropRequired(ValueError):
@@ -128,7 +132,7 @@ def reference_scale(board, target_columns=None):
     base = min(18, max(14, width))
     target = REFERENCE_TARGET_COLUMNS if target_columns is None else target_columns
     columns = scaled_columns(width, target)
-    down_end = max((g.anchor[1] + 1 + g.count / SCALE for g in groups if g.direction == DOWN), default=0)
+    down_end = max((down_end_units(g.anchor[1], g.count) / SCALE for g in groups if g.direction == DOWN), default=0)
     available_width, available_height = REFERENCE_BOARD_SIZE
 
     def grid_width(cols):
@@ -153,7 +157,7 @@ def fit_errors(board, target_columns=None):
         errors.append(f'实际宽度 {width} 列，按目标列数 {target} 牌面不会放大，请将宽度收至 {limit} 列以内')
     for g in groups:
         if g.direction == DOWN:
-            end = (g.anchor[1] + 1) * SCALE + g.count
+            end = down_end_units(g.anchor[1], g.count)
             if end > DOWN_TOWER_LIMIT * SCALE:
                 errors.append(f'向下塔 {g.anchor} 共 {g.count} 张，末端 {end / SCALE:g} 行，超过 {DOWN_TOWER_LIMIT} 行')
     return errors
@@ -177,7 +181,7 @@ def manual_review(board, target_columns=None, *, reason, pending=True):
     down_towers = []
     for g in groups:
         if g.direction == DOWN:
-            end = ((g.anchor[1] + 1) * SCALE + g.count) / SCALE
+            end = down_end_units(g.anchor[1], g.count) / SCALE
             if end > DOWN_TOWER_LIMIT:
                 down_towers.append(dict(x=g.anchor[0], y=g.anchor[1], end=end, limit=DOWN_TOWER_LIMIT,
                                         excess=round(end - DOWN_TOWER_LIMIT, 1)))
@@ -209,7 +213,7 @@ def _center_shift(board, *, center_visible=True):
         if axis == 1:
             for group in groups:
                 if group.direction == DOWN:
-                    high = min(high, (DOWN_TOWER_LIMIT - 1 - group.anchor[1]) - math.ceil(group.count / SCALE))
+                    high = min(high, _down_room(group.anchor[1], group.count) // SCALE)
         if low > high:
             raise ValueError('当前模板的牌面、展开塔体和安全边界没有共同的整体平移范围')
 
@@ -265,8 +269,7 @@ def _keep_count(group, dy):
         return group.count
     count = _projection_cap(group)
     if group.direction == DOWN:
-        # (y + dy + 1) + count / 5 <= 16, calculated exactly.
-        count = min(count, SCALE * (DOWN_TOWER_LIMIT - group.anchor[1] - dy - 1))
+        count = min(count, 1 + _down_room(group.anchor[1] + dy, 1))
     return count if count >= 2 else 0
 
 
@@ -504,7 +507,7 @@ def _avoid_board_edges(kept, shift, canvas):
                 bounds[axis] = [max(low, math.ceil(-rect[axis] - 1e-8)),
                                 min(high, math.floor(canvas[axis] + 1 - rect[axis+2] + 1e-8))]
         if g.direction == DOWN:
-            bounds[1][1] = min(bounds[1][1], DOWN_TOWER_LIMIT - 1 - g.anchor[1] - math.ceil(n / SCALE))
+            bounds[1][1] = min(bounds[1][1], _down_room(g.anchor[1], n) // SCALE)
     return tuple(max(low, min(d, high)) if low <= high else d
                  for d, (low, high) in zip(shift, bounds))
 

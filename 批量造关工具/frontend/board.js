@@ -762,7 +762,7 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
   const geometry=element('div',null,'be-geometry');
   container.insertBefore(geometry,compare);geometry.append(compare,summary);
   let issueStates=[],updateIssueSelection;
-  function options(){return {mode,layer:Number(slider.value),onlyLayer:single.checked};}
+  function options(){return {mode,minPixelRatio:2,layer:Number(slider.value),onlyLayer:single.checked};}
   function paint(){
     if(disposed)return;const opt=options();
     function draw(view,b,changed,extra){
@@ -772,7 +772,8 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
         const size=cropDimensions(b),label=view===current&&editing?'草稿外框':'模板外框';
         const fit=size?(size.fits?'符合':'超过')+` ${cropFrame.width} × ${cropFrame.height} 间隔`:'暂无牌';
         const measure=element('strong',label+' '+(size?size.width+' × '+size.height+' 格':'—')+' · '+fit);
-        measure.className='be-projected-size';measure.dataset.fits=String(size?.fits??'');
+        if(size?.downOverflow)measure.append(` · 向下塔末端 ${size.downOverflow} 行，超过 ${cropFrame.downLimit} 行`);
+        measure.className='be-projected-size';measure.dataset.fits=String(size?size.fits&&!size.downOverflow:'');
         view.foot.prepend(measure,' · ');
       }
     }

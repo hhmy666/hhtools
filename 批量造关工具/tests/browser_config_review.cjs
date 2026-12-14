@@ -39,7 +39,7 @@ async function run(){
           return route.fulfill({status:503,json:{error:'刷新失败'}});
         }
         if(resource==='/api/state')return route.fulfill({json:{
-          apiVersion:38,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
+          apiVersion:39,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
         }});
         if(resource==='/api/import'){
           const {files,ids}=route.request().postDataJSON();

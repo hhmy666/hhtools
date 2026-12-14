@@ -39,6 +39,27 @@ class CropStoreTests(unittest.TestCase):
             self.store.finish(slot,args,result,None)
         return next(job for job in self.store.state()['jobs'] if job['id']==jid)
 
+    def test_reopen_v5_rechecks_down_tower_without_changing_board(self):
+        raw = source_bytes('exactEnd', [(3,14,z,-10) for z in range(6)],
+                           [dict(x=3,y=14,direction=2)])
+        candidate, = self.run_crop(raw,params={'cropStrategy':'pure'})['candidates']
+        cid = candidate['id']
+        board = self.store.board(cid)
+        self.assertEqual(len(board['tiles']),6)
+        metric = candidate['metrics']
+        metric['deliveryErrors'] = ['向下塔末端 16.2 行，超过 16 行']
+        metric['crop']['manualReview'] = dict(reason='旧版越界',pending=True)
+        with self.store.db:
+            self.store.db.execute('UPDATE candidates SET metrics=? WHERE id=?',(json.dumps(metric),cid))
+            self.store.db.execute('PRAGMA user_version=5')
+        self.store.db.close()
+        self.store = batch_store.Store(self.folder)
+        current, = self.store.state()['jobs'][0]['candidates']
+        self.assertEqual(current['metrics']['deliveryErrors'],[])
+        self.assertFalse(batch_store.pending_manual_review(current['metrics']))
+        self.assertEqual(self.store.board(cid),board)
+        self.assertEqual(len(self.store.preview_export(dict(ids=[cid]))['files']),1)
+
     def test_pure_crop_warnings_allow_delivery_and_reopen_legacy_results(self):
         raw = source_bytes('warning',[(2,5,0,-10),(3,5,1,-11),(7,5,0,-10),(7,5,1,-10)])
         c, = self.run_crop(raw,params={'cropStrategy':'pure'})['candidates']

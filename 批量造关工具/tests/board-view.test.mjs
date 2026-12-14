@@ -38,6 +38,13 @@ test('D 模式外框计入四向展开的 2×2 牌面，用塔深度计五分之
   assert.equal(cropDimensions({tiles:[],towers:[]}),null);
 });
 
+test('向下塔按首张零偏移校验，外框合格时也能识别末端越界',()=>{
+  const board={tiles:Array.from({length:6},(_,z)=>tile(3,14,z)),towers:[{x:3,y:14,direction:2}]};
+  assert.deepEqual(cropDimensions(board),{width:2,height:3,fits:true});
+  board.tiles.push(tile(3,14,6));
+  assert.deepEqual(cropDimensions(board),{width:2,height:3.2,fits:true,downOverflow:16.2});
+});
+
 test('原模板轮廓包含逐层展开的九张塔牌，点选也使用同一坐标',()=>{
   const board={tiles:Array.from({length:9},(_,z)=>tile(8,9,z)),towers:[{x:8,y:9,direction:3}]};
   const xs=outlineSegments(board).flatMap(([x,,xx])=>[x,xx]);

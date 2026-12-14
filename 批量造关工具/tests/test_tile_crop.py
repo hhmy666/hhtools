@@ -125,7 +125,7 @@ def exhaustive_count(source, target=None):
                 if min(xs)<0 or min(ys)<0 or max(xs)>=source['width'] or max(ys)>=source['height']:
                     continue
                 dy = 0
-            if any(dirs[i] == 2 and (anchors[i][1]+dy+1)*5+counts[i] > 80 for i in kept):
+            if any(dirs[i] == 2 and (anchors[i][1]+dy+1)*5+counts[i]-1 > 80 for i in kept):
                 continue
             if any(counts[i]>k for i,k in invalid_faces):
                 continue
@@ -142,12 +142,12 @@ class TileCropTests(unittest.TestCase):
                        [(12,8,9,3),(2,9,5,3),(13,14,9,2),(13,10,2,3)])
         clipped,report = pure_crop.clip(source)
         self.assertEqual([(h['x'],h['y'],h['direction']) for h in clipped['towers']],[(12,8,3),(13,14,2)])
-        self.assertEqual([g.count for g in _groups(clipped) if g.direction is not None],[6,5])
+        self.assertEqual([g.count for g in _groups(clipped) if g.direction is not None],[6,6])
         self.assertEqual([(t['x'],t['y']) for t in clipped['tiles'][:2]],[(3,5),(13,5)])
-        self.assertEqual(report['clipRemoved'],len(source['tiles'])-13)
+        self.assertEqual(report['clipRemoved'],len(source['tiles'])-14)
         self.assertEqual(report['removedTowers'],2)
         self.assertFalse(pure_crop.frame_errors(clipped))
-        self.assertEqual(projection_dimensions(clipped),(12,11.8))
+        self.assertEqual(projection_dimensions(clipped),(12,12))
 
     def test_pure_alignment_moves_an_anchor_by_one_without_adding_structure_issues(self):
         source = board([(4,5,0),(12,5,0),(5,11,0),(12,11,0)])
@@ -217,19 +217,29 @@ class TileCropTests(unittest.TestCase):
                                  [(2, expected_y), (2, expected_y+12), (1, expected_y+3)])
                 self.assertFalse(is_centered(cropped))
 
+    def test_down_tower_base_at_y14_has_five_free_steps(self):
+        exact = board([(x,3,0) for x in (3,8,13)], [(3,14,6,2)])
+        self.assertEqual(projection_dimensions(exact), (12,14))
+        self.assertEqual(fit_errors(exact), [])
+        self.assertEqual(pure_crop.frame_errors(exact), [])
+        over = board([(x,4,0) for x in (3,8,13)], [(3,14,7,2)])
+        self.assertEqual(projection_dimensions(over), (12,13.2))
+        self.assertIn('16.2', fit_errors(over)[0])
+        self.assertTrue(pure_crop.frame_errors(over))
+
     def test_only_down_tower_prefix_is_trimmed_at_absolute_sixteenth_row(self):
         b = board(towers=[(3, 14, 7, 2), (9, 14, 7, 3)])
         b['towers'][0]['protected'] = True
         b['tiles'][4]['protected'] = True
-        self.assertIn('16.4', fit_errors(b)[0])
+        self.assertIn('16.2', fit_errors(b)[0])
         cropped, r = optimize(b)
-        self.assertEqual(r['after'], [9.2, 2.8])
+        self.assertEqual(r['after'], [9.2, 3])
         self.assertEqual((r['removed'], r['trimmedTowerTiles'], r['shortenedTowers'], r['removedTowers']),
-                         (2, 2, 1, 0))
-        self.assertEqual([t['z'] for t in cropped['tiles'] if t['x'] == 3], list(range(5)))
+                         (1, 1, 1, 0))
+        self.assertEqual([t['z'] for t in cropped['tiles'] if t['x'] == 3], list(range(6)))
         self.assertEqual(cropped['towers'], b['towers'])
         self.assertEqual(fit_errors(cropped), [])
-        b['tiles'][5]['protected'] = True
+        b['tiles'][6]['protected'] = True
         with self.assertRaisesRegex(ValueError, '特殊牌|扩展字段'):
             optimize(b)
 
@@ -321,7 +331,7 @@ class TileCropTests(unittest.TestCase):
     def test_center_keeps_downward_end_inside_sixteenth_row(self):
         b = board(towers=[(8, 1, 61, 2)])
         centered, shift = center(b)
-        self.assertEqual(shift, (0, 1))
+        self.assertEqual(shift, (0, 2))
         self.assertEqual(fit_errors(centered), [])
         self.assertTrue(is_centered(centered))
 
@@ -441,7 +451,7 @@ class TileCropTests(unittest.TestCase):
         src['tiles'][3]['protected'] = True
         cropped, r = optimize(src)
         self.assertEqual(cropped['towers'], src['towers'])
-        self.assertEqual(cropped['tiles'], src['tiles'][:5])
+        self.assertEqual(cropped['tiles'], src['tiles'][:6])
         self.assertEqual(r['rotationScope'], 'none')
 
     def test_original_intersections_do_not_permit_new_intersecting_faces(self):
@@ -488,7 +498,7 @@ class TileCropTests(unittest.TestCase):
         def placements(tower):
             yield None
             for n, x, y, d in product(range(2, tower.count+1), range(6), range(6), range(4)):
-                if d == 2 and y+1+n/5 > 6:
+                if d == 2 and y+1+(n-1)/5 > 6:
                     continue
                 shapes = [_rect(x, y, n, d, client) for client in (True, False)]
                 if any(min(rect[:2]) < -1e-8 or max(rect[2:]) > 7+1e-8 for rect in shapes):

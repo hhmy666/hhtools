@@ -8,6 +8,14 @@ from functools import lru_cache
 from engine import VECTORS, _hits, _rect
 
 
+SCALE = 5
+
+
+def down_end_units(y, count):
+    """Bottom centerline in fifths. The base tile adds no offset."""
+    return (y + 1) * SCALE + (count - 1)
+
+
 @dataclass(frozen=True)
 class Shape:
     x: int
@@ -129,7 +137,7 @@ def _choices(g,x0,y0,occupied,locked,weights,frame,canvas,width_limit,down_limit
         for s in _catalog(count,frame,width_limit):
             x,y = x0+s.x,y0+s.y
             if (g.required and ((x,y)!=g.source or s.direction!=g.direction)
-                    or s.direction==2 and (y+1)*5+count>down_limit*5):
+                    or s.direction==2 and down_end_units(y,count)>down_limit*SCALE):
                 continue
             blocked = s.blocked & occupied
             if blocked & locked or sum((blocked & level).bit_count() for level in weights)+g.count-count>loss_limit:

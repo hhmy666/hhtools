@@ -254,6 +254,18 @@ print(json.dumps(dict(job=job,id=candidate['id'],manualJob=manual_job)))
     assert.equal(await table.locator('[data-export-check]:checked').count(),0);
     const ordered=await table.locator('[data-export-name]').allTextContents();
     await table.locator('[data-edit-now]').first().click();
+    const checkResolution=async()=>{
+      const boards=modal.locator('.be-card canvas');
+      await boards.nth(1).waitFor();
+      for(const canvas of await boards.all()){
+        const [width,height,w,h]=await canvas.evaluate(el=>{
+          const rect=el.getBoundingClientRect(),ratio=Math.max(2,devicePixelRatio);
+          return [el.width,el.height,Math.round(rect.width*ratio),Math.round(rect.height*ratio)];
+        });
+        assert.deepEqual([width,height],[w,h]);
+      }
+    };
+    await checkResolution();
     for(let i=0;i<ordered.length;i++){
       await modal.locator('.be-card h3 small').last().filter({hasText:ordered[i]}).waitFor();
       assert.equal(await modal.getByRole('button',{name:'上一候选'}).isDisabled(),i===0);

@@ -126,16 +126,25 @@ class CropRecordTests(unittest.TestCase):
         self.assertEqual(batch_store.crop_errors(board), [])
 
     def test_translate_full_board_when_turning_would_require_cutting(self):
+        # At 11 layers the rotated tower now fits exactly. At 14 it needs translation.
+        self.check_full_board(11, 180)
+        self.check_full_board(14, 0)
+
+    def check_full_board(self, height, rotation):
         anchors = [(7,13), (11,15), (5,11), (13,15), (5,7), (9,15), (7,11)]
-        towers = [(5,15,11,2), (11,13,3,0), (7,9,11,0)]
+        towers = [(5,15,height,2), (11,13,3,0), (7,9,height,0)]
         raw = (message(2, b'shift') + b''.join(tile(x,y,0,1001) for x,y in anchors)
                + tile(7,13,1,1001)
                + b''.join(tile(x,y,z,1001) for x,y,height,_ in towers for z in range(height))
                + b''.join(message(7, integer(1,x) + integer(2,y) + integer(3,d)) for x,y,_,d in towers))
         board, _, metric = batch_store.produce('D', raw, {}, 2, 'translated')
         self.assertEqual(metric['crop']['removed'], 0)
-        self.assertEqual(metric['crop']['boardShift'], [0, -3])
         self.assertEqual(metric['deliveryErrors'], [])
+        self.assertEqual(metric['crop']['rotation'], rotation)
+        if rotation:
+            self.assertEqual(len(board['tiles']), len(decode(raw)['tiles']))
+            return
+        self.assertEqual(metric['crop']['boardShift'], [0, -3])
         self.assertEqual([(t['x'], t['y'] + 3, t['z'], t['index']) for t in board['tiles']],
                          [(t['x'], t['y'], t['z'], t['index']) for t in decode(raw)['tiles']])
 
@@ -175,4 +184,4 @@ class CropRecordTests(unittest.TestCase):
                 self.assertEqual(len(review['protectedRecords']),count)
                 self.assertEqual(len(review['downTowers']),down)
                 for tower in review['downTowers']:
-                    self.assertEqual((tower['end'],tower['excess']),(16.8,0.8))
+                    self.assertEqual((tower['end'],tower['excess']),(16.6,0.6))
