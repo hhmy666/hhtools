@@ -168,7 +168,7 @@ class GenerationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 engine.generate('C',None,p,0)
 
-    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(),'real project fixtures unavailable')
+    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file() and (REAL/'ntxkd021_m.bytes').is_file(), "Optional project fixture unavailable")
     def test_real_sources_twelve_candidates_and_lineage(self):
         for file in ('hr0029_m.bytes','ntxkd021_m.bytes'):
             raw=(REAL/file).read_bytes()
@@ -189,7 +189,7 @@ class GenerationTests(unittest.TestCase):
                     fingerprints.add(engine.fingerprint(decoded))
                 self.assertEqual(len(fingerprints),12)
 
-    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(),'real project fixtures unavailable')
+    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(), "Optional project fixture unavailable")
     def test_counts_and_ordinary_only(self):
         src=decode((REAL/'hr0029_m.bytes').read_bytes())
         m=engine.metrics(src)
@@ -201,7 +201,7 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(result['b'],m['b']+9)
         self.assertEqual(result['count'],m['count'])
 
-    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(),'real project fixtures unavailable')
+    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(), "Optional project fixture unavailable")
     def test_zero_ratio_and_half_open_clear_towers_with_conserved_total(self):
         src=decode((REAL/'hr0029_m.bytes').read_bytes())
         for cfg in ({'towerRatio':0},{'towerRatioMin':0,'towerRatioMax':1}):
@@ -295,7 +295,7 @@ class GenerationTests(unittest.TestCase):
             self.assertIn('安全区',' '.join(engine.validate(bad,original)))
         self.assertIn('安全区',' '.join(engine.validate(original)))
 
-    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(),'real project fixtures unavailable')
+    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(), "Optional project fixture unavailable")
     def test_hr0029_seeds_a_evidence_and_tower_marker_conservation(self):
         src=decode((REAL/'hr0029_m.bytes').read_bytes())
         baseline=engine.metrics(src)
@@ -321,7 +321,7 @@ class GenerationTests(unittest.TestCase):
         t1['tile_id'],t2['tile_id']=t2['tile_id'],t1['tile_id']
         self.assertIn('塔内',' '.join(engine.validate_candidate('B',forged,src,params=p)))
 
-    @unittest.skipUnless((REAL/'ntxkd021_m.bytes').is_file(),'real project fixtures unavailable')
+    @unittest.skipUnless((REAL/'ntxkd021_m.bytes').is_file(), "Optional project fixture unavailable")
     def test_index_locks_and_source_relative_width_height_visible_area(self):
         src=decode((REAL/'ntxkd021_m.bytes').read_bytes())
         original=engine.metrics(src)
@@ -400,7 +400,7 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(compared['revealTimingChanged'],0)
         self.assertIn('揭露',' '.join(engine.validate_candidate('B',rearranged,source)))
 
-    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(),'real project fixtures unavailable')
+    @unittest.skipUnless((REAL/'hr0029_m.bytes').is_file(), "Optional project fixture unavailable")
     def test_explicit_quantity_and_index_change_report_after_edit(self):
         src=decode((REAL/'hr0029_m.bytes').read_bytes())
         cfg={'quantityMode':'ordinaryOnly','rules':{'b':{'mode':'increase','value':18}}}
@@ -433,10 +433,19 @@ class GenerationTests(unittest.TestCase):
                          'towerRatioMin':15,'towerRatioMax':20}),[])
         self.assertEqual(engine.preflight('C',None,{'rules':{'a':{'mode':'random','min':0,'max':90}}}),[])
 
-    @unittest.skipUnless((SPECIAL/'aipuzzlehr0008s5_m.bytes').is_file(),'real puzzle fixture unavailable')
     def test_protected_cards_keep_type_coordinates_index_and_unknown_fields(self):
-        raw=(SPECIAL/'aipuzzlehr0008s5_m.bytes').read_bytes()
-        # Add opaque future-schema data to an already protected real marker,
+        # Default to a local fixture with three fixed faces. A real puzzle
+        # can also be supplied explicitly for an additional integration run.
+        import os
+        sample=os.environ.get('BATCH_PUZZLE_FIXTURE')
+        if sample:
+            raw=Path(sample).read_bytes()
+        else:
+            puzzle=engine.generate('C',None,dict(a=72,b=0,towerCount=0,towerTiles=0),1)
+            for tile in puzzle['tiles'][:3]:
+                tile['tile_id']=1001
+            raw=encode(puzzle,'protected')
+        # Add opaque future-schema data to an already protected marker,
         # then compare bytes after generation, sorting and decode/encode.
         initial=decode(raw)
         marked=next(t['index'] for t in initial['tiles'] if t['protected'])

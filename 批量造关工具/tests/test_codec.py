@@ -61,11 +61,13 @@ class CodecTests(unittest.TestCase):
         import batch_store
         import engine
 
-        root=Path(__file__).resolve().parents[2]
-        editor=root/'关卡编辑器/后端'
-        fixture=Path(os.environ.get('BATCH_TEST_FIXTURES') or Path(__file__).with_name('fixtures')) / 'hr0029_m.bytes'
-        if not (editor/'store.py').is_file() or not fixture.is_file():
-            self.skipTest('独立编辑器和真实来源模板未安装')
+        import os
+        from codec.wire import int32
+
+        editor=os.environ.get('LEVEL_EDITOR_BACKEND')
+        fixture=Path(os.environ.get('BATCH_TEST_FIXTURES') or Path(__file__).with_name('fixtures'))/'hr0029_m.bytes'
+        if not fixture.is_file():
+            self.skipTest('本机未提供可选模板样本')
         source=fixture.read_bytes()
         for mode,params in [('A',{}),('B',{}),('C',dict(normalStyle='ring',baseArea=24,a=24,b=0,
                                                          layers=4,towerCount=0,towerTiles=0,symmetry='center'))]:
@@ -78,6 +80,16 @@ class CodecTests(unittest.TestCase):
                     for tile in board['tiles'][:3]:
                         tile['tile_id']=engine.B
                 data,_=batch_store.verified_bytes(mode,board,name,original,raw,scores,params,manual=mode=='C')
+                # Read the editor's wire contract independently of board_codec.decode.
+                fields=parse_fields(data)
+                self.assertEqual([f.value for f in fields if f.number==2],[name.encode()])
+                for tag,group,keys in [(6,'tiles',('x','y','z','tile_id')),(7,'towers',('x','y','direction'))]:
+                    rows=[parse_fields(f.value) for f in fields if f.number==tag]
+                    actual=[tuple(int32(row,n,required=n in (1,2,4),default=0)
+                                  for n in range(1,len(keys)+1)) for row in rows]
+                    self.assertCountEqual(actual,[tuple(t[k] for k in keys) for t in board[group]])
+                if not editor:
+                    continue
                 # The editor owns a different module named codec. Use its normal
                 # import path in a fresh interpreter, as its launcher does.
                 run=subprocess.run([sys.executable,'-B','-c',

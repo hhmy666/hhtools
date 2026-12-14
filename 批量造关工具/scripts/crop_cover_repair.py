@@ -1,37 +1,48 @@
-"""Run the shared low-disturbance repair on the current crop revision."""
-from functools import cache
-from pathlib import Path
-import sys
+"""Repair a crop revision locally without changing the source template."""
+from collections import Counter
 
 import board_codec
+from cover_repair.audit import audit_layout, group_errors
+from cover_repair.geometry import analyze
+from cover_repair.search import search_repair
 
 
-@cache
-def repair_engine():
-    sibling = Path(__file__).resolve().parents[2] / '全遮盖识别工具'
-    if not (sibling / 'covercheck' / 'repair.py').is_file():
-        raise ValueError('找不到同一项目下的「全遮盖识别工具」，无法运行自动修复。')
-    sys.path.append(str(sibling))
-    from covercheck.engine import analyze_bytes
-    from covercheck.repair import auto_repair
-    return analyze_bytes,auto_repair
+def _wire_order(tile):
+    return tile['z'], tile['y'], tile['x']
 
 
 def repair(board, name, source_raw):
-    analyze,auto_repair = repair_engine()
-    raw = board_codec.encode(board,name,source_raw,crop=True)
-    if not analyze(raw)['issues']:
-        return dict(status='unchanged',reason='未发现全遮盖，无需修复。')
-    result = auto_repair(raw)
-    if result['status']!='repaired':
+    raw = board_codec.encode(board, name, source_raw, crop=True)
+    original = analyze(board_codec.decode(raw))
+    if not original['issues']:
+        return dict(status='unchanged', reason='未发现全遮盖，无需修复。')
+
+    result = search_repair(original)
+    if result['status'] != 'repaired':
+        counts = Counter(t['tile_id'] for t in original['tiles'])
+        errors = group_errors(len(original['tiles']), counts)
+        if errors:
+            result['reason'] += '；原有问题仍需解决：' + '；'.join(errors)
         return result
 
-    # The shared repair refers to indices in the current serialized revision.
-    # Translate them back to the original source IDs used by the batch editor.
-    current_tiles = sorted(board['tiles'],key=lambda t:(t['z'],t['y'],t['x']))
-    repaired = board_codec.decode(result['raw'])
-    for tile,origin in zip(repaired['tiles'],result['origin_indices'],strict=True):
+    # Verify the serialized revision against its own record IDs first. The
+    # codec preserves opaque fields and rejects edits to protected records.
+    planned = sorted(result.pop('tiles'), key=_wire_order)
+    try:
+        encoded = board_codec.encode(dict(original, tiles=planned), name, raw, crop=True)
+        repaired = board_codec.decode(encoded)
+        indexed = [dict(t, index=p['index']) for t, p in zip(repaired['tiles'], planned, strict=True)]
+        audit = audit_layout(original, indexed)
+        if not audit['valid']:
+            raise ValueError('；'.join(audit['errors']))
+    except ValueError as exc:
+        return dict(status='unrepairable', reason=f'最终低扰动核验未通过，原模板已保留：{exc}')
+
+    # The editor expects source IDs, including None for tiles added by hand.
+    current_tiles = sorted(board['tiles'], key=_wire_order)
+    for tile, plan in zip(repaired['tiles'], planned, strict=True):
+        origin = plan['index']
         tile['index'] = None if origin is None else current_tiles[origin].get('index')
-    for head,current in zip(repaired['towers'],board['towers'],strict=True):
+    for head, current in zip(repaired['towers'], board['towers'], strict=True):
         head['index'] = current.get('index')
-    return dict(result,board=repaired,content=board_codec.content_digest(result['raw']))
+    return dict(result, board=repaired, content=board_codec.content_digest(encoded))

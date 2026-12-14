@@ -159,7 +159,7 @@ class CropStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'待人工处理'):
             self.store.preview_export(dict(ids=[draft['id']]))
 
-    def test_repair_crop_reuses_full_cover_engine_and_preserves_source_record_indices(self):
+    def test_repair_crop_preserves_source_record_indices(self):
         points = [(2,2,0),(2,2,1),(5,5,0),(11,5,0),(5,11,0),(11,11,0),(8,7,0),
                   (6,6,1),(10,6,1),(6,10,1),(10,10,1),(7,7,2),(9,7,2),(7,9,2),(9,9,2)]
         raw = source_bytes('repairCover',[(x,y,z,-10) for x,y,z in points]) + board_codec.integer(13,123)

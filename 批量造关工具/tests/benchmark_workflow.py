@@ -119,7 +119,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--samples', type=int, default=5)
     parser.add_argument('--queue-size', type=int, default=12)
-    parser.add_argument('--source', type=Path, default=ROOT.parent / 'ai减少塔占比/塔占比修改工具/scripts/tests/fixtures/hr0029_m.bytes')
+    parser.add_argument('--source', type=Path, default=Path(__file__).with_name('fixtures') / 'hr0029_m.bytes')
     args = parser.parse_args()
     if args.samples < 1 or not 1 <= args.queue_size <= 500:
         parser.error('samples >= 1 and queue-size in [1, 500] required')

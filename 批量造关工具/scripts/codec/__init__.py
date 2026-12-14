@@ -1,0 +1,1 @@
+"""Local template wire codec."""
