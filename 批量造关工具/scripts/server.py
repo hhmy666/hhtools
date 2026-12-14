@@ -5,6 +5,7 @@ import argparse
 import concurrent.futures
 from concurrent.futures.process import BrokenProcessPool
 import json
+import logging
 import mimetypes
 import multiprocessing
 import os
@@ -21,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
-from batch_store import MAX_WORKERS, ROOT, Store, checked_board, dump, engine, produce
+from batch_store import MAX_WORKERS, ROOT, Store, dump, produce
 from repository_paths import completed_folders, confirmed_folder
 
 def pick_directory(body):
@@ -106,6 +107,7 @@ class Scheduler:
             while not self.stop.is_set():
                 self.wake.clear()
                 try:
+                    self.store.flush_download_receipt()
                     for future in list(futures):
                         if future.done():
                             slot,args,owner,index = futures[future]
@@ -143,9 +145,11 @@ class Scheduler:
                                     max_workers=MAX_WORKERS, mp_context=context,initializer=init_worker,initargs=(flags,))
                             future = pool.submit(compute_unit,index,args)
                         except (OSError, RuntimeError) as exc:
-                            self.store.finish(slot,args,None,str(exc))
-                            self.store.detach_unit(slot)
-                            available.add(index)
+                            # Route submit failures through the same retryable DB
+                            # checkpoint as worker failures before releasing the slot.
+                            failed = concurrent.futures.Future()
+                            failed.set_exception(exc)
+                            futures[failed] = (slot,args,pool,index)
                             if pool:
                                 pool.shutdown(wait=False,cancel_futures=True)
                                 pool = None
@@ -243,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/state':
                 since = parse_qs(target.query).get('since',[None])[0]
                 with store.lock:
-                    tag = f'"{store.instance}-{store.db.total_changes}"'
+                    tag = f'"{store.instance}-{store.revision}"'
                     if self.headers.get('If-None-Match') == tag:
                         result,status = b'',304
                     else:
@@ -266,7 +270,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self.body()
         if path in ('/api/export-zip','/api/download'):
             as_zip = path == '/api/export-zip'
+            started = False
             def send(stream,name,size):
+                nonlocal started
+                started = True
                 self.send_response(200)
                 self.send_header('Content-Type','application/zip' if as_zip else 'application/octet-stream')
                 self.send_header('Content-Disposition',f'attachment; filename="{name}"')
@@ -276,7 +283,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 shutil.copyfileobj(stream,self.wfile)
                 self.wfile.flush()
-            store.download(body,as_zip,send=send)
+            try:
+                store.download(body,as_zip,send=send)
+            except Exception:
+                if not started:
+                    raise
+                # Headers already sent. A JSON error would corrupt the download.
+                logging.exception('下载传输或回执失败 · %s · %s',path,body.get('itemId') or body.get('ids'))
+                self.close_connection = True
             return
         if path in ('/api/open-output','/api/open-sync-directory'):
             if path == '/api/open-sync-directory':
@@ -310,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
                   '/api/presets/save':store.save_preset,'/api/presets/rename':store.rename_preset,
                   '/api/presets/delete':store.delete_preset,'/api/presets/load':store.load_preset,'/api/presets/preflight':store.preflight_presets,
                   '/api/presets/jobs':store.create_preset_jobs,'/api/control':store.control,'/api/edit':store.edit,
-                  '/api/crop-center':store.center_crop,
+                  '/api/crop-center':store.center_crop,'/api/crop-repair':store.repair_crop,
                   '/api/sync-preview':store.preview_sync,'/api/sync-confirm':store.confirm_sync,
                   '/api/export':store.export,'/api/export-preview':store.preview_export,'/api/history':store.import_history}
         if path not in routes:
@@ -379,7 +393,10 @@ def main():
             finally:
                 server.server_close()
                 server.scheduler.close()
-                store.db.close()
+                try:
+                    store.flush_download_receipt()
+                finally:
+                    store.db.close()
     finally:
         profile.close()
 

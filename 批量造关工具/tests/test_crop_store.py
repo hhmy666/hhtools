@@ -12,6 +12,7 @@ import batch_store
 import board_codec
 import server
 import tower_packing
+from crop_plan_fixtures import n6244, xkd061
 
 
 def source_bytes(name, tiles, towers=()):
@@ -27,9 +28,9 @@ class CropStoreTests(unittest.TestCase):
         self.store = batch_store.Store(self.folder)
         self.addCleanup(lambda:self.store.db.close())
 
-    def run_crop(self, *raws):
+    def run_crop(self, *raws, params=None):
         source_ids = [self.store.import_one(raw)['id'] for raw in raws]
-        body = dict(mode='D',sourceIds=source_ids,count=1,params={})
+        body = dict(mode='D',sourceIds=source_ids,count=1,params=params or {})
         self.assertTrue(self.store.preflight(body)['canStart'])
         jid = self.store.create_job(body)['id']
         while reserved := self.store.reserve():
@@ -37,6 +38,151 @@ class CropStoreTests(unittest.TestCase):
             result = batch_store.produce(*args)
             self.store.finish(slot,args,result,None)
         return next(job for job in self.store.state()['jobs'] if job['id']==jid)
+
+    def test_pure_crop_has_separate_plan_keeps_protected_sources_and_checks_absolute_frame(self):
+        raw = source_bytes('pureFixture',[(2,5,0,-10),(4,5,0,-10),(6,5,0,-10),
+                                         (8,5,0,-10),(14,5,0,-10),(8,17,0,-10)])
+        protected = source_bytes('fixedOutside',[(2,5,0,10000),(4,5,0,-10),(6,5,0,-10),(8,5,0,-10)])
+        job = self.run_crop(raw,protected,params={'cropStrategy':'pure'})
+        self.assertEqual(job['params'],{'cropStrategy':'pure'})
+        pure,manual = job['candidates']
+        report = pure['metrics']['crop']
+        self.assertEqual((report['strategy'],report['clipRemoved'],report['repairRemoved']),('pure',3,0))
+        self.assertEqual(pure['metrics']['count'],3)
+        self.assertNotIn('cropPlan',pure['metrics'])
+        self.assertIn('受保护',manual['metrics']['crop']['manualReview']['reason'])
+        self.assertEqual(self.store.board(manual['sourceId']),board_codec.decode(protected))
+        with self.assertRaisesRegex(ValueError,'待人工处理'):
+            self.store.preview_export(dict(ids=[manual['id']]))
+        self.assertEqual(len(self.store.preview_export(dict(ids=[pure['id']]))['files']),1)
+        b = self.store.board(pure['id'])
+        for tile in b['tiles']:
+            tile['x'] -= 2
+        preview = self.store.validate_draft(dict(id=pure['id'],board=b))
+        self.assertTrue(any('虚线框' in error for error in preview['errors']))
+        with self.assertRaisesRegex(ValueError,'虚线框'):
+            self.store.edit(dict(id=pure['id'],board=b))
+        with self.assertRaisesRegex(ValueError,'未知的 Tile 放大裁剪方式'):
+            self.store.preflight(dict(mode='D',sourceIds=[pure['sourceId']],params={'cropStrategy':'typo'}))
+        standard = self.run_crop(raw)['candidates'][0]
+        self.assertNotIn('strategy',standard['metrics']['crop'])
+        self.assertGreater(standard['metrics']['count'],pure['metrics']['count'])
+
+    def test_tower_alignment_keeps_stagger_and_lists_two_independent_plans(self):
+        self.assertEqual([batch_store.tile_crop.tower_cut_budget(n) for n in (1,19,20,21,96,102)],
+                         [1,1,1,2,5,6])
+        job = self.run_crop(n6244(),xkd061())
+        self.assertEqual(job['done'],2)
+        conserve,aligned,staggered = job['candidates']
+        self.assertEqual([c['metrics']['count'] for c in job['candidates']],[96,93,96])
+        self.assertEqual([c['metrics']['crop']['removed'] for c in job['candidates']],[6,9,0])
+        self.assertEqual(conserve['sourceId'],aligned['sourceId'])
+        self.assertEqual(aligned['metrics']['cropPlan'],dict(number=2,budget=6,extra=3,recommended=True))
+        self.assertFalse(conserve['metrics']['cropPlan']['recommended'])
+        self.assertNotIn('cropPlan',staggered['metrics'])
+        self.assertNotIn('_alternate',conserve['metrics'])
+        for candidate in (conserve,aligned):
+            self.assertEqual(candidate['metrics']['towerTiles'],48)
+            self.assertEqual(candidate['metrics']['deliveryErrors'],[])
+        original = self.store.board(staggered['sourceId'])
+        resized = self.store.board(staggered['id'])
+        self.assertEqual([(h['x'],h['y'],h['direction']) for h in resized['towers']],
+                         [(3,12,2),(5,13,2),(11,13,2),(13,12,2)])
+        tiles = lambda b:[t for t in b['tiles'] if not any((t['x'],t['y'])==(h['x'],h['y']) for h in b['towers'])]
+        self.assertEqual(tiles(original),tiles(resized))
+        for ids in ([aligned['id']],[conserve['id'],aligned['id']]):
+            self.assertEqual(len(self.store.preview_export(dict(ids=ids))['files']),len(ids))
+        centered = self.store.center_crop(dict(id=aligned['id'],jobId=job['id']))
+        self.assertEqual(centered['metrics']['cropPlan'],aligned['metrics']['cropPlan'])
+        self.store.db.close()
+        self.store = batch_store.Store(self.folder)
+        self.assertEqual([row['id'] for row in self.store.state()['jobs'][0]['candidates']],
+                         [conserve['id'],centered['id'],staggered['id']])
+
+    def test_edit_rechecks_both_tower_plans(self):
+        for source_save in ('','replace'):
+            with self.subTest(source_save=source_save):
+                job = self.run_crop(n6244())
+                first,second = job['candidates']
+                board = self.store.board(second['id'])
+                head = board['towers'][0]
+                board['tiles'] = [t for t in board['tiles'] if t['x']!=head['x'] or t['y']!=head['y'] or t['z']<9]
+                request = dict(id=second['id'],board=board)
+                if source_save:
+                    request['sourceSave'] = source_save
+                cursor = self.store.state()['cursor']
+                saved = self.store.edit(request)
+                self.assertEqual(saved['metrics']['count'],90)
+                self.assertTrue(saved['metrics']['cropPlan']['manual'])
+                for state in (self.store.state(cursor),self.store.state()):
+                    rows = next(j for j in state['jobs'] if j['id']==job['id'])['candidates']
+                    self.assertEqual([x['id'] for x in rows],[first['id'],saved['id']])
+                    for row in rows:
+                        plan = row['metrics']['cropPlan']
+                        self.assertEqual(plan['extra'],6)
+                        self.assertTrue(plan['manual'])
+                        self.assertFalse(plan['recommended'])
+
+    def test_edit_from_original_saves_independent_copy_or_replaces_current_candidate(self):
+        raw = source_bytes('editFromSource', [(2,4,0,-10),(6,4,0,-10),(10,4,0,-10)])
+        job = self.run_crop(raw)
+        original, = job['candidates']
+        def board_at(y):
+            board = self.store.board(original['sourceId'])
+            for tile in board['tiles']:
+                tile['y'] = y
+            return board
+
+        request = dict(id=original['id'],board=board_at(6),sourceSave='copy')
+        copied = self.store.edit(request)
+        self.assertEqual(self.store.edit(request)['id'],copied['id'])
+        replaced = self.store.edit(dict(id=original['id'],board=board_at(8),sourceSave='replace'))
+        rows = self.store.state()['jobs'][0]['candidates']
+        self.assertEqual([row['id'] for row in rows],[replaced['id'],copied['id']])
+        self.assertEqual(copied['parentId'],original['id'])
+        self.assertEqual(self.store.board(original['sourceId']),board_codec.decode(raw))
+        ids = [row['id'] for row in rows]
+        files = self.store.preview_export(dict(ids=ids,namingRule='version{序号}'))['files']
+        self.assertEqual([Path(path).name for path in files],['version1_m.bytes','version2_m.bytes'])
+        with self.assertRaisesRegex(ValueError,'更新版本'):
+            self.store.preview_export(dict(ids=[original['id']]))
+        centered = self.store.center_crop(dict(id=copied['id'],jobId=job['id']))
+        rows = self.store.state()['jobs'][0]['candidates']
+        self.assertEqual([row['id'] for row in rows],[replaced['id'],centered['id']])
+        self.assertEqual(rows[1]['cropSlot'],copied['cropSlot'])
+        incomplete = board_at(9)
+        incomplete['tiles'].pop()
+        report = self.store.validate_draft(dict(id=rows[0]['id'],board=incomplete,fromSource=True))
+        self.assertTrue(report['canSaveDraft'])
+        draft = self.store.edit(dict(id=rows[0]['id'],board=incomplete,sourceSave='copy'))
+        self.assertTrue(draft['metrics']['crop']['manualReview']['pending'])
+        with self.assertRaisesRegex(ValueError,'待人工处理'):
+            self.store.preview_export(dict(ids=[draft['id']]))
+
+    def test_repair_crop_reuses_full_cover_engine_and_preserves_source_record_indices(self):
+        points = [(2,2,0),(2,2,1),(5,5,0),(11,5,0),(5,11,0),(11,11,0),(8,7,0),
+                  (6,6,1),(10,6,1),(6,10,1),(10,10,1),(7,7,2),(9,7,2),(7,9,2),(9,9,2)]
+        raw = source_bytes('repairCover',[(x,y,z,-10) for x,y,z in points]) + board_codec.integer(13,123)
+        blocked = source_bytes('protectedCover',[(2,2,0,10000),(2,2,1,10000),(5,3,0,-10)])
+        job = self.run_crop(raw,blocked)
+        candidate, protected = job['candidates']
+        repaired = self.store.repair_crop(dict(id=candidate['id'],jobId=job['id']))
+        self.assertEqual(repaired['status'],'repaired',repaired)
+        self.assertEqual(self.store.board(candidate['sourceId']),board_codec.decode(raw))
+        self.assertFalse(any('全遮盖' in item for item in repaired['metrics']['structureWarnings']))
+        self.assertFalse(repaired['metrics']['deliveryErrors'])
+        current = self.store.board(repaired['id'])
+        self.assertTrue(any(t['index']==1 and (t['x'],t['y'])!=(2,2) for t in current['tiles']))
+        self.assertNotEqual(repaired['id'],candidate['id'])
+        retry = self.store.repair_crop(dict(id=repaired['id'],jobId=job['id']))
+        self.assertEqual(retry['status'],'unchanged')
+        failed = self.store.repair_crop(dict(id=protected['id'],jobId=job['id']))
+        self.assertEqual(failed['status'],'unrepairable')
+        self.assertEqual(self.store.state()['jobs'][0]['candidates'][1]['id'],protected['id'])
+        with patch.object(batch_store.crop_cover_repair,'repair',return_value=dict(status='unchanged',reason='未发现全遮盖')):
+            mismatch = self.store.repair_crop(dict(id=protected['id'],jobId=job['id']))
+        self.assertEqual(mismatch['status'],'unrepairable')
+        self.assertIn('手工处理',mismatch['reason'])
 
     def test_control_interrupts_active_packing_and_replays_paused_seed(self):
         anchors = [(1, 1), (15, 17)]
@@ -120,6 +266,23 @@ class CropStoreTests(unittest.TestCase):
         self.assertEqual(self.store.state(cursor)['jobs'][0]['candidates'][0]['id'],edited['id'])
         self.store.preview_export({'ids':[edited['id']]})
 
+    def test_matching_another_imported_source_only_blocks_that_crop(self):
+        points = [(x,y,0,-10) for x in range(2,13,2) for y in range(2,13,2)]
+        wide = source_bytes('wide',points+[(0,18,0,-10)])
+        fit = source_bytes('fit',points)
+        other = source_bytes('other',[(2,4,0,-10),(4,4,0,-10),(6,4,0,-10)])
+        job = self.run_crop(wide,fit,other)
+        cropped, unchanged, unique = job['candidates']
+        self.assertEqual(self.store.crop_content_key(cropped['id']),self.store.crop_content_key(unchanged['id']))
+        self.assertIn('已导入来源模板 fit',cropped['metrics']['deliveryEligibilityError'])
+        self.assertNotIn('deliveryEligibilityError',unchanged['metrics'])
+        self.assertEqual(cropped['batchDeliveryGroup'],unchanged['id'])
+        self.assertEqual(unchanged['batchDeliveryGroup'],unchanged['id'])
+        with self.assertRaisesRegex(ValueError,'已导入来源模板 fit'):
+            self.store.preview_export({'ids':[cropped['id']]})
+        eligible = {'ids':[unchanged['id'],unique['id']]}
+        self.assertEqual(len(self.store.export(eligible)['files']),2)
+
     def test_manual_new_tower_survives_save_download_and_reopen(self):
         raw = source_bytes('addbase',[(3,6,z,-10) for z in range(3)])
         candidate, = self.run_crop(raw)['candidates']
@@ -143,7 +306,12 @@ class CropStoreTests(unittest.TestCase):
         other = source_bytes('other',[(6,8,0,-10),(8,8,0,-10),(7,8,1,-10)])
         job = self.run_crop(raw,other)
         self.assertEqual(job['done'],2)
-        c,other_candidate = job['candidates']
+        c,grouped,other_candidate = job['candidates']
+        self.assertEqual(grouped['metrics']['count'],3)
+        self.assertFalse(any(w.startswith(('全遮盖','悬空')) for w in grouped['metrics']['structureWarnings']))
+        self.assertTrue(grouped['metrics']['cropPlan']['recommended'])
+        self.assertEqual(grouped['metrics']['cropPlan']['kind'],'grouping')
+        self.store.preview_export(dict(ids=[grouped['id']]))
         self.assertTrue(c['metrics']['deliveryErrors'])
         self.assertTrue(any('全遮盖' in s for s in c['metrics']['structureWarnings']))
         before = self.store.state()['cursor']
@@ -164,7 +332,7 @@ class CropStoreTests(unittest.TestCase):
         self.assertEqual(child['metrics']['deliveryErrors'],[])
         for state in (self.store.state(before),self.store.state()):
             ids = {x['id'] for x in state['jobs'][0]['candidates']}
-            self.assertEqual(ids,{child['id'],other_candidate['id']})
+            self.assertEqual(ids,{child['id'],grouped['id'],other_candidate['id']})
         self.assertEqual(self.store.edit(draft)['id'],child['id'])
         changed = dict(draft,board=dict(board,tiles=[dict(t,tile_id=-11) for t in board['tiles']]))
         with self.assertRaisesRegex(ValueError,'更新版本'):
@@ -391,7 +559,7 @@ class CropStoreTests(unittest.TestCase):
         raw = source_bytes('ambiguous',[(4,4,0,-10),(4,4,1,-10)],[dict(x=4,y=4,direction=d) for d in (0,1)])
         sid = self.store.import_one(raw)['id']
         body = dict(mode='D',sourceIds=[sid])
-        with self.assertRaisesRegex(ValueError,'只裁减一次'):
+        with self.assertRaisesRegex(ValueError,'按模板设置处理任务'):
             self.store.create_job(dict(body,count=2))
         self.store.create_job(body)
         slot,args = self.store.reserve()

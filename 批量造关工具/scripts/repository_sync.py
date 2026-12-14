@@ -127,7 +127,7 @@ class Directory:
 
 
 def selected_directories(body, settings, stack):
-    allowed = {'ids', 'namingRule', 'output', 'previewToken', 'scope', 'targets', 'token', 'replace'}
+    allowed = {'ids', 'namingRule', 'output', 'scope', 'targets', 'token', 'replace'}
     if set(body) - allowed:
         raise ValueError('同步请求只能选择已设置的目标库。')
     targets = body.get('targets')
@@ -237,9 +237,10 @@ def synchronize(store, body, confirm, content_digest):
     if type(replace) is not bool:
         raise ValueError('备份后替换需要明确确认。')
     with store.history_lock, store.export_lock, ExitStack() as opened:
-        directories = selected_directories(body, store.get_settings(), opened)
-        folder, plans = store.confirmed_exports(body)
-        evidence = [[str(folder)], [(key, str(d.path), d.identity) for key, d in directories.items()]]
+        settings = store.get_settings()
+        directories = selected_directories(body,settings,opened)
+        plans = store.plan_delivery(body,settings['namingRules'])
+        evidence = [body.get('scope'), [(key,str(d.path),d.identity) for key,d in directories.items()]]
         rows, evidence_by_file = [], []
         for cid, base, name, prior in plans:
             _, _, sha = store.payload(store.candidate_details(cid, name), name, prior)

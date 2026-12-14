@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 from collections import deque
@@ -52,8 +53,8 @@ def discover_directories(keys, home, workspace):
                     if not entry.name.startswith('.') and entry.name not in skip and entry.is_dir(follow_symlinks=False):
                         children.append(Path(entry.path))
                 pending.extend((child, depth + 1) for child in sorted(children))
-        except OSError:
-            continue
+        except OSError as exc:
+            logging.warning('自动查找仓库时跳过目录 %s · %s',parent,exc)
     return found
 
 
@@ -83,7 +84,8 @@ def completed_folders(rows, secret):
         path = Path(row['path']).parent
         try:
             signature = _directory_signature(secret,target,path,issued)
-        except OSError:
+        except OSError as exc:
+            logging.warning('同步后无法读取目录 %s · %s',path,exc)
             continue
         folders[target] = dict(target=target,path=str(path),token=f'{issued}.{signature}')
     return list(folders.values())

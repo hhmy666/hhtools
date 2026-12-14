@@ -95,8 +95,10 @@ export function cropSummary(crop){
     const stage=crop.edited?'已保存人工草稿':'已保留原模板';
     return stage+' · 当前外沿 '+size(crop.after)+' 个间隔';
   }
+  if(crop.fromSource)return '基于原模板编辑 · 外沿宽 × 高 '+size(crop.before)+' → '+size(crop.after)+' 个间隔';
   const towers=[];
   if(crop.rotationScope==='towerLine')towers.push('塔在非塔区一侧等距成排');
+  if(crop.rotationScope==='towerCorners')towers.push('上下各一对塔，左右镜像');
   if(crop.rotationScope==='pairedFlanks'){
     const [left,right]=crop.towerBanks;
     towers.push(`左侧 ${left.count} 座 ${left.depth} 层塔，右侧 ${right.count} 座 ${right.depth} 层塔，上下对称`);
@@ -104,22 +106,31 @@ export function cropSummary(crop){
   if(crop.shortenedTowers)towers.push(`削顶 ${crop.shortenedTowers} 座，共削 ${crop.trimmedTowerTiles} 张`);
   if(crop.removedTowers)towers.push(`整塔删除 ${crop.removedTowers} 座`);
   const columns=crop.targetColumns?`关卡目标列数 ${crop.targetColumns}`:'参考目标列数 14';
-  return `${[cropRotation(crop),boardTranslation(crop),towerTranslation(crop)].filter(Boolean).join('，')||'原方向'} · 自动删除 ${crop.removed} 张 · 外沿宽 × 高 ${size(crop.before)} → ${size(crop.after)} 个间隔 · ${columns}`+
-    (crop.scale?` · 标准棋盘 ${crop.scale.factor.toFixed(3)}×`:'')+
-    (towers.length?' · '+towers.join('，'):'');
+  const action=crop.strategy==='pure'?`越界裁剪 ${crop.clipRemoved??crop.removed} 张，修补削 ${crop.repairRemoved??0} 张，局部调整 ${crop.alignmentMoves??0} 处`:
+    `${[cropRotation(crop),boardTranslation(crop),towerTranslation(crop)].filter(Boolean).join('，')||'原方向'} · 自动删除 ${crop.removed} 张`;
+  const history=[action,...towers].join(' · ');
+  const summary=crop.edited?`自动生成时（${history}） · 当前`:history+' · ';
+  return `${summary}外沿宽 × 高 ${size(crop.before)} → ${size(crop.after)} 个间隔 · ${columns}`+
+    (crop.scale?` · 标准棋盘 ${crop.scale.factor.toFixed(3)}×`:'');
 }
 export function cropTags(crop){
   if(!crop)return [];
   const tags=[];
+  if(crop.strategy==='pure')tags.push(['pure','纯削']);
   if(crop.removed>0)tags.push(['trimmed','已削牌']);
   const rotation=cropRotation(crop);
   if(rotation)tags.push(['rotated','已旋转']);
   if(boardTranslation(crop))tags.push(['translated','已平移整板']);
   if(towerTranslation(crop))tags.push(['translated','已平移塔']);
+  if(crop.coverRepaired)tags.push(['edited','已修复全遮盖']);
   if(!tags.length)tags.push(['unchanged','原样']);
   if(crop.centered)tags.push(['centered','已居中']);
   if(crop.edited)tags.push(['edited','已精修']);
   return tags;
+}
+export function cropCanExport(metrics){
+  return !metrics?.crop?.manualReview?.pending&&!metrics?.deliveryErrors?.length&&
+    !metrics?.deliveredDuplicate&&!metrics?.deliveryEligibilityError;
 }
 export function cropValidationIssues(metrics){
   const manual=metrics?.crop?.manualReview;
@@ -136,13 +147,14 @@ export function cropValidationIssues(metrics){
         '受保护牌 · 牌型 ID '+record.tile_id+' · 第 '+(record.z+1)+' 层 '+location);
     }
   }
+  if(metrics?.deliveryEligibilityError)details.push(metrics.deliveryEligibilityError);
   if(metrics?.deliveredDuplicate)details.push(`与已交付成品 ${metrics.deliveredDuplicate} 的牌面内容相同。`);
   return [...new Set([...details,...(metrics?.deliveryErrors||[]),...(metrics?.structureWarnings||[])])];
 }
 export function cropStatusTags(id,metrics){
   const group=element('div',null,'crop-tags'),issues=cropValidationIssues(metrics);
   const manual=metrics?.crop?.manualReview?.pending;
-  const blocked=manual||Boolean(metrics?.deliveryErrors?.length||metrics?.deliveredDuplicate);
+  const blocked=!cropCanExport(metrics);
   const label=manual?'待人工处理':metrics?.deliveredDuplicate?'已有相同成品':blocked?'待编辑 · 暂不可导出':'可导出';
   const status=element(issues.length?'button':'span',label,'status '+(blocked?'crop-blocked':'completed'));
   if(issues.length){
@@ -324,6 +336,16 @@ export function brushTransform(board,indices,operation,mode){
     if(members[i].tower!==undefined)selectedTowers.add(members[i].tower);
   }
   members.forEach(({tower},i)=>{if(selectedTowers.has(tower))selected.add(i);});
+  if(operation?.towerDirection!==undefined){
+    const direction=operation.towerDirection;
+    if(!Number.isInteger(direction)||direction<0||direction>3)throw Error('请选择有效的塔朝向。');
+    if(!selectedTowers.size)throw Error('请先用画笔选中要转向的塔。');
+    const towers=board.towers.map((head,id)=>selectedTowers.has(id)?{...head,direction}:head);
+    const after={...board,towers};
+    const problem=regionTransformError(board,after,members,mode,'转向');
+    if(problem)throw Error(problem);
+    return after;
+  }
   const cw=operation==='cw',turn=cw||operation==='ccw';
   if(!turn&&(!Number.isSafeInteger(operation?.dx)||!Number.isSafeInteger(operation?.dy)))
     throw Error('平移步长须为整数个半格。');
@@ -387,11 +409,23 @@ function changes(board,source){
   }
   return {marked,previous,lines,text:'新增 '+added+' 张，删除 '+deleted+' 张，挪动 '+moved+' 张，换型 '+converted+' 张'};
 }
-export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,neighbors,lockedIndices=[],candidateName,sourceName,metrics,sourceMetrics,onExport,exportSelected=false,detailView=false,startEditing=false}){
-  let draftKey=draftId?'level-maker-draft/'+draftId:null;
+export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,neighbors,lockedIndices=[],candidateName,sourceName,metrics,sourceMetrics,onExport,exportSelected=false,detailView=false,startEditing=false,fromSource=false}){
+  let draftKey=draftId?'level-maker-draft/'+draftId+(fromSource?'/source':''):null;
   let draft=copy(board),past=[],future=[],selected=null,dirty=false,editing=startEditing,disposed=false,saving=false,revision=0,cursor=null;
   let offset={x:0,y:0},brush=-10,towerDirection=null,savedStep=null;
-  function checkpoint(clear=false){if(draftKey)try{if(clear)sessionStorage.removeItem(draftKey);else sessionStorage.setItem(draftKey,JSON.stringify({board:draft,offset}));}catch{}}
+  let checkpointFailed=false;
+  const unsavedWarning='未能暂存到浏览器，最新修改仅在当前页面中。请保存后再刷新或离开。';
+  function checkpoint(clear=false){
+    if(!draftKey)return;
+    try{
+      if(clear)sessionStorage.removeItem(draftKey);
+      else sessionStorage.setItem(draftKey,JSON.stringify({board:draft,offset}));
+      checkpointFailed=false;
+    }catch(error){
+      if(clear||!checkpointFailed)console.warn(clear?'清理编辑草稿失败':'暂存编辑草稿失败',draftKey,error);
+      checkpointFailed=!clear;
+    }
+  }
   try{
     const previous=draftKey&&JSON.parse(sessionStorage.getItem(draftKey));
     const recovered=previous?.board||previous;
@@ -407,27 +441,57 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
       draft=recovered;dirty=editing=true;
       if([previous.offset?.x,previous.offset?.y].every(Number.isInteger))offset=previous.offset;
     }
-  }catch{checkpoint(true);}
+  }catch(error){console.warn('读取编辑草稿失败',draftKey,error);if(error instanceof SyntaxError)checkpoint(true);}
   let diff=changes(draft,source),closePlay=null,baseOffset={x:0,y:0};
   container.replaceChildren();container.classList.add('board-workbench');
   const top=element('div',null,'be-top'),heading=element('div');
   heading.append(element('h2',source?'原模板与新模板对比':'新模板详情'),element('p'));
-  const close=button('×',()=>leave(onClose),'返回候选列表');close.className='be-close';top.append(heading,close);container.append(top);
+  const close=button('×',()=>leave(onClose),'返回候选列表');close.className='be-close';
+  const modal=container.closest('dialog'),fullscreen=button('全屏',toggleFullscreen),topButtons=element('div',null,'be-top-buttons');
+  topButtons.append(fullscreen,close);top.append(heading,topButtons);container.append(top);
+  let fullscreenFallback=false;
+  const isExpanded=()=>document.fullscreenElement===container||fullscreenFallback;
+  function paintFullscreen(){
+    modal?.classList.toggle('be-expanded',isExpanded());
+    fullscreen.textContent=isExpanded()?'退出全屏':'全屏';
+    fullscreen.setAttribute('aria-pressed',String(isExpanded()));
+  }
+  async function exitFullscreen(){
+    try{await document.exitFullscreen();}catch(error){console.warn('退出编辑全屏失败',error);}
+  }
+  async function toggleFullscreen(){
+    if(isExpanded()){
+      fullscreenFallback=false;
+      if(document.fullscreenElement===container)await exitFullscreen();
+    }else{
+      try{await container.requestFullscreen();}catch(error){console.warn('浏览器全屏不可用，改用窗口内全屏',error);fullscreenFallback=true;}
+    }
+    if(!disposed)paintFullscreen();
+  }
+  function escapeFullscreen(event){
+    if(event.target===modal&&isExpanded()){
+      event.preventDefault();
+      void toggleFullscreen();
+    }
+  }
+  modal?.addEventListener('cancel',escapeFullscreen,true);
+  document.addEventListener('fullscreenchange',paintFullscreen);
+  paintFullscreen();
   function leave(next){
     if(saving)return;
     const finish=()=>{checkpoint(true);destroy();next?.();};
     if(!dirty){finish();return;}
-    ask('保存本次编辑吗？','当前修改已暂存在此浏览器中。',[
+    ask('保存本次编辑吗？',checkpointFailed?unsavedWarning:'当前修改已暂存在此浏览器中。',[
       ['继续编辑',()=>{}],['关闭不保存',finish],['保存后关闭',async()=>{if(await save())finish();}]
     ]);
   }
-  function ask(title,description,actions){
+  function ask(title,description,actions,onClose){
     const dialog=element('dialog',null,'be-confirm');
     const heading=element('h3',title),body=element('p',description),buttons=element('div',null,'be-actions');
     dialog.setAttribute('aria-label',title);
     for(const [label,act] of actions)buttons.append(button(label,()=>{dialog.close();act();}));
     dialog.append(heading,body,buttons);container.append(dialog);
-    dialog.onclose=()=>dialog.remove();dialog.showModal();
+    dialog.onclose=()=>{dialog.remove();onClose?.();};dialog.showModal();
   }
   const panel=element('div',null,'be-fields');
   const slider=element('input');slider.type='range';slider.min=-1;slider.value=-1;slider.setAttribute('aria-label','显示层');
@@ -452,6 +516,10 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
   const feedback=element('div',null,'be-save-feedback');
   feedback.setAttribute('role','status');feedback.setAttribute('aria-live','polite');
   function report(message,kind='info',warnings=[]){
+    if(checkpointFailed&&dirty){
+      message=message.replace('草稿已保留。','')+' '+unsavedWarning;
+      kind='error';
+    }
     feedback.textContent=message;feedback.dataset.kind=kind;
     if(!warnings.length)return;
     const state=boardState(draft,{mode}).state,other=[];
@@ -472,7 +540,7 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
   async function save(){
     if(saving||!dirty)return false;
     const c=counts(draft);
-    const manualDraft=metrics?.crop?.manualReview?.pending;
+    const manualDraft=fromSource||metrics?.crop?.manualReview?.pending;
     if(!c.total){report('未保存，草稿上没有牌。请至少放置一组三张牌。','error');return false;}
     if(!manualDraft&&[c.A,c.B].some(n=>n%3)){
       report('未保存，草稿已保留。A '+c.A+' 张（还差 '+missingGroup(c.A)+' 张），B '+c.B+' 张（还差 '+missingGroup(c.B)+' 张）。A、B 各自需要三张成组。','error');
@@ -485,21 +553,28 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
       const issues=fixedFaceIssues(draft.tiles);
       if(issues.length){report('未保存，'+issues.join('；'),'error');return false;}
     }
+    const sourceSave=fromSource?await new Promise(resolve=>ask('如何保存本次编辑？',
+      '另存会在本批增加一行。替换会更新你打开编辑时的候选。',[
+        ['继续编辑',()=>resolve(null)],['另存新模板',()=>resolve('copy')],['替换当前候选',()=>resolve('replace')]
+      ],()=>resolve(null))):undefined;
+    if(fromSource&&!sourceSave)return false;
     saving=true;report('正在校验并保存编辑…');refresh();
     try{
-      const saved=await onSave(copy(draft));if(disposed)return false;
+      const saved=await onSave(copy(draft),sourceSave);if(disposed)return false;
       if(!saved?.id)throw Error('服务未返回已保存的候选版本。');
       checkpoint(true);draftId=saved.id;draftKey='level-maker-draft/'+saved.id;
       updateNeighbors();
       candidateName=saved.name||candidateName;current.name.textContent=candidateName||current.name.textContent;
       metrics=saved.metrics||metrics;showEvidence();
       exportSelected=saved.exportSelected??exportSelected;pick.textContent=exportSelected?'移出本次导出':'加入本次导出';
-      savedStep={board:copy(board),offset:{...baseOffset}};baseOffset={...offset};
+      savedStep=fromSource?null:{board:copy(board),offset:{...baseOffset}};baseOffset={...offset};
+      if(fromSource){fromSource=false;current.setLabel('新模板');}
       if(saved.board){draft=copy(saved.board);diff=changes(draft,source);}
       lockedIndices=saved.lockedIndices??lockedIndices;
       magic.off();dirty=editing=false;past=[];future=[];selected=null;revision++;board=copy(draft);
       const warnings=mode==='D'?[]:metrics?.structureWarnings||[];
-      report((saved.reused?'已复用已有版本 · ':'已保存候选版本 · ')+(candidateName||draftId),'success',warnings);
+      const outcome=sourceSave==='copy'?'已另存新模板':sourceSave==='replace'?'已替换当前候选':saved.reused?'已复用已有版本':'已保存候选版本';
+      report([outcome,candidateName||draftId,saved.selectionNotice].filter(Boolean).join(' · '),'success',warnings);
       return true;
     }catch(err){
       checkpoint();report('未保存，草稿已保留。'+err.message,'error');
@@ -528,9 +603,11 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
   const baseTools=element('div',null,'be-tower-bases');
   baseTools.setAttribute('role','group');baseTools.setAttribute('aria-label','塔底座');
   baseTools.append(element('span','塔底座','be-label'));
-  const baseButtons=['上','左','下','右'].map((name,direction)=>{
+  const directions=['上','左','下','右'];
+  const baseButtons=directions.map((name,direction)=>{
     const control=button(['↑','←','↓','→'][direction],()=>{
-      magic.off();towerDirection=towerDirection===direction?null:direction;
+      if(magic.active){magic.apply({towerDirection:direction});return;}
+      towerDirection=towerDirection===direction?null:direction;
       erase.checked=false;cursor=null;refresh();
     },'放置向'+name+'塔底座');
     baseTools.append(control);return control;
@@ -611,7 +688,7 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
   const checkButton=button('检查阵型',async()=>{
     const checkedRevision=revision;
     try{
-      const r=await fetch('/api/validate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:draftId,board:draft})});const j=await r.json();
+      const r=await fetch('/api/validate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:draftId,board:draft,fromSource})});const j=await r.json();
       if(disposed||checkedRevision!==revision)return;
       const problem=j.error||j.errors?.join(' · ')||(!r.ok?'阵型检查失败（'+r.status+'）':'');
       const warnings=j.warnings||[];
@@ -624,10 +701,11 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
   function card(label,id){
     const wrap=element('figure',null,'be-card'),title=element('h3',label),canvas=element('canvas'),foot=element('figcaption');
     const name=element('small',id||'');title.append(name);canvas.setAttribute('aria-label',label+'棋盘');canvas.tabIndex=0;
-    wrap.append(title,canvas,foot);compare.append(wrap);return {canvas,foot,name,label};
+    wrap.append(title,canvas,foot);compare.append(wrap);
+    return {canvas,foot,name,label,setLabel(value){this.label=value;title.firstChild.textContent=value;canvas.setAttribute('aria-label',value+'棋盘');}};
   }
   const original=source?card('原模板',sourceName||source.template_id):null;
-  const current=card('新模板',candidateName||draft.template_id||draftId);
+  const current=card(fromSource?'原模板副本':'新模板',candidateName||draft.template_id||draftId);
   const magic=createMagicBrush({
     canvas:current.canvas,pointOf:e=>eventPoint(current.canvas,e),hits:p=>brushHits(draft,p,options()),
     transform:(indices,op)=>brushTransform(draft,indices,op,mode),commit:b=>commit(()=>{draft=b;}),
@@ -640,7 +718,7 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
     for(const control of [...arrows,rotateLeft,rotateRight])control.disabled=magic.active&&!n;
     if(magic.active)instructions.textContent=magic.problem||(magic.moving?
       '拖动选中的牌，松开后放置。也可用方向键移动，或点 ↶ / ↷ 旋转选区。':
-      '拖刷选牌，Shift 拖刷可移出选区。用方向键平移、↶ / ↷ 旋转，或点「拖动选区」。');
+      '拖刷选牌，Shift 拖刷可移出选区。方向键平移，↶ / ↷ 旋转，点塔底座按钮可原位转向。');
   }
   const legend=element('div',null,'be-legend');
   for(const [cla,label] of [['open','完全无遮盖'],['covered','有遮盖'],['fullyCovered','红框全遮盖'],['floating','蓝框悬空'],['moved','挪动 / 新增'],['lock','原方案锁定 / 特殊属性']]){
@@ -764,17 +842,21 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
     undo.hidden=redo.hidden=!editing;undoSaved.hidden=editing||!savedStep;
     editButton.hidden=editing&&dirty;saveButton.hidden=!editing||!dirty;
     saveButton.disabled=saving;saveButton.textContent=saving?'正在保存…':'保存编辑';editButton.textContent=editing?'退出编辑':'去编辑';
-    pick.disabled=dirty||saving||Boolean(mode==='D'&&(metrics?.deliveryErrors?.length||metrics?.deliveredDuplicate||metrics?.crop?.manualReview?.pending));undo.disabled=!past.length;redo.disabled=!future.length;
+    pick.hidden=fromSource;pick.disabled=dirty||saving||(mode==='D'&&!cropCanExport(metrics));undo.disabled=!past.length;redo.disabled=!future.length;
     clear.disabled=z<0||!draft.tiles.some(t=>t.z===z);clearAbove.disabled=z<0||!draft.tiles.some(t=>t.z>z);
     resetShift.disabled=magic.active||(!offset.x&&!offset.y);offsetLabel.textContent='X '+offset.x+' / Y '+offset.y;
-    baseButtons.forEach((b,d)=>b.setAttribute('aria-pressed',String(towerDirection===d)));
+    baseButtons.forEach((b,d)=>{
+      const label=magic.active?'选中塔转向'+directions[d]:'放置向'+directions[d]+'塔底座';
+      b.title=label;b.setAttribute('aria-label',label);
+      b.setAttribute('aria-pressed',String(towerDirection===d));
+    });
     instructions.textContent=towerDirection!==null?'点击空位放置两张'+(brush===-10?' A':' B')+' 牌的塔，点 A / B 笔刷可继续叠牌。':erase.checked?'单击删除，Q / E 切换 A / B 笔刷。':(z<0?'左键向上叠牌':'左键放牌或改型')+'，Shift + 左键改型，右键删除，Q / E 切换 A / B。';
     brushStatus();
     editPanel.inert=saving;panel.inert=saving;
     const detail=detailView&&!editing;
     container.classList.toggle('be-detail-view',detail);
     viewButton.hidden=editing;viewButton.textContent=detail?'阵型对比':'查看候选摘要';
-    heading.firstElementChild.textContent=detail?'候选详情':source?'原模板与新模板对比':'新模板详情';
+    heading.firstElementChild.textContent=fromSource?'在原模板基础上编辑':detail?'候选详情':source?'原模板与新模板对比':'新模板详情';
     heading.lastElementChild.hidden=!detail;heading.lastElementChild.textContent=detail?(candidateName||draftId||'新模板'):'';
     if(original)original.canvas.parentElement.hidden=detail;
     if(detail){summary.open=true;outlineWrap.hidden=true;}else{outlineWrap.hidden=false;}
@@ -912,7 +994,12 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
   msg.textContent=dirty?'已恢复编辑草稿':'点选牌可查看坐标、遮盖和下层承接。';
   const observer=new ResizeObserver(()=>{if(container.isConnected)paint();else destroy();});
   for(const view of [original,current])if(view)observer.observe(view.canvas,{box:'device-pixel-content-box'});
-  function destroy(){magic.off();disposed=true;closePlay?.();observer.disconnect();container.onkeydown=null;container.classList.remove('board-workbench');}
+  function destroy(){
+    magic.off();disposed=true;closePlay?.();observer.disconnect();container.onkeydown=null;container.classList.remove('board-workbench');
+    document.removeEventListener('fullscreenchange',paintFullscreen);
+    modal?.removeEventListener('cancel',escapeFullscreen,true);modal?.classList.remove('be-expanded');
+    if(document.fullscreenElement===container)void exitFullscreen();
+  }
   if(dirty)report('已恢复编辑草稿。');
   refresh();return destroy;
 }

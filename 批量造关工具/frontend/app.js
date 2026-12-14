@@ -2,7 +2,7 @@ import {layoutFields,layoutWords,regionText,countFields,directionNames,centerOnl
 import {createPresetPanel} from './presets.js';
 import {createRepositorySync,syncDestinations} from './repository-sync.js';
 import { showGuide } from './help.js';
-import { drawBoard, mountBoard, hitTile, cropSummary, cropStatusTags, cropValidationIssues, templateSize } from './board.js';
+import { drawBoard, mountBoard, hitTile, cropSummary, cropStatusTags, cropCanExport, cropValidationIssues, templateSize } from './board.js';
 
 import { boardState } from './board-view.js';
 import { boardIssueGroups, renderIssueControls } from './board-issues.js';
@@ -42,11 +42,18 @@ const params = {
 };
 const policyNames = {auto:'自动',keep:'保持',fixed:'指定值',increase:'增加',decrease:'减少',random:'随机区间'};
 const data = {sources:[],jobs:[],settings:{}};
-const repositorySync=createRepositorySync({api,esc,settings:()=>data.settings,exportQuery,
-  isCentering:()=>waitingForCenter(checkedExportIds()),note});
+const sessionWarnings=new Set();
+function warnSession(action,error){
+  if(sessionWarnings.has(action))return;
+  sessionWarnings.add(action);
+  console.warn(action,error);
+}
+const repositorySync=createRepositorySync({api,esc,settings:()=>data.settings,selectionQuery:deliveryQuery,
+  isUpdating:()=>waitingForCrop(checkedExportIds()),note});
 const drafts = {};
 const picked = new Set();
 const exportChecked = new Set();
+const autoCropIds = new Set();
 let exportEntryKey='',exportInputTimer,cropDeliveryId='',deliveryScope=null;
 let returnContext=null;
 const cache = new Map();
@@ -55,9 +62,9 @@ const filters = {name:'',source:'',job:'',minCount:'',minLayers:'',minTower:'',m
 let view = 'home', mode = 'A', importTab = 'ids', uploadFiles = [], idInput = '', importIssue = '';
 let currentPage = 1, queueStatus = '', notificationTimer, boardToken = 0;
 let routeRevision=0,generatingRoute=null,preflightSequence=0;
-const submittingDrafts=new WeakSet();
+const submittingDrafts=new WeakSet(),importingDrafts=new WeakSet();
 const pendingRecreates=new Map(),recreatingJobs=new Set();
-const centerOperations=new Map();
+const cropOperations=new Map();
 let stateCursor='', syncTail=Promise.resolve(), pendingSync=0;
 const pageSize=3, compared=new Set();
 let currentJob='',shownSource='',scope='',sourceLayer=-1,sourceOnly=false,reviewGroup='',preflight=null,exportPlan=null,exportRule='',exportOutput='',useDefaultExportRule=true,exported=null;
@@ -69,13 +76,21 @@ function draft(key=mode) {
 }
 const presetPanel=createPresetPanel({
   api,esc,render,note,readDraft:payload,context:()=>({mode,sourceIds:[...draft().sourceIds],presets:data.presets||[]}),
+  openHost,closeBoard,planRows,sourceName:id=>sourceById(id)?.name||id,
   applyDraft:applyPresetDraft,refresh:()=>sync(true),onCreated:async jobs=>{
     await sync(true);
     if(jobs.length===1)navigate('progress',jobs[0].id);
     else navigate('jobs');
   }
 });
-const importDrafts={}, configViews={}, modePages={};
+const importDrafts={}, configViews={}, modePages={}, reviewPages={};
+function reviewPosition(){
+  return {filters:{...filters},page:currentPage,group:reviewGroup,
+    expanded:Boolean($('[data-review-filters]')?.open),scroll:window.scrollY};
+}
+function rememberReviewPage(){
+  if(view==='review'&&jobById(filters.job))reviewPages[filters.job]=reviewPosition();
+}
 function rememberModePage(){
   if(!['import','config','progress','review','export'].includes(view))return;
   const [route,key]=location.hash.slice(1).split('/');
@@ -85,11 +100,12 @@ function rememberModePage(){
   modePages[mode]={hash:location.hash,state:history.state};
 }
 function captureConfigScroll(){
-  const panel=$('#params-panel'),list=$('.config-source-list');
+  const panel=$('#params-panel'),list=$('.config-source-list'),presets=$('.preset-list');
   if($('.view-config')?.dataset.configMode!==mode)return;
   const state=configViews[mode]??={};
   if(panel)state.paramsTop=panel.scrollTop;
   if(list)state.listTop=list.scrollTop;
+  if(presets)state.presetTop=presets.scrollTop;
   state.pageTop=window.scrollY;
 }
 function resetConfigPreview(sourceId=''){
@@ -138,7 +154,7 @@ function note(message,error=false,source='') {
   box.dataset.source=source;box.textContent=message; box.classList.toggle('error',error);
   notificationTimer=setTimeout(()=>{box.textContent='';},error?11000:5000);
 }
-const minimumApiVersion=30;
+const minimumApiVersion=35;
 async function requireCurrentService(){
   if(!stateCursor)await syncTail;
   if(Number(data.apiVersion||0)<minimumApiVersion)throw new Error('请重新启动批量造关工具并刷新页面，以使用新版后台。');
@@ -167,22 +183,31 @@ function sync(force=false) {
       if(cropUpdates.size&&(picked.size||compared.size||exportChecked.size)){
         for(const previous of data.jobs){
           const update=cropUpdates.get(previous.id);if(!update)continue;
-          const bySource=new Map(update.candidates.map(c=>[c.sourceId,c]));
+          const slotKey=c=>`${c.sourceId}/${c.cropSlot??0}`;
+          const bySlot=new Map(update.candidates.map(c=>[slotKey(c),c]));
           for(const old of previous.candidates){
             if(!picked.has(old.id)&&!compared.has(old.id)&&!exportChecked.has(old.id))continue;
-            const latest=bySource.get(old.sourceId);
-            if(latest&&latest.id!==old.id){replaceCandidateSelection(old.id,latest);revisionsChanged=true;}
+            const latest=bySlot.get(slotKey(old));
+            if(latest&&latest.id!==old.id){replaceCandidateSelection(old.id,{...latest,mode:'D'});revisionsChanged=true;}
           }
         }
       }
       const presetsChanged=next.presets && JSON.stringify(next.presets)!==JSON.stringify(data.presets||[]);
       const changed=next.delta?Boolean(next.jobs?.length||next.sources?.length):!next.unchanged;
+      if(next.schedulerError!==undefined&&next.schedulerError!==data.schedulerError){
+        if(next.schedulerError)note(next.schedulerError,true);
+        else if(data.schedulerError)note('本地任务调度已恢复。');
+        data.schedulerError=next.schedulerError;
+      }
       if(next.delta){
         const jobs=new Map(data.jobs.map(j=>[j.id,j]));
         for(const row of next.jobs||[]){
           const previous=jobs.get(row.id);
           const candidates=new Map((row.mode==='D'?[]:previous?.candidates||[]).map(c=>[c.id,c]));
-          for(const c of row.candidates||[])candidates.set(c.id,c);
+          for(const c of row.candidates||[]){
+            if(row.mode!=='D'&&!candidates.has(c.id)&&exportChecked.has(c.id))revisionsChanged=true;
+            candidates.set(c.id,c);
+          }
           jobs.set(row.id,{...previous,...row,candidates:[...candidates.values()]});
         }
         data.jobs=[...jobs.values()].sort((a,b)=>(b.order||0)-(a.order||0));
@@ -192,14 +217,21 @@ function sync(force=false) {
         if(next.presets)data.presets=next.presets;
         if(next.historyCount!=null)data.historyCount=next.historyCount;
       }else if(!next.unchanged)Object.assign(data,next);
+      for(const job of cropUpdates.values()){
+        if(refreshAutomaticPlans(job))revisionsChanged=true;
+      }
       if(revisionsChanged)invalidateExport();
+      const firstState=!stateCursor;
       stateCursor=next.cursor||'';
     const active=data.jobs.filter(j=>['queued','running'].includes(j.status)).length;
     $('#active-count').textContent=String(active); $('#active-count').hidden=!active;
-    $('#connection').className='local-status online'; $('#connection').innerHTML='<i></i>本地服务已连接';
+    const connection=$('#connection');
+    connection.className=data.schedulerError?'local-status offline':'local-status online';
+    connection.innerHTML=data.schedulerError?'<i></i>任务调度异常':'<i></i>本地服务已连接';
+    connection.title=data.schedulerError||'';
     if(!next.delta&&!next.unchanged)$('#version-notice').hidden=Number(next.apiVersion||0)>=minimumApiVersion;
     const requestedReview=view==='review'&&jobById(filters.job);
-    if(requestedReview&&(requestedReview.mode==='D'||modePages[requestedReview.mode]?.hash!==location.hash)
+    if(requestedReview&&(firstState||requestedReview.mode==='D'||modePages[requestedReview.mode]?.hash!==location.hash)
       || !next.delta&&!next.unchanged&&(view==='review'&&location.hash==='#review'||view==='export'&&!deliveryScope)){
       route();return true;
     }
@@ -213,13 +245,16 @@ function sync(force=false) {
     if(view==='export'&&(settingsChanged||revisionsChanged||cropUpdates.has(cropDeliveryId))){
       // Publishing a file also refreshes this crop batch's allocated names.
       // Keep its receipt visible while updating the suggested names.
-      invalidateExport({refreshNamesOnly:!settingsChanged&&!revisionsChanged});
+      const selectionChanged=reconcileExportChecks();
+      invalidateExport({refreshNamesOnly:!settingsChanged&&!revisionsChanged&&!selectionChanged});
       saveExportEntry();render();scheduleExportPreview(0);
     }else if(view==='export'&&!next.delta&&!next.unchanged&&!exportPlan){
       scheduleExportPreview(0);
     }
     return true;
   } catch(err) {
+    if($('#connection').title!==err.message)console.warn('刷新本地状态失败',err);
+    $('#connection').title=err.message;
     $('#connection').className='local-status offline'; $('#connection').innerHTML='<i></i>服务未连接';
     if(force) note(err.message,true);
     return false;
@@ -245,14 +280,14 @@ function progressPage(){
   const completedSlots=sum('done')+sum('failed')+sum('stopped'),pending=Math.max(0,job.target-completedSlots-sum('working'));
   const percent=job.target?Math.round(completedSlots*100/job.target):0;
   const crop=job.mode==='D';
-  const evidence=[['准备模板',rows.length+' 个工作项',rows.length>0],[crop?'计算模板尺寸与裁减':'并行搜索与校验',sum('working')?sum('working')+' 个计算中':(job.status==='completed'?'已完成':'等待计算'),sum('working')>0||job.status==='completed'],[crop?'生成结果':'通过复验',sum('done')+' 个目标候选',sum('done')>0],['登记候选',job.candidates.length+' 个版本入库',job.candidates.length>0]];
+  const evidence=[['准备模板',rows.length+' 个工作项',rows.length>0],[crop?'计算模板尺寸与裁减':'并行搜索与校验',sum('working')?sum('working')+' 个计算中':(job.status==='completed'?'已完成':'等待计算'),sum('working')>0||job.status==='completed'],[crop?'生成结果':'通过复验',sum('done')+(crop?' 个模板完成':' 个目标候选'),sum('done')>0],['登记候选',job.candidates.length+' 个版本入库',job.candidates.length>0]];
   const action=(code,label,cls='secondary')=>`<button class="${cls}" data-control="${code}" data-job="${esc(job.id)}" ${code==='recreate'&&recreatingJobs.has(job.id)?'disabled':''}>${label}</button>`;
   const now=rows.find(r=>r.working>0);
   const title={running:'正在生成候选',queued:'候选生成已排队',paused:'候选生成已暂停',completed:'候选生成完成',partial:'候选部分完成',failed:'候选生成失败',stopped:'候选生成已终止'}[job.status]||'候选生成任务';
-  return rail('progress')+`<section class="panel progress-hero"><div class="page-heading"><div><small>${esc(modes[job.mode]?.name)} · ${job.presetName?esc(job.presetName)+' · ':''}批次 ${esc(shortId(job.id))}</small><h2>${title}</h2><p>${live?(sum('working')?(crop?'正在逐个处理模板，结果可陆续查看。':'正在搜索并校验，合格候选会陆续入库。'):'正在等待工作进程领取任务。'):esc(job.error||(crop?'每个处理成功的模板可单独审查、编辑和导出。':'可查看已生成候选，或调整参数后重新生成。'))}</p></div><div class="actions">
+  return rail('progress')+`<section class="panel progress-hero"><div class="page-heading"><div><small>${esc(modes[job.mode]?.name)} · ${job.params?.cropStrategy==='pure'?'纯削 · ':''}${job.presetName?esc(job.presetName)+' · ':''}批次 ${esc(shortId(job.id))}</small><h2>${title}</h2><p>${live?(sum('working')?(crop?'正在逐个处理模板，结果可陆续查看。':'正在搜索并校验，合格候选会陆续入库。'):'正在等待工作进程领取任务。'):esc(job.error||(crop?'每个处理成功的模板可单独审查、编辑和导出。':'可查看已生成候选，或调整参数后重新生成。'))}</p></div><div class="actions">
     ${live?action('pause','暂停'):''}${job.status==='paused'?action('resume','继续'):''}${live||job.status==='paused'?action('stop','终止任务','danger'):''}
     ${['partial','failed'].includes(job.status)&&(!crop||rows.some(r=>r.failed>(r.invalid||0)))?action('resume',crop?'重试失败模板':'追加搜索'):''}<button class="secondary" data-restore="${esc(job.id)}">${crop?'返回模板清单':'返回修改参数'}</button>${!crop&&!live&&job.status!=='paused'?action('recreate','按原方案再生成'):''}${reviewAction(job,true)}</div></div>
-    <div class="split-line"><h3>${esc(job.done)} / ${esc(job.target)} 个候选 · ${done} / ${rows.length} 个工作项已处理</h3><strong>处理进度 ${percent}%</strong></div><progress class="big-progress" value="${percent}" max="100"></progress>
+    <div class="split-line"><h3>${esc(job.done)} / ${esc(job.target)} 个${crop?'模板':'候选'} · ${done} / ${rows.length} 个工作项已处理</h3><strong>处理进度 ${percent}%</strong></div><progress class="big-progress" value="${percent}" max="100"></progress>
     <small>总用时 <span data-elapsed="${Number(job.elapsedSeconds)||0}" data-tick="${live&&job.activeSince?Date.now():0}">${duration(job.elapsedSeconds)}</span></small>
     <div class="progress-kpis"><div><small>当前处理</small><strong>${now?esc(srcName(now.source)):(live?'等待计算槽':esc(statuses[job.status]))}</strong></div><div><small>尝试次数</small><strong>${rows.reduce((n,r)=>n+(r.attempts||0),0)}</strong></div><div><small>任务状态</small>${statusTag(job.status)}</div></div>
     <div class="phase-rail">${evidence.map(([label,detail,reached],i)=>`<div class="${reached?'done':''}"><span>${reached&&i!==1?'✓':i+1}</span>${label}<small>${detail}</small></div>`).join('')}</div></section>
@@ -273,8 +308,8 @@ async function allLogs(){
 }
 function jobsPage() {
   const jobs=data.jobs.filter(j=>!queueStatus||j.status===queueStatus);
-  return heading('任务队列','查看后台生成进度，暂停、继续或停止批次。',`<button class="primary" data-nav="home">${icon('plus')} 创建任务</button>`)+
-    `<div class="section-heading"><h3>生成批次 <span class="meta">${jobs.length} 项</span></h3><select style="width:auto" id="queue-status" aria-label="按任务状态筛选">${opts([['','全部状态'],...Object.entries(statuses)],queueStatus)}</select></div><section class="panel">${jobs.length?jobTable(jobs):empty('没有匹配的任务','可更换状态筛选或创建新任务。','queue')}</section>`;
+  return heading('任务队列','查看后台生成进度，暂停、继续或停止批次。')+
+    `<div class="section-heading"><h3>生成批次 <span class="meta">${jobs.length} 项</span></h3><select style="width:auto" id="queue-status" aria-label="按任务状态筛选">${opts([['','全部状态'],...Object.entries(statuses)],queueStatus)}</select></div><section class="panel">${jobs.length?jobTable(jobs):empty('没有匹配的任务',queueStatus?'可更换状态筛选。':'从左侧选择生成方式后可创建任务。','queue')}</section>`;
 }
 
 function rail(stage) {
@@ -375,14 +410,23 @@ function cropSourceTable(sources,checked){
     <th>阵型预览</th><th>原模板 ID</th><th>原外沿宽 × 高（间隔）</th><th>总牌数</th><th>A / B</th><th>非塔层数</th><th>塔数</th><th>塔牌占比</th>
     </tr></thead><tbody>${sources.map(row).join('')}</tbody></table></div>`;
 }
+function importSummary(receipt){
+  if(!receipt)return '';
+  const count=`成功 ${receipt.success} 份 · 合并重复 ${receipt.duplicates} 份 · 失败 ${receipt.errors.length} 份`;
+  return `<section class="panel import-summary" aria-label="本次导入">
+    <div class="split-line"><h3>本次导入</h3><span>${count}</span></div>
+    ${receipt.errors.length?`<details><summary>查看失败项（${receipt.errors.length}）</summary>
+      <ul>${receipt.errors.map(item=>`<li><strong>${esc(item.name)}</strong> · ${esc(item.error)}</li>`).join('')}</ul></details>`:''}</section>`;
+}
 function config(){
   const d=draft(),p=activePlan(),sources=selectedSources();
+  const imported=importSummary(d.importReceipt);
   if(mode==='D'){
     const back=returnContext?'<button class="secondary" data-action="return-candidates">返回审查</button>':'';
     return rail('config')+heading(modes.D.name,'整副牌最多占 12 × 14 个间隔，普通牌占 2 × 2 个间隔，塔每叠一张向外延伸 0.2 个间隔。原本成排的塔优先保留在非塔区同一侧，可旋转、收紧间距或少量削顶。',back)+
-      `<section class="panel"><div class="split-line"><h3>待处理模板 · ${sources.length} 个</h3><button class="inline-action" data-action="back-entry">重新选择模板</button></div>
+      imported+`<section class="panel"><div class="split-line"><h3>待处理模板 · ${sources.length} 个</h3><button class="inline-action" data-action="back-entry">重新选择模板</button></div>
       ${cropSourceTable(sources,new Set(cropSourceIds()))}
-      </section><div class="submit-strip panel"><div><strong>已选 <span id="process-count">${expected()}</span> 个模板 · 每个模板生成一个结果</strong><small>牌量未成组的结果可进入手工编辑，修正后可保存、导出。</small></div><button class="primary" data-action="generate" id="generate" ${canGenerate()?'':'disabled'}>一键处理 ${icon('arrow')}</button></div>`;
+      </section><div class="submit-strip panel"><div><strong>已选 <span id="process-count">${expected()}</span> 个模板</strong><small id="pure-crop-hint">纯削先裁掉虚线框外的牌，再局部对齐和修补。</small></div><div class="actions"><button class="secondary" data-action="pure-crop" id="pure-crop" aria-describedby="pure-crop-hint" ${canGenerate()?'':'disabled'}>去纯削</button><button class="primary" data-action="generate" id="generate" ${canGenerate()?'':'disabled'}>一键处理 ${icon('arrow')}</button></div></div>`;
   }
   if(stateCursor&&!sources.some(s=>s.id===shownSource))shownSource=sources[0]?.id||'';
   const src=sourceById(shownSource),m=src?.metrics||{},locks=d.locks[shownSource]||[];
@@ -390,7 +434,7 @@ function config(){
   const num=(k,name,placeholder='自动',bounds='step="1"')=>`<label class="field">${name}<input type="number" ${bounds} data-option="${k}" value="${esc(p[k])}" placeholder="${esc(placeholder)}"></label>`;
   const displayRow=s=>{const custom=d.plans[s.id];return `<tr data-source-row="${esc(s.id)}" class="${shownSource===s.id?'chosen-row':''}"><td><button class="inline-action" data-config-source="${esc(s.id)}" aria-pressed="${shownSource===s.id}">${esc(s.name)}</button><small>${esc(metricLine(s.metrics))}</small></td><td>${custom?'单独方案':'统一方案'}</td><td data-source-count="${esc(s.id)}">${esc((custom||d).count)}</td><td data-preflight-status="${esc(s.id)}">已配置</td></tr>`;};
   return rail('config')+heading('配置成品方案',modes[mode].name+' · 先设置批次统一方案，再按需调整单个模板。',returnContext?`<button class="secondary" data-action="return-candidates">返回${returnContext.view==='export'?'验证导出':'候选列表'}</button>`:`<button class="secondary" data-action="back-entry">${mode==='C'?'重新配置':'返回导入'}</button>`)+
-  `<section class="panel batch-line"><small>批次统一方案</small><strong>${esc(compactPlan(d))}</strong><button class="inline-action" data-action="batch-scope">${icon('settings')} 编辑统一方案</button></section>
+  `${imported}<section class="panel batch-line"><small>批次统一方案</small><strong>${esc(compactPlan(d))}</strong><button class="inline-action" data-action="batch-scope">${icon('settings')} 编辑统一方案</button></section>
   ${presetPanel.html()}
   <div class="config-work"><div class="panel source-matrix"><div class="panel-title"><h3>生成清单 <small>${mode==='C'?'从零构造':sources.length+' 个模板'}</small></h3></div>
   <div class="table-wrap config-source-list"><table><thead><tr><th>模板</th><th>成品方案</th><th>目标候选</th><th>状态</th></tr></thead><tbody>${mode==='C'?`<tr><td>新建模板</td><td>从零构造</td><td data-source-count="">${esc(d.count)}</td><td data-preflight-status="">已配置</td></tr>`:sources.map(displayRow).join('')}</tbody></table></div>
@@ -435,6 +479,7 @@ function updateSummary() {
     const submitting=submittingDrafts.has(draft());
     $('#generate').disabled=submitting||generatingRoute===routeRevision||!canGenerate();
     if(mode==='D'){
+      $('#pure-crop').disabled=$('#generate').disabled;
       const total=draft().sourceIds.size,count=expected(),all=$('#process-all');
       $('#process-count').textContent=count;
       all.checked=total>0&&count===total;
@@ -631,10 +676,11 @@ function candidate(c){
   const summary=c.sourceId?`<small>轮廓 ${esc(fmt(m.outlineDelta))}% · 高亮 ${esc(fmt(m.highlightDelta))} 张 · 揭露 ${esc(fmt(m.revealDelta))}%</small>`:'';
   return `<article class="candidate" data-board-mode="${esc(c.mode)}"><div class="candidate-top"><strong>${esc(round)}候选 ${String(seq||1).padStart(2,'0')}</strong>${validationTag(c)}</div><button class="thumb" data-detail="1" data-edit="${esc(c.id)}" aria-label="查看 ${esc(c.name)}"><canvas data-thumb="${esc(c.id)}"></canvas></button><div class="details"><button data-detail="1" data-edit="${esc(c.id)}">${esc(c.name)}</button><small>${esc(metricLine(m))}</small>${summary}<div class="card-actions"><button class="secondary" data-detail="1" data-edit="${esc(c.id)}">查看详情</button><button class="secondary" data-compare-pick="${esc(c.id)}">${compared.has(c.id)?'移出对比':'加入对比'}</button><button class="${picked.has(c.id)?'secondary':'primary'}" data-export-pick="${esc(c.id)}" ${canExport(c)?'':'disabled'}>${picked.has(c.id)?'移出导出':'加入导出'}</button></div>${extra}</div></article>`;
 }
-function canExport(c){return !c.metrics?.crop?.manualReview?.pending&&!c.metrics?.deliveryErrors?.length&&!c.metrics?.deliveredDuplicate;}
-function canSelect(c){return c.canCenter===true||canExport(c);}
+function canExport(c){return cropCanExport(c.metrics);}
+function canSelect(c){return c.canCenter===true||canExport(c)||
+  c.mode==='D'&&c.metrics?.structureWarnings?.some(issue=>issue.startsWith('全遮盖：'));}
 function replaceCandidateSelection(oldId,candidate){
-  for(const set of [picked,exportChecked,compared]){
+  for(const set of [picked,exportChecked,compared,autoCropIds]){
     if(!set.has(oldId))continue;
     const newId=set===compared||canSelect(candidate)?candidate.id:null;
     if(oldId===newId)continue;
@@ -642,71 +688,79 @@ function replaceCandidateSelection(oldId,candidate){
     set.clear();for(const id of updated)set.add(id);
   }
 }
-function centerTargets(job){
+function cropTargets(job,kind){
   const selection=cropDeliveryId===job.id?exportChecked:picked;
-  return (job.candidates||[]).filter(c=>selection.has(c.id)&&c.canCenter===true);
+  return (job.candidates||[]).filter(c=>selection.has(c.id)&&(kind==='repair'||c.canCenter===true));
 }
-function waitingForCenter(ids){
-  return [...centerOperations.values()].some(op=>(op.busy||op.refreshError)&&ids.some(id=>op.ids.has(id)));
+function waitingForCrop(ids){
+  return [...cropOperations.values()].some(op=>(op.busy||op.refreshError)&&ids.some(id=>op.ids.has(id)));
 }
-function centerControls(job){
+const cropActions={center:'批量居中新模板',repair:'一键修复全遮盖'};
+function cropControls(job){
   if(job?.mode!=='D')return '';
-  const op=centerOperations.get(job.id),count=centerTargets(job).length;
-  return `<button class="secondary" data-center-job="${esc(job.id)}" ${!count||op?.busy||op?.refreshError?'disabled':''}>批量居中新模板（${count}）</button>`;
+  return Object.keys(cropActions).map(kind=>`<button class="secondary" data-${kind}-job="${esc(job.id)}" disabled>${cropActions[kind]}</button>`).join('');
 }
-function centerProgress(jobId){
-  const op=centerOperations.get(jobId);
+function cropProgress(jobId){
+  const op=cropOperations.get(jobId);
   if(!op)return '';
   const percent=op.refreshed?100:Math.min(99,Math.floor(100*op.done/op.total));
-  const title=op.refreshError?'等待刷新结果':op.refreshed?'批量居中处理完成':op.done===op.total?'正在刷新结果':'正在批量居中';
-  return `<details class="panel center-progress" data-center-progress="${esc(jobId)}" ${op.expanded?'open':''}>
+  const repairing=op.kind==='repair',operation=repairing?'全遮盖修复':'批量居中';
+  const title=op.refreshError?'等待刷新结果':op.refreshed?operation+'处理完成':op.done===op.total?'正在刷新结果':'正在'+operation;
+  const outcome=repairing?`已修复 ${op.moved} 个模板，${op.skipped} 个无需修复。`:`已移动 ${op.moved} 个模板，${op.skipped} 个原本已居中。`;
+  return `<details class="panel center-progress" data-crop-progress="${esc(jobId)}" data-${op.kind}-progress ${op.expanded?'open':''}>
     <summary>${title} · ${percent}% · 已处理 ${op.done}/${op.total}</summary>
-    <progress class="big-progress" value="${percent}" max="100" aria-label="批量居中新模板进度"></progress>
-    <p role="status">${op.current?'当前模板 '+esc(op.current)+' · ':''}已移动 ${op.moved} 个模板，${op.skipped} 个原本已居中。${op.errors.length?'有 '+op.errors.length+' 个未能居中。':''}${op.errors.map(esc).join('；')}</p>
-    ${op.refreshError?`<button class="secondary" data-center-refresh="${esc(jobId)}">重新读取结果</button>`:''}</details>`;
+    <progress class="big-progress" value="${percent}" max="100" aria-label="${cropActions[op.kind]}进度"></progress>
+    <p role="status">${op.current?'当前模板 '+esc(op.current)+' · ':''}${outcome}${op.errors.length?'有 '+op.errors.length+' 个未能'+(repairing?'修复':'居中')+'。':''}${op.errors.map(esc).join('；')}</p>
+    ${op.refreshError?`<button class="secondary" data-crop-refresh="${esc(jobId)}">重新读取结果</button>`:''}</details>`;
 }
-function paintCenterProgress(jobId){
-  const host=$(`[data-center-host="${CSS.escape(jobId)}"]`);
+function paintCropProgress(jobId){
+  const host=$(`[data-crop-host="${CSS.escape(jobId)}"]`);
   if(!host)return;
-  host.innerHTML=centerProgress(jobId);
-  const btn=$(`[data-center-job="${CSS.escape(jobId)}"]`),job=jobById(jobId);
-  const op=centerOperations.get(jobId);
-  if(btn&&job){
-    const count=centerTargets(job).length;
+  host.innerHTML=cropProgress(jobId);
+  const job=jobById(jobId),op=cropOperations.get(jobId);
+  for(const [kind,label] of Object.entries(cropActions)){
+    const btn=$(`[data-${kind}-job="${CSS.escape(jobId)}"]`);
+    if(!btn||!job)continue;
+    const count=cropTargets(job,kind).length;
     btn.disabled=!count||op?.busy||op?.refreshError;
-    btn.textContent=`批量居中新模板（${count}）`;
+    btn.textContent=`${label}（${count}）`;
   }
 }
-async function finishCenter(jobId,op){
-  op.busy=true;op.current='';op.refreshError=false;paintCenterProgress(jobId);
+async function finishCrop(jobId,op){
+  op.busy=true;op.current='';op.refreshError=false;paintCropProgress(jobId);
   const refreshed=await sync(true);
   op.refreshed=refreshed===true;op.refreshError=!op.refreshed;op.busy=false;
   if(op.refreshed)op.ids.clear();
-  paintCenterProgress(jobId);
+  paintCropProgress(jobId);
   if(view==='export'){saveExportEntry();render();scheduleExportPreview(0);}
   rememberSession();
 }
-async function centerBatch(jobId){
+async function updateCropBatch(jobId,kind){
   const job=jobById(jobId);
-  const previous=centerOperations.get(jobId);
+  const previous=cropOperations.get(jobId);
   if((view!=='review'&&cropDeliveryId!==jobId)||job?.mode!=='D'||previous?.busy||previous?.refreshError)return;
-  const targets=centerTargets(job);
+  const targets=cropTargets(job,kind);
   if(!targets.length)return;
-  const op={busy:true,expanded:true,ids:new Set(targets.map(c=>c.id)),total:targets.length,done:0,moved:0,skipped:0,errors:[],refreshed:false};
-  centerOperations.set(jobId,op);invalidateExport();paintExportPreview();
+  await requireCurrentService();
+  if(cropOperations.get(jobId)!==previous||cropDeliveryId!==jobId)return;
+  const op={kind,busy:true,expanded:true,ids:new Set(targets.map(c=>c.id)),total:targets.length,done:0,moved:0,skipped:0,errors:[],refreshed:false};
+  cropOperations.set(jobId,op);invalidateExport();paintExportPreview();
   for(const c of targets){
-    op.current=srcName(c.sourceId);paintCenterProgress(jobId);
+    op.current=c.name;paintCropProgress(jobId);
     try{
-      const saved=await api('crop-center',{jobId,id:c.id});
-      if(!saved.id)throw new Error('服务未返回居中结果。');
-      op.ids.add(saved.id);
-      replaceCandidateSelection(c.id,saved);
-      if(saved.skipped)op.skipped++;else op.moved++;
-      invalidateExport();
+      const saved=await api(`crop-${kind}`,{jobId,id:c.id});
+      if(!saved.id||saved.status==='unrepairable')throw new Error(saved.reason||'服务未返回处理结果。');
+      if(saved.status==='unchanged'||saved.skipped){op.skipped++;}
+      else{
+        op.ids.add(saved.id);
+        replaceCandidateSelection(c.id,{...saved,mode:'D'});
+        op.moved++;
+        invalidateExport();
+      }
     }catch(err){op.errors.push(op.current+' · '+err.message);}
     op.done++;
   }
-  await finishCenter(jobId,op);
+  await finishCrop(jobId,op);
 }
 const groupKey=c=>(view==='review'&&filters.job?filters.job:c.jobId)+'/'+(c.sourceId||'new');
 function groupInfo(list=filtered()){
@@ -716,15 +770,21 @@ function groupInfo(list=filtered()){
 function outcomeTable(list,cropReview=false){
   const delta=(m,k,n=0)=>m?.[k]==null?'—':Number(m[k]).toFixed(n).replace(/\.0$/,'');
   const diff=(a,b,k)=>`${delta(a,k)} → ${delta(b,k)}`;
-  const selectAll=`<th><label class="check"><input type="checkbox" id="export-check-all" aria-label="${cropReview?'全选可居中或可导出的模板':'全选可导出模板'}">全选</label></th>`;
+  const byId=new Map(list.map(row=>[row.id,row]));
+  const selectAll=cropReview?'<th>选择</th>':'<th><label class="check"><input type="checkbox" id="export-check-all" aria-label="全选可导出模板">全选</label></th>';
   return `<div class="table-wrap outcomes${cropReview?' crop-results':''}"><table><thead><tr>${selectAll}<th>原模板 / 新模板</th><th>总牌与塔占比</th><th>A / B 变化</th><th>实际改动 / 验收</th><th>阵型</th><th>操作</th></tr></thead><tbody>${list.map(c=>{
     const s=sourceById(c.sourceId),m=c.metrics||{},o=s?.metrics;
+    const duplicate=byId.get(c.batchDeliveryGroup);
+    const duplicateLabel=!duplicate?'':duplicate.id===c.id?(canExport(c)?'默认保留此项':'本组暂无可导出成品'):`与 ${duplicate.sourceId===c.sourceId?duplicate.name:srcName(duplicate.sourceId)} 的成品相同`;
+    const plan=m.cropPlan;
+    const labels=plan?.manual?['方案一 · 手动选择','方案二 · 手动选择']:
+      plan?.kind==='grouping'?['方案一 · 保牌草稿','方案二 · 成组修补']:['方案一 · 保牌','方案二 · 塔对齐'];
+    const planLabel=plan?`<small class="crop-plan" data-crop-plan="${plan.number}">${labels[plan.number-1]}${plan.recommended?' · 推荐':''}</small>`:'';
     const check=`<td><input type="checkbox" data-export-check="${esc(c.id)}" aria-label="选择 ${esc(c.name)}" ${exportChecked.has(c.id)?'checked':''} ${!canSelect(c)?'disabled':''}></td>`;
-    const reviewActions=cropReview?`<button class="table-action" data-edit="${esc(c.id)}" data-edit-now>去编辑</button>
-      <button class="table-action" data-compare-pick="${esc(c.id)}">${compared.has(c.id)?'移出对比':'加入对比'}</button>`:'';
-    return `<tr data-board-mode="${esc(c.mode)}">${check}<td class="wrap-cell"><strong>${esc(s?.name||'从零构造')}</strong><small ${view==='export'?`data-export-name="${esc(c.id)}" data-candidate-name="${esc(c.name)}"`:''}>${esc(c.name)}</small></td><td>总牌 ${diff(o,m,'count')} 张<small>塔内 ${diff(o,m,'towerTiles')} 张 · ${delta(o,'towerRatio',1)}% → ${delta(m,'towerRatio',1)}%</small></td><td>普通 A ${diff(o,m,'ordinaryA')} / B ${diff(o,m,'ordinaryB')}<small>塔内 A ${diff(o,m,'towerA')} / B ${diff(o,m,'towerB')}</small></td>
+    const compareAction=cropReview?`<button class="table-action" data-compare-pick="${esc(c.id)}">${compared.has(c.id)?'移出对比':'加入对比'}</button>`:'';
+    return `<tr data-board-mode="${esc(c.mode)}">${check}<td class="wrap-cell"><strong>${esc(s?.name||'从零构造')}</strong><small ${view==='export'?`data-export-name="${esc(c.id)}" data-candidate-name="${esc(c.name)}"`:''}>${esc(c.name)}</small>${planLabel}${plan?.manual&&m.crop?.edited?'<small>推荐已失效，请核对勾选。</small>':''}${duplicateLabel?`<small data-batch-duplicate>本批重复 · ${esc(duplicateLabel)}</small>`:''}</td><td>总牌 ${diff(o,m,'count')} 张<small>塔内 ${diff(o,m,'towerTiles')} 张 · ${delta(o,m,'towerRatio',1)}%</small></td><td>普通 A ${diff(o,m,'ordinaryA')} / B ${diff(o,m,'ordinaryB')}<small>塔内 A ${diff(o,m,'towerA')} / B ${diff(o,m,'towerB')}</small></td>
     <td class="outcome-changes">${c.mode==='D'?validationTag(c):''}${m.crop?`<small data-crop-summary>${esc(cropSummary(m.crop))}</small>`:s?`新增 ${delta(m,'addedTiles')} · 删除 ${delta(m,'removedTiles')} · 移动 ${delta(m,'movedTiles')} 张`:'从零构造'}<small>非塔层 ${diff(o,m,'layers')} · 换型 ${delta(m,'convertedTiles')} 张</small>${c.mode==='D'?'':validationTag(c)}</td>
-    <td><div class="tiny-pair">${s?`<button data-preview="${esc(s.id)}"><small>原模板</small><canvas data-thumb="${esc(s.id)}"></canvas></button>`:''}<button data-edit="${esc(c.id)}"><small>新模板</small><canvas data-thumb="${esc(c.id)}"></canvas></button></div></td><td>${reviewActions}<button class="table-action" data-edit="${esc(c.id)}">阵型对比</button>${c.mode==='D'?'':`<button class="table-action" data-restore="${esc(c.jobId)}" data-source-plan="${esc(c.sourceId)}">修改参数并重建</button>`}<button class="table-action" data-download="${esc(c.id)}" ${canExport(c)?'':'disabled'}>单文件下载</button></td></tr>`;
+    <td><div class="tiny-pair">${s?`<button data-preview="${esc(s.id)}"><small>原模板</small><canvas data-thumb="${esc(s.id)}"></canvas></button>`:''}<button data-edit="${esc(c.id)}"><small>新模板</small><canvas data-thumb="${esc(c.id)}"></canvas></button></div></td><td><button class="table-action" data-edit="${esc(c.id)}" data-edit-now>去编辑</button>${compareAction}${c.mode==='D'?'':`<button class="table-action" data-restore="${esc(c.jobId)}" data-source-plan="${esc(c.sourceId)}">修改参数并重建</button>`}<button class="table-action" data-download="${esc(c.id)}" ${canExport(c)?'':'disabled'}>单文件下载</button>${cropReview&&s?`<button class="table-action" data-edit="${esc(c.id)}" data-edit-source>在原模板基础上编辑</button>`:''}</td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
 function updateReview(){
@@ -791,12 +851,14 @@ function render() {
   }
   $('#reset-task').hidden=!['config','progress','review','export'].includes(view)&&!(view==='import'&&draft().sourceIds.size);
   if(view==='export')paintExportPreview();
+  if(view==='import')paintImportButton();
   if(view==='review')updateReview();else if(view==='config'){updateSummary();if(mode==='D')watchThumbs();else{if(preflight)paintPreflight();paintSource();}}else if(['import','export'].includes(view))watchThumbs();else thumbObserver?.disconnect();
   if(view==='config'){
-    const saved=configViews[mode], nextPanel=$('#params-panel'), list=$('.config-source-list');
+    const saved=configViews[mode], nextPanel=$('#params-panel'), list=$('.config-source-list'), presets=$('.preset-list');
     if(focusSelector)nextPanel?.querySelector(focusSelector)?.focus({preventScroll:true});
     if(nextPanel)nextPanel.scrollTop=saved?.paramsTop||0;
     if(list)list.scrollTop=saved?.listTop||0;
+    if(presets)presets.scrollTop=saved?.presetTop||0;
     if(saved)window.scrollTo(0,saved.pageTop||0);
   }
 }
@@ -811,6 +873,7 @@ function openCompletedResults(){
   return true;
 }
 function navigate(next,k,inspectCompleted=false,resumeState=null) {
+  rememberReviewPage();
   if(next==='home'){next=mode==='C'?'config':'import';k=mode;}
   const hash=k?next+'/'+encodeURIComponent(k):next;
   if(location.hash==='#'+hash&&((view==='config'&&submittingDrafts.has(draft()))||
@@ -825,6 +888,7 @@ function navigate(next,k,inspectCompleted=false,resumeState=null) {
 }
 function route(restored=null,initialExportChecks=null) {
   routeRevision++;
+  if($('#board-host [data-preset-detail]'))closeBoard();
   if(view==='config')captureConfigScroll();
   const [v,encoded]=location.hash.slice(1).split('/');
   let k=decodeURIComponent(encoded||'');
@@ -863,7 +927,7 @@ function route(restored=null,initialExportChecks=null) {
     repositorySync.setTargets(saved?.syncTargets??null);
     if(saved){
       let fields=saved;
-      try{fields=JSON.parse(sessionStorage.getItem(exportEntryKey))||saved;}catch{}
+      try{fields=JSON.parse(sessionStorage.getItem(exportEntryKey))||saved;}catch(error){warnSession('读取导出设置失败',error);}
       exportRule=fields.rule;exportOutput=fields.output;useDefaultExportRule=fields.useDefaultRule;
     }else if(!restored){
       exportRule='';exportOutput=data.settings.output||'';useDefaultExportRule=true;
@@ -872,63 +936,120 @@ function route(restored=null,initialExportChecks=null) {
     exportChecked.clear();
     for(const id of restored?.checked??saved?.checked??initialExportChecks??picked)
       if(!eligible||eligible.has(id))exportChecked.add(id);
+    const automatic=restored?.exportDraft?.automatic??saved?.automatic;
+    if(cropDeliveryId&&automatic){
+      for(const id of exportChecked)autoCropIds.delete(id);
+      for(const id of automatic)if(exportChecked.has(id))autoCropIds.add(id);
+    }
+    if(cropDeliveryId)refreshAutomaticPlans(jobById(cropDeliveryId));
+    reconcileExportChecks();
     saveExportEntry(true);
   }
   view=delivery?'export':['import','config','progress','jobs','review','settings'].includes(v)?v:'import';
   if(['import','config'].includes(view)){switchMode(Object.hasOwn(modes,k)?k:'A');if(view==='import'&&mode==='C')view='config';}
   if(view==='progress'){currentJob=k||currentJob;switchMode(jobById(currentJob)?.mode||mode);}
+  const position=restored??(view==='review'?reviewPages[k]:null);
   if(view==='review'){
+    for(const field of Object.keys(filters))filters[field]=position?.filters?.[field]??'';
     filters.job=k;currentJob=k;
     if(reviewJob)switchMode(reviewJob.mode);
-  }
-  if(restored){
-    currentJob=restored.currentJob;reviewGroup=restored.group;currentPage=restored.page;
+  }else if(restored){
+    currentJob=restored.currentJob;
     Object.assign(filters,restored.filters);
+  }
+  if(view==='review'||restored){
+    reviewGroup=position?.group||'';currentPage=position?.page||1;
   }
   if(openCompletedResults())return;
   render();
   rememberModePage();
-  if(restored?.view==='review')$('[data-review-filters]').open=restored.expanded;
-  if(view!=='config')window.scrollTo(0,restored?.scroll||0);
+  if(view==='review')$('[data-review-filters]').open=Boolean(position?.expanded);
+  if(view!=='config')window.scrollTo(0,position?.scroll||0);
   if(view==='export'&&exportChecked.size&&!exportPlan)scheduleExportPreview(0);
 }
+async function readImportFiles(pendingFiles,ids){
+  if(pendingFiles.length+ids.length>500)throw new Error('请选择或输入 1–500 个模板。');
+  // Base64 is ASCII. Include UTF-8 filenames, JSON escapes and padding in the request budget.
+  const envelope={files:pendingFiles.map(file=>({name:file.name,data:''})),ids};
+  const bytes=new TextEncoder().encode(JSON.stringify(envelope)).length+
+    pendingFiles.reduce((sum,file)=>sum+4*Math.ceil(file.size/3),0);
+  if(bytes>32*1024*1024)throw new Error('请求超过 32 MiB 或为空。请分批导入。');
+  const files=[];
+  for(let i=0;i<pendingFiles.length;i+=8){
+    files.push(...await Promise.all(pendingFiles.slice(i,i+8).map(decodeFile)));
+  }
+  return files;
+}
 function decodeFile(file) {
-  return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onerror=()=>reject(new Error('文件读取失败 · '+file.name));reader.onload=()=>resolve({name:file.name,data:String(reader.result).split(',')[1]});reader.readAsDataURL(file);});
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onerror=reader.onabort=()=>reject(new Error('文件读取失败 · '+file.name));
+    reader.onload=()=>resolve({name:file.name,data:String(reader.result).split(',')[1]});
+    reader.readAsDataURL(file);
+  });
+}
+function paintImportButton(){
+  const button=$('#import-button');
+  if(!button)return;
+  const busy=importingDrafts.has(draft());
+  button.disabled=busy||(importTab==='files'?!uploadFiles.length:!idInput.trim());
+  button.innerHTML=busy?'正在解析模板…':'解析模板 '+icon('arrow');
 }
 async function importSources(){
-  const targetDraft=draft(),targetMode=mode,form=$('#source-panel');
+  const targetDraft=draft(),targetMode=mode;
+  if(importingDrafts.has(targetDraft))return;
   const ids=importTab==='ids'?idInput.trim().split(/[\s,，;；]+/).filter(Boolean):[];
-  const files=importTab==='files'?await Promise.all(uploadFiles.map(decodeFile)):[];
-  if(!files.length&&!ids.length)return;
-  const {sources,errors,duplicates=[]}=await api('import',{files,ids});
-  if(targetDraft!==draft(targetMode))return;
-  // Import returns the snapshots in this request, including exact matches already in the database.
-  targetDraft.sourceIds=new Set(sources.map(source=>source.id));
-  targetDraft.plans={};targetDraft.locks={};
-  delete targetDraft.excludedSourceIds;
-  delete targetDraft.reviewOrigin;
-  delete targetDraft.pendingSubmission;
-  const issue=errors.map(e=>`${e.name} · ${e.error}`).join('；');
-  const showingImport=()=>view==='import'&&mode===targetMode&&form.isConnected;
-  if(mode===targetMode){
-    idInput='';uploadFiles=[];importIssue=issue;
-  }else{
-    Object.assign(importDrafts[targetMode]||={},{idInput:'',uploadFiles:[],importIssue:issue});
-    delete configViews[targetMode];
-  }
-  modePages[targetMode]={hash:'#config/'+targetMode,state:null};
-  await sync();
-  if(showingImport()){
-    resetConfigPreview(sources[0].id);
-    returnContext=null;clearPreflight();navigate('config',targetMode);
-    const skipped=duplicates.length?`，已合并 ${duplicates.length} 份重复模板`:'';
-    note(`已导入 ${sources.length} 个模板${skipped}${errors.length?`，${errors.length} 项失败。 ${issue}`:''}`,Boolean(errors.length));
+  const pendingFiles=importTab==='files'?uploadFiles:[];
+  if(!pendingFiles.length&&!ids.length)return;
+  importingDrafts.add(targetDraft);
+  paintImportButton();
+  const active=()=>mode===targetMode&&targetDraft===draft();
+  try{
+    const files=await readImportFiles(pendingFiles,ids);
+    const {sources,errors,duplicates=[]}=await api('import',{files,ids});
+    if(targetDraft!==drafts[targetMode])return;
+    targetDraft.sourceIds=new Set(sources.map(source=>source.id));
+    targetDraft.importReceipt={success:sources.length,duplicates:duplicates.length,errors};
+    targetDraft.plans={};targetDraft.locks={};
+    delete targetDraft.excludedSourceIds;
+    delete targetDraft.reviewOrigin;
+    delete targetDraft.pendingSubmission;
+    if(active()){
+      idInput='';uploadFiles=[];importIssue='';
+    }else{
+      Object.assign(importDrafts[targetMode]||={},{idInput:'',uploadFiles:[],importIssue:''});
+      delete configViews[targetMode];
+    }
+    // A user returning before the state update is ready still sees a single pending import.
+    const refreshed=await sync();
+    if(targetDraft!==drafts[targetMode])return;
+    if(!refreshed){
+      const imported=new Set(sources.map(source=>source.id));
+      data.sources=[...sources,...data.sources.filter(source=>!imported.has(source.id))];
+    }
+    if(active()&&view==='import'){
+      resetConfigPreview(sources[0].id);
+      returnContext=null;clearPreflight();navigate('config',targetMode);
+      const skipped=duplicates.length?`，已合并 ${duplicates.length} 份重复模板`:'';
+      const warning=refreshed?'':' 本地状态刷新失败，已按本次导入回执恢复清单。';
+      note(`已导入 ${sources.length} 个模板${skipped}${errors.length?`，${errors.length} 项失败，详见本次导入。`:''}${warning}`,Boolean(errors.length)||!refreshed);
+    }else if(!active()&&modePages[targetMode]?.hash==='#import/'+targetMode){
+      modePages[targetMode]={hash:'#config/'+targetMode,state:null};
+    }
+  }catch(err){
+    if(targetDraft===drafts[targetMode]){
+      if(active()&&view==='import'){importIssue=err.message;render();}
+      else if(!active())(importDrafts[targetMode]||={}).importIssue=err.message;
+    }
+  }finally{
+    importingDrafts.delete(targetDraft);
+    if(active()&&view==='import')paintImportButton();
   }
 }
 
-function payload(){
+function payload(cropStrategy){
   if(!canGenerate())throw new Error('请选择来源，并检查目标候选数量。');
-  if(mode==='D')return {mode,sourceIds:cropSourceIds(),count:1,params:{}};
+  if(mode==='D')return {mode,sourceIds:cropSourceIds(),count:1,params:cropStrategy==='pure'?{cropStrategy}:{}};
   const d=draft(),body={mode,workers:d.workers==='auto'?'auto':Number(d.workers),count:Number(d.count),sourceIds:mode==='C'?[]:[...d.sourceIds],params:pack(d),overrides:{}};
   if(d.seed!=='')body.seed=String(d.seed);
   for(const id of body.sourceIds){
@@ -958,7 +1079,7 @@ async function choosePreviousCandidates(head){
 }
 function clearPreviousChoices(head){
   for(const candidate of reviewCandidates(head)){
-    picked.delete(candidate.id);compared.delete(candidate.id);exportChecked.delete(candidate.id);
+    picked.delete(candidate.id);compared.delete(candidate.id);exportChecked.delete(candidate.id);autoCropIds.delete(candidate.id);
   }
 }
 const submissionId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
@@ -1003,18 +1124,19 @@ async function recreateJob(job){
     if(view==='progress'&&currentJob===job)render();
   }
 }
-async function generate(checkOnly=false,resume=false){
+async function generate(checkOnly=false,resume=false,cropStrategy){
   if(submittingDrafts.has(draft()))return;
   if(!checkOnly&&generatingRoute===routeRevision)return;
   const request=++preflightSequence,originRoute=routeRevision,originHash=location.hash,originDraft=draft();
   const onOrigin=()=>request===preflightSequence&&view==='config'&&routeRevision===originRoute&&location.hash===originHash&&draft()===originDraft;
+  const effectiveStrategy=resume?originDraft.pendingSubmission?.body.params?.cropStrategy:cropStrategy;
   if(!checkOnly)generatingRoute=originRoute;
   let submitted=false;
   async function sendSubmission(pending,retry=false){
     submitted=true;submittingDrafts.add(originDraft);updateSummary();
     const result=await submitOrRecover('jobs',pending,retry,()=>{
       if(!onOrigin())return false;
-      try{return JSON.stringify(payload())===JSON.stringify(pending.body);}catch{return false;}
+      try{return JSON.stringify(payload(effectiveStrategy))===JSON.stringify(pending.body);}catch{return false;}
     });
     if(result){
       if(pending.head&&pending.choice==='new')clearPreviousChoices(pending.head);
@@ -1031,11 +1153,11 @@ async function generate(checkOnly=false,resume=false){
   }
   try{
     const pending=originDraft.pendingSubmission;
-    if(!checkOnly&&pending&&(resume||JSON.stringify(payload())===JSON.stringify(pending.body))){
+    if(!checkOnly&&pending&&(resume||JSON.stringify(payload(effectiveStrategy))===JSON.stringify(pending.body))){
       await sendSubmission(pending,true);return;
     }
     if(mode==='D'){
-      originDraft.pendingSubmission={id:submissionId(),body:payload()};
+      originDraft.pendingSubmission={id:submissionId(),body:payload(effectiveStrategy)};
       await sendSubmission(originDraft.pendingSubmission);return;
     }
     while(onOrigin()){
@@ -1099,7 +1221,7 @@ function planFrom(values,count){
 }
 function applyPresetDraft(body){
   const previous=draft(),next={...planFrom(body.params,body.count),sourceIds:new Set(previous.sourceIds),
-    reviewOrigin:previous.reviewOrigin,plans:{},locks:{},workers:body.workers??'auto',seed:body.seed??''};
+    reviewOrigin:previous.reviewOrigin,importReceipt:previous.importReceipt,plans:{},locks:{},workers:body.workers??'auto',seed:body.seed??''};
   for(const [id,value] of Object.entries(body.overrides||{})){
     if(!next.sourceIds.has(id))continue;
     next.plans[id]=planFrom(value.params||body.params,value.count||body.count);
@@ -1153,6 +1275,8 @@ function restore(job,sourceId=''){
   switchMode(job.mode);returnContext=context;
   const ids=job.sources||[],count=(job.progress||[]).find(r=>!job.overrides?.[r.source])?.target||job.progress?.[0]?.target||12;
   const d={...planFrom(job.params||{},count),sourceIds:new Set(ids.filter(Boolean)),plans:{},locks:{},workers:job.workers??'auto',seed:job.seedText??job.seed??''};
+  const previous=drafts[job.mode];
+  if(previous?.reviewOrigin===job.id)d.importReceipt=previous.importReceipt;
   for(const [id,value] of Object.entries(job.overrides||{})){d.plans[id]=planFrom(value.params||job.params,value.count||count);d.locks[id]=[...(value.params?.lockedIndices||[])];}
   const reviewHead=view==='export'?deliveryScope?.jobId:view==='review'?filters.job:null;
   d.reviewOrigin=reviewHead&&reviewBatchIds(reviewHead).has(job.id)?reviewHead:job.id;
@@ -1195,11 +1319,14 @@ function openHost(label="棋盘详情") {
   closeBoard();const token=boardToken;const host=$('#board-host');host.innerHTML='<p class="hint">正在读取棋盘…</p>';
   $('#board-dialog').setAttribute('aria-label',label);$('#board-dialog').showModal();return {host,token};
 }
-async function openEditor(id,detailView=false,startEditing=false) {
+async function openEditor(id,detailView=false,startEditing=false,fromSource=false) {
   const c=items().find(row=>row.id===id);if(!c)return;
+  if(waitingForCrop([id]))throw new Error('此结果正在批量处理，请等待刷新。');
+  if(fromSource)await requireCurrentService();
   const {host,token}=openHost();let parentId=id;
   try {
-    const [board,source]=await Promise.all([loadBoard(id),c.sourceId?loadBoard(c.sourceId):null]);
+    const [candidate,source]=await Promise.all([fromSource?null:loadBoard(id),c.sourceId?loadBoard(c.sourceId):null]);
+    const board=fromSource?source:candidate;
     if(token!==boardToken)return;
     function neighbors(activeId){
       let list=view==='export'?deliveryRows():filtered();
@@ -1210,20 +1337,24 @@ async function openEditor(id,detailView=false,startEditing=false) {
       const go=item=>item?()=>openEditor(item.id,detailView,startEditing).catch(err=>note(err.message,true)):null;
       return {prev:go(group[index-1]),next:go(group[index+1])};
     }
-    boardDispose=mountBoard(host,{board,source,draftId:id,mode:c.mode,detailView,startEditing,preferredSymmetry:paramsFor(jobById(c.jobId),c.sourceId).symmetry,lockedIndices:paramsFor(jobById(c.jobId),c.sourceId).lockedIndices||[],neighbors,candidateName:editorResultName(c),sourceName:srcName(c.sourceId),metrics:c.metrics,sourceMetrics:sourceById(c.sourceId)?.metrics,onExport:()=>toggleExport(parentId),exportSelected:canExport(c)&&(view==='export'?exportChecked:picked).has(parentId),onClose:closeBoard,onSave:async edited=>{
-      const saved=await api('edit',{id:parentId,board:edited});
-      replaceCandidateSelection(parentId,saved);
+    boardDispose=mountBoard(host,{board,source,draftId:id,mode:c.mode,detailView,startEditing,fromSource,preferredSymmetry:paramsFor(jobById(c.jobId),c.sourceId).symmetry,lockedIndices:paramsFor(jobById(c.jobId),c.sourceId).lockedIndices||[],neighbors,candidateName:fromSource?'':editorResultName(c),sourceName:srcName(c.sourceId),metrics:fromSource?null:c.metrics,sourceMetrics:sourceById(c.sourceId)?.metrics,onExport:()=>toggleExport(parentId),exportSelected:canExport(c)&&(view==='export'?exportChecked:picked).has(parentId),onClose:closeBoard,onSave:async (edited,sourceSave)=>{
+      const priorPlan=deliveryRows().find(row=>row.id===parentId)?.metrics.cropPlan;
+      const scope=view==='export'&&c.mode!=='D'?deliveryScope:undefined;
+      const saved=await api('edit',{id:parentId,board:edited,sourceSave,scope});
+      // A crop revision is reconciled by slot from state, which includes canCenter and both plans.
+      if(c.mode!=='D')replaceCandidateSelection(parentId,{...saved,mode:c.mode});
       if(view!=='export'&&canExport(saved))picked.add(saved.id);
       parentId=saved.id;
       invalidateExport();
-      await sync();
+      const refreshed=await sync();
       if(view==='export')saveExportEntry();
       if(view==='review'&&saved.reused){
         const match=items().find(item=>item.id===saved.id);
         if(match){
           if(!filtered().some(item=>item.id===saved.id)){
-            for(const key of Object.keys(filters))filters[key]='';
             navigate('review',match.jobId);
+            for(const key of Object.keys(filters))if(key!=='job')filters[key]='';
+            render();
           }
           reviewGroup=groupKey(match);
           const index=groupInfo().rows.findIndex(item=>item.id===saved.id);
@@ -1236,8 +1367,17 @@ async function openEditor(id,detailView=false,startEditing=false) {
         if(cropDeliveryId)await refreshExport();else scheduleExportPreview(0);
       }
       if(cropDeliveryId)saved.name=editorResultName(saved);
-      note((saved.reused?'已复用已有版本 · ':'已保存新版本 · ')+(saved.name||saved.id));
-      return {...saved,lockedIndices:paramsFor(jobById(saved.jobId),saved.sourceId).lockedIndices||[],
+      const outcome=sourceSave==='copy'?'已另存新模板':sourceSave==='replace'?'已替换当前候选':saved.reused?'已复用已有版本':'已保存新版本';
+      const currentMetrics=deliveryRows().find(row=>row.id===saved.id)?.metrics??saved.metrics;
+      const currentPlan=currentMetrics?.cropPlan;
+      let selectionNotice='';
+      if(!refreshed)selectionNotice='已保存，列表刷新失败，正在等待服务恢复。请在恢复后核对导出清单。';
+      else if(priorPlan&&!priorPlan.manual&&currentPlan?.manual)
+        selectionNotice='本组推荐已失效，自动勾选已取消，手动勾选保留。请核对导出清单。';
+      else if(priorPlan&&currentPlan&&!currentPlan.manual&&priorPlan.recommended!==currentPlan.recommended)
+        selectionNotice='本组推荐已更新，手动勾选保留。请核对导出清单。';
+      note(selectionNotice||outcome+' · '+(saved.name||saved.id));
+      return {...saved,metrics:currentMetrics,selectionNotice,lockedIndices:paramsFor(jobById(saved.jobId),saved.sourceId).lockedIndices||[],
         exportSelected:canExport(saved)&&(view==='export'?exportChecked:picked).has(saved.id)};
     }});
   } catch(err){if(token===boardToken){closeBoard();throw err;}}
@@ -1318,21 +1458,93 @@ function toggleExport(id,includeCenter=false){
   if(!c||!(includeCenter?canSelect(c):canExport(c)))return false;
   const selection=view==='export'?exportChecked:picked;
   const checked=!selection.has(id);
-  if(view==='export')setExportCheck(id,checked);else if(checked)picked.add(id);else picked.delete(id);
+  if(view==='export'){setExportCheck(id,checked);if(checked)reconcileExportChecks(id);}else if(checked)picked.add(id);else picked.delete(id);
   invalidateExport();
   if(view==='review')updateReview();
   if(view==='export'){saveExportEntry();render();scheduleExportPreview(0);}
   return selection.has(id);
 }
-function setExportCheck(id,checked){
-  if(checked)exportChecked.add(id);else exportChecked.delete(id);
-  if(cropDeliveryId){
-    if(checked)picked.add(id);else picked.delete(id);
-  }
+function setExportCheck(id,checked,automatic=false){
+  if(checked&&automatic)autoCropIds.add(id);else autoCropIds.delete(id);
+  if(checked){exportChecked.add(id);if(cropDeliveryId)picked.add(id);}
+  else{exportChecked.delete(id);if(cropDeliveryId)picked.delete(id);}
 }
-function invalidateExport({refreshNamesOnly=false}={}){
+function distinctDeliveryRows(rows){
+  const groups=new Map();
+  for(const row of rows){
+    const group=row.batchDeliveryGroup||row.id;
+    const selected=groups.get(group);
+    if(!selected||!canExport(selected)&&canExport(row))groups.set(group,row);
+  }
+  return [...groups.values()];
+}
+function refreshAutomaticPlans(job){
+  if(!job||!autoCropIds.size)return false;
+  const rows=job.candidates.map(c=>({...c,mode:'D'}));
+  const affected=new Set(),previous=new Set(),active=job.id===cropDeliveryId;
+  const checks=active?exportChecked:picked;
+  for(const row of rows){
+    const plan=row.metrics.cropPlan;
+    if(!plan||!autoCropIds.has(row.id)||!checks.has(row.id))continue;
+    if(plan.manual||!plan.recommended){
+      affected.add(row.sourceId);
+      previous.add(row.id);
+    }
+  }
+  if(!affected.size)return false;
+  // Include checked rows as reservations, but never fill an unrelated source.
+  const reserved=new Set(rows.filter(c=>checks.has(c.id)&&!previous.has(c.id)).map(c=>c.id));
+  const options=rows.filter(c=>reserved.has(c.id)||affected.has(c.sourceId)&&c.metrics.cropPlan&&canSelect(c));
+  const next=recommendedDeliveryRows(options,reserved);
+  if(next.length===previous.size&&next.every(c=>previous.has(c.id)))return false;
+  for(const id of previous){
+    autoCropIds.delete(id);picked.delete(id);
+    if(active)exportChecked.delete(id);
+  }
+  for(const row of next){
+    picked.add(row.id);autoCropIds.add(row.id);
+    if(active)exportChecked.add(row.id);
+  }
+  return true;
+}
+function recommendedDeliveryRows(rows,checks=exportChecked){
+  // A checked draft also represents an explicit choice for its source.
+  const selected=rows.filter(row=>checks.has(row.id));
+  const sources=new Set(selected.filter(row=>row.metrics.cropPlan).map(row=>row.sourceId));
+  const taken=new Set(selected.map(row=>row.batchDeliveryGroup||row.id));
+  const plans=new Map(), singles=[];
+  for(const row of rows){
+    if(taken.has(row.batchDeliveryGroup||row.id)||row.metrics?.cropPlan?.manual||
+       row.metrics.cropPlan&&sources.has(row.sourceId))continue;
+    if(!row.metrics?.cropPlan){singles.push(row);continue;}
+    if(!plans.has(row.sourceId))plans.set(row.sourceId,[]);
+    plans.get(row.sourceId).push(row);
+  }
+  const reserved=distinctDeliveryRows(singles.filter(canExport));
+  const occupied=new Set(reserved.map(row=>row.batchDeliveryGroup||row.id));
+  const chosen=[...reserved,...singles.filter(row=>!canExport(row))];
+  const preferred=row=>2*Number(canExport(row))+Number(Boolean(row.metrics.cropPlan.recommended));
+  for(const options of plans.values()){
+    options.sort((a,b)=>preferred(b)-preferred(a));
+    const row=options.find(option=>!occupied.has(option.batchDeliveryGroup||option.id));
+    if(!row)continue;
+    occupied.add(row.batchDeliveryGroup||row.id);
+    chosen.push(row);
+  }
+  return distinctDeliveryRows(chosen);
+}
+function reconcileExportChecks(preferred){
+  if(!cropDeliveryId)return false;
+  const selected=deliveryRows().filter(row=>exportChecked.has(row.id));
+  const first=selected.find(row=>row.id===preferred);
+  const kept=new Set(distinctDeliveryRows(first?[first,...selected.filter(row=>row!==first)]:selected).map(row=>row.id));
+  let changed=false;
+  for(const row of selected)if(!kept.has(row.id)){setExportCheck(row.id,false);changed=true;}
+  return changed;
+}
+function invalidateExport({refreshNamesOnly=false,syncTargets=true}={}){
   exportRevision++;clearTimeout(exportTimer);exportPlan=null;exported=null;exportError='';
-  repositorySync.invalidate(refreshNamesOnly);
+  if(syncTargets)repositorySync.invalidate(refreshNamesOnly);
 }
 function deliveryRows(){
   if(!deliveryScope)return [];
@@ -1340,16 +1552,19 @@ function deliveryRows(){
   const job=jobById(cropDeliveryId);
   return (job?.candidates||[]).map(c=>({...c,jobId:job.id,mode:'D'}));
 }
-const checkedExportIds=()=>deliveryRows().filter(c=>exportChecked.has(c.id)&&canExport(c)).map(c=>c.id);
+const checkedExportIds=()=>distinctDeliveryRows(deliveryRows().filter(c=>exportChecked.has(c.id)&&canExport(c))).map(c=>c.id);
 const filenameId=path=>path?.split('/').pop().replace(/_m\.bytes$/,'');
 function editorResultName(candidate){
   if(!cropDeliveryId||!exportPlan)return candidate.name;
   return filenameId(exportPlan.files[checkedExportIds().indexOf(candidate.id)])||candidate.name;
 }
-function exportQuery(){
-  const query={ids:checkedExportIds(),output:exportOutput||data.settings.output,scope:deliveryScope};
+function deliveryQuery(){
+  const query={ids:checkedExportIds(),scope:deliveryScope};
   if(!useDefaultExportRule)query.namingRule=exportRule;
   return query;
+}
+function exportQuery(){
+  return {...deliveryQuery(),output:exportOutput||data.settings.output};
 }
 function scheduleExportPreview(delay=250){
   clearTimeout(exportTimer);
@@ -1359,7 +1574,7 @@ async function refreshExport(){
   clearTimeout(exportTimer);
   const ids=checkedExportIds();
   if(view!=='export'||!ids.length)return;
-  if(waitingForCenter(ids)){paintExportPreview();return;}
+  if(waitingForCrop(ids)){paintExportPreview();return;}
   const revision=++exportRevision;
   try{
     const plan=await api('export-preview',exportQuery());
@@ -1407,37 +1622,46 @@ function exportPreview(){
 }
 function exportPage(){
   const list=deliveryRows(),crop=Boolean(cropDeliveryId);
+  const job=crop&&jobById(cropDeliveryId);
   const defaults=new Set(list.map(c=>data.settings.namingRules?.[c.mode]||''));
   const visibleRule=useDefaultExportRule?(defaults.size===1?[...defaults][0]:''):exportRule;
   const title=crop?'处理结果与导出':'验证导出';
-  const subtitle=crop?'核对处理结果，可直接精修模板，勾选后批量居中或导出。':deliveryScope?`${modes[deliveryScope.mode].name} · 核对牌量、阵型与最终模板 ID。`:'核对牌量、阵型与最终模板 ID。';
+  const subtitle=crop?`${job?.params?.cropStrategy==='pure'?'纯削批次 · ':''}核对、精修处理结果，勾选后可批量居中、修复全遮盖或导出。`:deliveryScope?`${modes[deliveryScope.mode].name} · 核对牌量、阵型与最终模板 ID。`:'核对牌量、阵型与最终模板 ID。';
   const back=crop?'<button class="secondary" data-action="back-progress">返回任务</button>':'<button class="secondary" data-action="back-review">返回候选</button>';
-  const job=crop&&jobById(cropDeliveryId);
   return rail('export')+heading(title,subtitle,back)+
-    `<section class="panel${crop?' crop-review':''}"><div class="split-line panel-title"><h3>${crop?'模板处理结果':'生成与验收明细'} <small id="export-selection-count"></small></h3>${crop?`<div class="actions">${compareButton()}${centerControls(job)}</div>`:''}</div>
-    ${crop?`<div data-center-host="${esc(job.id)}">${centerProgress(job.id)}</div>`:''}
+    `<section class="panel${crop?' crop-review':''}"><div class="split-line panel-title"><h3>${crop?'模板处理结果':'生成与验收明细'} <small id="export-selection-count"></small></h3>${crop?`<div class="actions"><button class="secondary" data-action="recommend-crop">选择推荐方案</button><button class="secondary" data-action="clear-crop">清空选择</button>${compareButton()}${cropControls(job)}</div>`:''}</div>
+    ${crop?`<div data-crop-host="${esc(job.id)}">${cropProgress(job.id)}</div>`:''}
     ${list.length?outcomeTable(list,crop):empty(crop?'本批次暂无处理结果':'本次导出清单为空',crop?'可返回任务查看处理进度。':'返回候选列表，将需要的版本加入本次导出。','download')}</section>
     ${!list.length?'':`<section class="panel"><div class="panel-title"><h3>导出模板</h3></div><div class="fields"><label class="field">命名规则<input id="export-rule" value="${esc(visibleRule)}" placeholder="${useDefaultExportRule?'使用各模式默认命名':'留空保留候选名'}"><small>${namingHint}</small></label><div class="field">导出目录<div class="path-control"><input id="export-dir" aria-label="本次导出目录" value="${esc(exportOutput)}" placeholder="输入本次导出的绝对路径"><button class="secondary" data-action="export-directory">选择目录</button></div><small>仅用于本次下载和导出。</small></div></div>
     <details class="advanced" open><summary>文件名预览</summary><div id="export-files" class="export-list" role="status"></div></details>
-    <div class="end-actions"><button class="secondary" data-action="refresh-export">更新预览</button><button class="secondary" data-action="zip">下载所选 ZIP</button><button class="primary" data-action="confirm-export">导出所选${crop?'模板':'候选'}</button></div>
+    <div class="end-actions"><button class="secondary" data-action="refresh-export">更新预览</button><button class="secondary" data-action="zip" ${crop?'aria-describedby="export-eligibility-hint"':''}>下载所选 ZIP</button><button class="primary" data-action="confirm-export" ${crop?'aria-describedby="export-eligibility-hint"':''}>导出所选${crop?'模板':'候选'}</button></div>
+    ${crop?'<p class="hint action-hint" id="export-eligibility-hint">只导出已勾选且标有「可导出」的新模板。</p>':''}
     ${exported?`<p class="inline-result">已导出 ${exported.files.length} 个模板至 ${esc(exported.output)}</p>`:''}</section>${repositorySync.panel()}`}`;
 }
 function paintExportPreview(){
   const output=$('#export-files');
   if(!output)return;
   const ids=checkedExportIds(),all=$('#export-check-all');
-  const eligible=deliveryRows().filter(canSelect),selected=eligible.filter(c=>exportChecked.has(c.id));
-  all.disabled=!eligible.length;all.checked=eligible.length>0&&selected.length===eligible.length;all.indeterminate=selected.length>0&&selected.length<eligible.length;
+  const eligible=deliveryRows().filter(canSelect),selected=distinctDeliveryRows(eligible.filter(c=>exportChecked.has(c.id)));
+  if(all){
+    all.disabled=!eligible.length;
+    all.checked=eligible.length>0&&selected.length===eligible.length;
+    all.indeterminate=selected.length>0&&!all.checked;
+  }else{
+    $('[data-action="clear-crop"]').disabled=!selected.length;
+    $('[data-action="recommend-crop"]').disabled=!recommendedDeliveryRows(eligible).length;
+  }
+  for(const input of $$('[data-export-check]'))input.checked=exportChecked.has(input.dataset.exportCheck);
   $('#export-selection-count').textContent=cropDeliveryId?
     `已选 ${selected.length} 个 · 可居中 ${selected.filter(c=>c.canCenter).length} 个 · 可导出 ${ids.length} 个`:
     `已选 ${ids.length} / ${eligible.length} 个候选`;
-  if(cropDeliveryId)paintCenterProgress(cropDeliveryId);
+  if(cropDeliveryId)paintCropProgress(cropDeliveryId);
   repositorySync.paint();
   const files=exportPlan?.files||[];
-  const centering=waitingForCenter(ids);
-  output.innerHTML=!ids.length?(selected.length?'所选模板暂无可导出的结果，请查看各行提示。':'请勾选需要导出的候选。'):centering?'所选结果正在居中，完成后会更新预览。':exportError?`<p class="error-text">${esc(exportError)}</p>`:files.length?files.map(f=>`<div class="break">${esc(f)}</div>`).join(''):'正在更新预览…';
+  const updating=waitingForCrop(ids);
+  output.innerHTML=!ids.length?(selected.length?'所选模板暂无可导出的结果，请查看各行提示。':'请勾选需要导出的候选。'):updating?'所选结果正在批量处理，完成后会更新预览。':exportError?`<p class="error-text">${esc(exportError)}</p>`:files.length?files.map(f=>`<div class="break">${esc(f)}</div>`).join(''):'正在更新预览…';
   const included=new Set(ids);
-  for(const btn of $$('.view-export [data-action="zip"],.view-export [data-download],.view-export [data-action="confirm-export"]'))btn.disabled=centering||!ids.length||!exportPlan||Boolean(btn.dataset.download&&!included.has(btn.dataset.download));
+  for(const btn of $$('.view-export [data-action="zip"],.view-export [data-download],.view-export [data-action="confirm-export"]'))btn.disabled=updating||!ids.length||!exportPlan||Boolean(btn.dataset.download&&!included.has(btn.dataset.download));
   const lookup=new Map(ids.map((id,i)=>[id,files[i]]));
   for(const el of $$('[data-export-name]')){
     const filename=lookup.get(el.dataset.exportName);
@@ -1449,29 +1673,29 @@ function saveExportEntry(entering=false){
   if(!entering&&history.state?.exportDraft?.entryKey!==exportEntryKey)return;
   history.replaceState({...history.state,exportDraft:{...currentExportDraft(),entryKey:exportEntryKey}},'');
   if(!entering)rememberModePage();
-  try{sessionStorage.removeItem(exportEntryKey);}catch{}
+  try{sessionStorage.removeItem(exportEntryKey);}catch(error){warnSession('清理导出暂存失败',error);}
 }
-function exportInputChanged(typing=false){
+function exportInputChanged(typing=false,syncTargets=true){
   if(typing){
     // Keep an unfinished edit if Back is pressed before the idle write or blur.
     // Only the two text fields are staged. Candidate lists live on the history entry.
     try{
       sessionStorage.setItem(exportEntryKey,JSON.stringify({rule:exportRule,output:exportOutput,useDefaultRule:useDefaultExportRule}));
       clearTimeout(exportInputTimer);exportInputTimer=setTimeout(saveExportEntry,500);
-    }catch{saveExportEntry();}
+    }catch(error){warnSession('暂存导出设置失败',error);saveExportEntry();}
   }else saveExportEntry();
-  invalidateExport();
+  invalidateExport({syncTargets});
   $('.inline-result')?.remove();
   paintExportPreview();scheduleExportPreview();
 }
 function confirmedExport(){
-  if(waitingForCenter(checkedExportIds()))throw new Error('所选结果正在居中，请等待结果刷新。');
+  if(waitingForCrop(checkedExportIds()))throw new Error('所选结果正在批量处理，请等待结果刷新。');
   if(!exportPlan||!checkedExportIds().length)throw new Error('请先核对更新后的文件名预览。');
   return {...exportQuery(),previewToken:exportPlan.previewToken};
 }
 async function downloadFile(endpoint,id){
   await requireCurrentService();
-  if(id&&waitingForCenter([id]))throw new Error('此结果正在居中，请等待结果刷新。');
+  if(id&&waitingForCrop([id]))throw new Error('此结果正在批量处理，请等待结果刷新。');
   let query;
   const itemId=endpoint==='download'?id:null;
   if(view==='export'){
@@ -1536,10 +1760,20 @@ function planRows(p){
 }
 async function action(button) {
   const ds=button.dataset;
-  if(ds.centerJob){await centerBatch(ds.centerJob);return;}
-  if(ds.centerRefresh){
-    const op=centerOperations.get(ds.centerRefresh);
-    if(op?.refreshError&&!op.busy)await finishCenter(ds.centerRefresh,op);
+  if(ds.action==='recommend-crop'||ds.action==='clear-crop'){
+    const rows=deliveryRows();
+    if(ds.action==='clear-crop'){
+      for(const row of rows)setExportCheck(row.id,false);
+    }else{
+      for(const row of recommendedDeliveryRows(rows.filter(canSelect)))setExportCheck(row.id,true,true);
+    }
+    exportInputChanged();
+    return;
+  }
+  if(ds.centerJob||ds.repairJob){await updateCropBatch(ds.centerJob||ds.repairJob,ds.centerJob?'center':'repair');return;}
+  if(ds.cropRefresh){
+    const op=cropOperations.get(ds.cropRefresh);
+    if(op?.refreshError&&!op.busy)await finishCrop(ds.cropRefresh,op);
     return;
   }
   if(ds.action==='return-candidates'){returnToCandidates();return;}
@@ -1549,10 +1783,6 @@ async function action(button) {
     if(saved?.hash===location.hash)return;
     const fallback=(ds.mode==='C'||drafts[ds.mode]?.sourceIds.size?'config/':'import/')+ds.mode;
     const [target,key]=(saved?saved.hash.slice(1):fallback).split('/');
-    if(target==='review'||target==='export'){
-      for(const field of Object.keys(filters))filters[field]='';
-      reviewGroup='';currentPage=1;
-    }
     navigate(target,decodeURIComponent(key),Boolean(saved?.state?.inspectCompleted),saved?.state);
     return;
   }
@@ -1578,7 +1808,7 @@ async function action(button) {
     await sync(true);
     return;
   }
-  if(ds.jobResults){Object.keys(filters).forEach(k=>filters[k]='');filters.job=ds.jobResults;currentJob=ds.jobResults;currentPage=1;reviewGroup='';navigate('review',ds.jobResults);return;}
+  if(ds.jobResults){navigate('review',ds.jobResults);return;}
   if(ds.sourceShift){sourceLayer=Math.max(0,Math.min(+$('#source-z').max,sourceLayer+Number(ds.sourceShift)));paintSource();return;}
   if(ds.removeTarget!=null){activePlan().layerTargets.splice(Number(ds.removeTarget),1);clearPreflight();render();return;}
   if(ds.exportPick){toggleExport(ds.exportPick);return;}
@@ -1588,7 +1818,7 @@ async function action(button) {
   if(ds.download){await downloadFile('download',ds.download);return;}
   if(ds.pickDir){const input=button.closest('.path-control').querySelector('input');const r=await api('pick-directory',{kind:ds.pickDir,current:input.value});if(r.path)input.value=r.path;return;}
   if(ds.preview){await comparisons([ds.preview],true,button.closest('[data-board-mode]')?.dataset.boardMode||mode);return;}
-  if(ds.edit){await openEditor(ds.edit,ds.detail==='1',ds.editNow!=null);return;}
+  if(ds.edit){await openEditor(ds.edit,ds.detail==='1',ds.editNow!=null||ds.editSource!=null,ds.editSource!=null);return;}
   if(ds.page){currentPage+=Number(ds.page);updateReview();return;}
   if(ds.step){
     if(ds.step==='export')await exportPreview();
@@ -1635,7 +1865,7 @@ async function action(button) {
     }
     case 'export-directory':{
       const field=$('#export-dir'),out=await api('pick-directory',{kind:'output',current:exportOutput});
-      if(out.path&&field?.isConnected){exportOutput=out.path;field.value=out.path;exportInputChanged();}break;
+      if(out.path&&field?.isConnected){exportOutput=out.path;field.value=out.path;exportInputChanged(false,false);}break;
     }
     case 'confirm-export':{
       const revision=exportRevision,result=await api('export',confirmedExport());
@@ -1645,11 +1875,11 @@ async function action(button) {
     case 'open-output':await api('open-output',{output:button.dataset.output});break;
     case 'zip':await downloadFile('export-zip');break;
     case 'close-board':closeBoard();break;
-    case 'clear-picks':picked.clear();updateReview();break;
     case 'compare':await comparisons(comparisonIds());break;
     case 'export-preview':await exportPreview();break;
     case 'import':await importSources();break;
     case 'generate':await generate();break;
+    case 'pure-crop':await generate(false,false,'pure');break;
   }
 }
 document.addEventListener('click',async e=>{
@@ -1663,7 +1893,7 @@ document.addEventListener('click',async e=>{
   }
   const button=e.target.closest('button');
   if(!button || !Object.keys(button.dataset).length || button.disabled)return;
-  const request=button.dataset.control||button.dataset.pickDir||button.dataset.download||['generate','preflight','reset','import','export-preview','confirm-export','open-output','zip','refresh-export','export-directory','pick-history'].includes(button.dataset.action);
+  const request=button.dataset.control||button.dataset.pickDir||button.dataset.download||['generate','pure-crop','preflight','reset','export-preview','confirm-export','open-output','zip','refresh-export','export-directory','pick-history'].includes(button.dataset.action);
   if(request)button.disabled=true;
   try{await action(button);}catch(err){
     if($('#board-dialog').open)dialogError(err);else note(err.message,true);
@@ -1674,22 +1904,22 @@ document.addEventListener('click',async e=>{
 document.addEventListener('input',e=>{
   const el=e.target,ds=el.dataset;
   if(el.id==='history-paths'){historyDraft=el.value;return;}
-  if(el.id==='export-dir'){exportOutput=el.value.trim();exportInputChanged(true);return;}
+  if(el.id==='export-dir'){exportOutput=el.value.trim();exportInputChanged(true,false);return;}
   if(el.id==='export-rule'){exportRule=el.value.trim();useDefaultExportRule=false;el.placeholder='留空保留候选名';exportInputChanged(true);return;}
-  if(el.id==='source-ids'){idInput=el.value;$('#import-button').disabled=!idInput.trim();$('#ids-count').textContent='已输入 '+(idInput.trim()?idInput.trim().split(/[\s,，;；]+/).length:0)+' 项';return;}
+  if(el.id==='source-ids'){idInput=el.value;paintImportButton();$('#ids-count').textContent='已输入 '+(idInput.trim()?idInput.trim().split(/[\s,，;；]+/).length:0)+' 项';return;}
   if(el.id==='source-z'){sourceLayer=+el.value;paintSource();return;}
   if(ds.targetKey){activePlan().layerTargets[+ds.targetRow][ds.targetKey]=el.value;clearPreflight();return;}
   if(ds.groupTiles){for(const i of ds.groupTiles.split(','))activePlan().groupTiles[Number(i)]=el.value;clearPreflight();return;}
   if(ds.ruleVal){getRule(ds.ruleVal)[ds.side]=el.value;clearPreflight();updateSummary();return;}
   if(ds.option){(ds.option==='seed'?draft():activePlan())[ds.option]=el.value;clearPreflight();updateSummary();return;}
   if(ds.filter){
-    filters[ds.filter]=el.value;
     if(ds.filter==='job'){
+      rememberReviewPage();
       currentJob=el.value;
-      filters.source='';reviewGroup='';currentPage=1;
       history.replaceState(null,'',el.value?'#review/'+encodeURIComponent(el.value):'#review');
       route();return;
     }
+    filters[ds.filter]=el.value;
     currentPage=1;updateReview();return;
   }
 });
@@ -1700,15 +1930,12 @@ document.addEventListener('change',e=>{
   if(el.id==='export-dir'||el.id==='export-rule'){saveExportEntry();return;}
   if(ds.presetChoice){presetPanel.choose(el);return;}
   if(el.id==='export-check-all'){
-    exportChecked.clear();
-    for(const input of $$('[data-export-check]')){
-      input.checked=el.checked&&!input.disabled;
-      setExportCheck(input.dataset.exportCheck,input.checked);
-    }
+    for(const row of deliveryRows())setExportCheck(row.id,el.checked&&canSelect(row));
     exportInputChanged();
   }
   else if(ds.exportCheck){
     setExportCheck(ds.exportCheck,el.checked);
+    if(el.checked)reconcileExportChecks(ds.exportCheck);
     exportInputChanged();
   }
   else if(el.id==='lock-towers'){activePlan().lockTowers=el.checked;clearPreflight();}
@@ -1749,8 +1976,6 @@ document.addEventListener('change',e=>{
     else excluded.add(ds.processSource);
     d.excludedSourceIds=[...excluded];clearPreflight();updateSummary();rememberSession();
   }
-  else if(ds.pick){if(el.checked)picked.add(ds.pick);else picked.delete(ds.pick);updateReview();}
-  else if(el.id==='pick-page'){filtered().slice((currentPage-1)*pageSize,currentPage*pageSize).forEach(c=>{if(el.checked)picked.add(c.id);else picked.delete(c.id);});updateReview();}
 });
 document.addEventListener('dragover',e=>{const zone=e.target.closest('#drop-zone');if(zone){e.preventDefault();zone.classList.add('dragging');}});
 document.addEventListener('dragleave',e=>{e.target.closest('#drop-zone')?.classList.remove('dragging');});
@@ -1783,22 +2008,23 @@ document.addEventListener('submit',async e=>{
   catch(err){note(err.message,true);}finally{if(button.isConnected)button.disabled=false;}
 });
 $('#board-dialog').addEventListener('cancel',e=>{
+  if(e.defaultPrevented)return;
   e.preventDefault();
-  const back=$('#board-host .be-top button');if(back)back.click();else closeBoard();
+  const back=$('#board-host .be-close');if(back)back.click();else closeBoard();
 });
 $('#board-dialog').addEventListener('close',()=>{if(!$('#board-dialog').open&&view==='review')updateReview();});
 document.addEventListener('toggle',e=>{if(e.target.isConnected&&e.target.matches('[data-advanced]')) draft().expanded=e.target.open;},true);
 document.addEventListener('toggle',e=>{
   if(e.target.isConnected&&e.target.id==='sync-panel')repositorySync.setExpanded(e.target.open);
-  if(e.target.isConnected&&e.target.matches('[data-center-progress]')){
-    const op=centerOperations.get(e.target.dataset.centerProgress);if(op)op.expanded=e.target.open;
+  if(e.target.isConnected&&e.target.matches('[data-crop-progress]')){
+    const op=cropOperations.get(e.target.dataset.cropProgress);if(op)op.expanded=e.target.open;
   }
 },true);
 function currentExportDraft(){
-  return {scope:deliveryScope,checked:[...exportChecked],rule:exportRule,output:exportOutput,useDefaultRule:useDefaultExportRule,syncTargets:repositorySync.selection()};
+  return {scope:deliveryScope,checked:[...exportChecked],automatic:[...exportChecked].filter(id=>autoCropIds.has(id)),rule:exportRule,output:exportOutput,useDefaultRule:useDefaultExportRule,syncTargets:repositorySync.selection()};
 }
 function clearSubmissionFallback(){
-  try{writeSubmissionFallback({});}catch{}
+  try{writeSubmissionFallback({});}catch(error){warnSession('清理任务回执失败',error);}
 }
 function submissionFallback(){
   return window.navigation?.currentEntry?.getState()?.batchRecovery??history.state??{};
@@ -1820,19 +2046,20 @@ function saveSubmissionFallback(){
   }else if(view==='progress'&&pendingRecreates.has(currentJob)){
     record={pendingSubmission:pendingRecreates.get(currentJob)};
   }else return false;
-  try{writeSubmissionFallback(record);return true;}catch{return false;}
+  try{writeSubmissionFallback(record);return true;}catch(error){warnSession('暂存任务回执失败',error);return false;}
 }
 function rememberSession(){
   captureConfigScroll();
+  rememberReviewPage();
   rememberModePage();
   if(view==='config')Object.assign(configViews[mode]??={}, {shownSource,scope,sourceLayer,sourceOnly,returnContext});
   const plans=Object.fromEntries(Object.entries(drafts).map(([k,d])=>[k,{...d,sourceIds:[...d.sourceIds]}]));
   const exportDraft=view==='export'?currentExportDraft():view==='config'?returnContext?.exportDraft:null;
   try{
-    sessionStorage.setItem('batch-ui-v2',JSON.stringify({version:11,plans,modePages,configViews,mode,currentJob,picked:[...picked],compared:[...compared],filters,reviewGroup,exportDraft,pendingRecreates:[...pendingRecreates],returnContext:view==='config'?returnContext:null}));
+    sessionStorage.setItem('batch-ui-v2',JSON.stringify({version:11,plans,modePages,configViews,reviewPages,mode,currentJob,picked:[...picked],autoCropIds:[...autoCropIds],compared:[...compared],filters,reviewGroup,exportDraft,pendingRecreates:[...pendingRecreates],returnContext:view==='config'?returnContext:null}));
     const fallback=submissionFallback();
     if(fallback.pendingSubmission||fallback.submissionDraft)clearSubmissionFallback();
-  }catch{return saveSubmissionFallback();}
+  }catch(error){warnSession('暂存页面状态失败',error);return saveSubmissionFallback();}
   return true;
 }
 let initialExportChecks=null;
@@ -1860,14 +2087,16 @@ try{
     }
     for(const [key,entry] of Object.entries(memo.entryPages||{}))modePages[key]={hash:'#'+entry+'/'+key,state:null};
     Object.assign(modePages,memo.modePages||{});Object.assign(configViews,memo.configViews||{});
+    Object.assign(reviewPages,memo.reviewPages||{});
     if(Object.hasOwn(modes,memo.mode))mode=memo.mode;
     const savedConfig=configViews[mode]||{};
     ({shownSource='',scope='',sourceLayer=-1,sourceOnly=false}=savedConfig);
     if(!returnContext&&['review','export'].includes(savedConfig.returnContext?.view))returnContext=savedConfig.returnContext;
-    currentJob=memo.currentJob||'';Object.assign(filters,memo.filters||{});reviewGroup=memo.reviewGroup||'';for(const id of memo.picked||[])picked.add(id);for(const id of memo.compared||[])compared.add(id);}
-}catch{}
+    currentJob=memo.currentJob||'';Object.assign(filters,memo.filters||{});reviewGroup=memo.reviewGroup||'';for(const id of memo.picked||[])picked.add(id);for(const id of memo.autoCropIds||[])autoCropIds.add(id);for(const id of memo.compared||[])compared.add(id);}
+}catch(error){warnSession('恢复页面状态失败',error);}
 window.addEventListener('pagehide',rememberSession);
 window.addEventListener('popstate',()=>{
+  rememberReviewPage();
   if(view==='config'&&returnContext&&location.href===returnContext.url){
     history.pushState(null,'','#config/'+mode);returnToCandidates();
   }else route();

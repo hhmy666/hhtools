@@ -262,8 +262,8 @@ def best_pack(normal_layouts,towers,canvas,frame,width_limit,down_limit,incumben
     return None
 
 
-def side_line(layouts, towers, canvas, frame, width_limit, down_limit, optimum, checkpoint=None):
-    """Keep an exterior row of towers together, allowing up to one extra triple to be cut."""
+def side_line(layouts, towers, canvas, frame, width_limit, down_limit, optimum, checkpoint=None, *, extra):
+    """Keep an exterior row of towers together within the allowed extra cuts."""
     if len(towers) < 2:
         return None
     original_axis = next((a for a in (0, 1) if len({g.source[1-a] for g in towers}) == 1), None)
@@ -278,8 +278,7 @@ def side_line(layouts, towers, canvas, frame, width_limit, down_limit, optimum, 
     separation = 2*ordered[0].source[cross_axis]-min(source_edge)-max(source_edge)
     source_side = (separation > 0) - (separation < 0)
     tower_count = sum(g.count for g in ordered)
-    source_count = tower_count + sum(g.count for g in layouts[0][1])
-    minimum = max(1, optimum-3)
+    minimum = max(1, optimum-extra)
     windows = _windows(layouts, ordered, canvas, frame, width_limit, minimum-1, checkpoint)
     best = result = None
     for normal_count, _, angle, x, y, normals in windows:
@@ -320,11 +319,10 @@ def side_line(layouts, towers, canvas, frame, width_limit, down_limit, optimum, 
                 alignment = side[cross] * side_sign
                 original_mid = sum(g.source[cross] for g in ordered)/len(ordered)
                 motion = sum(abs(p[0]-g.source[0])+abs(p[1]-g.source[1]) for g,p,_,_ in plan)
-                # All these rows are exterior, equally spaced and within the
-                # same loss budget. Keep an uncut board or full tower heights
-                # before fine-tuning the symmetry of the visible tips.
+                # All these rows are exterior and equally spaced. Prefer fewer
+                # cuts, then full tower heights and mirror the visible tips.
                 trimmed = any(n < g.count for g, _, _, n in plan)
-                score = (total < source_count, trimmed, mid_error>5, mirror_error>0, -total,
+                score = (-total, trimmed, mid_error>5, mirror_error>0,
                          mid_error, mirror_error,
                          -alignment, abs(angle), axis!=original_axis, abs(base-original_mid), motion)
                 if best is None or score < best:
@@ -394,7 +392,7 @@ def _fit_outer_line(ordered, line, cross, start, x, y, normals, bits, occupied, 
                 break
 
 
-def paired_flanks(layouts, towers, canvas, frame, width_limit, down_limit, optimum, checkpoint=None):
+def paired_flanks(layouts, towers, canvas, frame, width_limit, down_limit, optimum, checkpoint=None, *, extra):
     """Place full-height pairs across one horizontal axis, shorter towers on the left."""
     heights = sorted({g.count for g in towers})
     if len(heights) != 2 or not layouts[0][1]:
@@ -407,10 +405,10 @@ def paired_flanks(layouts, towers, canvas, frame, width_limit, down_limit, optim
     first_right = len(banks[0])//2
     total_tower = sum(g.count for g in towers)
     best = result = None
-    for count, _, angle, x, y, normals in _windows(layouts,towers,canvas,frame,width_limit,optimum-4,checkpoint):
+    for count, _, angle, x, y, normals in _windows(layouts,towers,canvas,frame,width_limit,optimum-extra-1,checkpoint):
         if not normals:
             continue
-        allowance = count+total_tower-max(optimum-3, -best[0] if best else 0)
+        allowance = count+total_tower-max(optimum-extra, -best[0] if best else 0)
         if allowance < 0:
             continue
         bits = [1 << ((g.anchor[1]-y)*(width_limit-1)+g.anchor[0]-x) for g in normals]
@@ -472,4 +470,71 @@ def paired_flanks(layouts, towers, canvas, frame, width_limit, down_limit, optim
         for rows in columns[0]:
             if all(rows in choices for choices in columns[1:]):
                 extend(0,rows,[],0)
+    return result
+
+
+def aligned_corners(normals, towers, canvas, frame, width_limit, down_limit, minimum, accept, checkpoint=None):
+    """Move a source's two exterior pairs inward and mirror them at full tower height."""
+    if not normals or len(towers)!=4:
+        return None
+    rows = sorted({g.source[1] for g in towers})
+    if len(rows)!=2:
+        return None
+    pairs = [sorted((g for g in towers if g.source[1]==y),key=lambda g:g.source[0]) for y in rows]
+    if any(len(pair)!=2 or pair[0].levels!=pair[1].levels for pair in pairs):
+        return None
+    if [g.source[0] for g in pairs[0]] != [g.source[0] for g in pairs[1]]:
+        return None
+    left,right = [g.source[0] for g in pairs[0]]
+    axis_sum = left+right
+    total_tower = sum(g.count for g in towers)
+    best = result = None
+    for count, _, _, x, y, inside in _windows([(0,normals)],towers,canvas,frame,width_limit,minimum-1,checkpoint):
+        allowance = count+total_tower-max(minimum,-best[0] if best else 0)
+        if allowance<0 or not inside:
+            continue
+        bits = [1 << ((g.anchor[1]-y)*(width_limit-1)+g.anchor[0]-x) for g in inside]
+        occupied = sum(bits)
+        locked = sum(bit for g,bit in zip(inside,bits) if g.required)
+        weights = [sum(bit for g,bit in zip(inside,bits) if g.count>layer)
+                   for layer in range(max(g.count for g in inside))]
+
+        def choices(g):
+            return _choices(g,x,y,occupied,locked,weights,frame,canvas,width_limit,down_limit,allowance,
+                            full_height=True,checkpoint=checkpoint)
+
+        pair_slots = []
+        for a,b in pairs:
+            mates = {(s.x,s.y,s.direction):s for s in choices(b)}
+            slots = []
+            for s in choices(a):
+                if not left<=x+s.x<axis_sum/2:
+                    continue
+                t = mates.get((axis_sum-2*x-s.x,s.y,(0,3,2,1)[s.direction]))
+                if t and _compatible(s,t,_x_extent(s),_x_extent(t),frame):
+                    slots.append((s,t))
+            pair_slots.append(slots)
+        for upper in pair_slots[0]:
+            if checkpoint:
+                checkpoint()
+            for lower in pair_slots[1]:
+                if upper[0].y+2>lower[0].y:
+                    continue
+                if any(not _compatible(a,b,_x_extent(a),_x_extent(b),frame) for a in upper for b in lower):
+                    continue
+                blocked = upper[0].blocked|upper[1].blocked|lower[0].blocked|lower[1].blocked
+                loss = sum((blocked & layer).bit_count() for layer in weights)
+                if loss>allowance:
+                    continue
+                placed = [(g,(x+s.x,y+s.y),s.direction,s.count)
+                          for pair,slots in zip(pairs,(upper,lower)) for g,s in zip(pair,slots)]
+                retained = count+total_tower-loss
+                motion = sum(abs(p[0]-g.source[0])+abs(p[1]-g.source[1]) for g,p,_,_ in placed)
+                key = (-retained,upper[0].x!=lower[0].x,motion,sum(d!=g.direction for g,p,d,_ in placed),
+                       abs(2*y+upper[0].y+lower[0].y-sum(rows)))
+                if best is not None and key>=best:
+                    continue
+                keep = [g for g,bit in zip(inside,bits) if not blocked&bit]
+                if keep and accept(keep,placed):
+                    best,result = key,(0,keep,placed)
     return result

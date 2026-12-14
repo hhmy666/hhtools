@@ -36,14 +36,14 @@ class RepositorySyncTests(unittest.TestCase):
         self.query = {'ids': self.ids, 'namingRule': 'sync{序号}', 'targets': ['template', 'tile']}
         preview = self.store.preview_export(self.query)
         self.names = [Path(p).name for p in preview['files']]
-        self.query['previewToken'] = preview['previewToken']
+        self.export_preview_token = preview['previewToken']
 
     def files(self, target):
         return {p.relative_to(self.repos[target]).as_posix(): p.read_bytes()
                 for p in self.repos[target].rglob('*') if p.is_file()}
 
     def download_bytes(self, candidate):
-        stream, filename, _ = self.store.download({**self.query, 'itemId': candidate})
+        stream, filename, _ = self.store.download({**self.query, 'itemId':candidate,'previewToken':self.export_preview_token})
         with stream:
             return filename, stream.read()
 
@@ -52,7 +52,7 @@ class RepositorySyncTests(unittest.TestCase):
         successor = self.store.create_job({'mode':'C','count':1,'retainedFrom':job})['id']
         selection = {'ids':self.ids,'targets':['template'],'scope':{'mode':'C','jobId':successor}}
         plan = self.store.preview_export(selection)
-        preview = self.store.preview_sync({**selection,'previewToken':plan['previewToken']})
+        preview = self.store.preview_sync(selection)
         self.assertEqual(len(preview['rows']),2)
         other = self.store.create_job({'mode':'C','count':1})['id']
         for scope in ({'mode':'C','jobId':other},{'mode':'B'},{'mode':'D'}):
@@ -61,6 +61,19 @@ class RepositorySyncTests(unittest.TestCase):
                     action({**selection,'scope':scope})
         with self.assertRaisesRegex(ValueError,'重新预览'):
             self.store.export({**selection,'scope':{'mode':'C'},'previewToken':plan['previewToken']})
+
+    def test_sync_preview_and_confirmation_ignore_local_output_directory(self):
+        query = {**self.query,'targets':['tile'],'output':str(self.repos['tile'])}
+        with self.assertRaisesRegex(ValueError,'需要独立'):
+            self.store.preview_export(query)
+        self.output.mkdir()
+        (self.output/self.names[0]).write_bytes(b'unrelated local output')
+        preview = self.store.preview_sync(query)
+        self.assertEqual([row['name'] for row in preview['rows']],self.names)
+        receipt = self.store.confirm_sync({**query,'token':preview['token'],'output':'ignored relative path'})
+        self.assertEqual(receipt['created'],2)
+        self.assertEqual(set(self.files('tile')),set(self.names))
+        self.assertEqual((self.output/self.names[0]).read_bytes(),b'unrelated local output')
 
     def test_preview_and_confirm_mixed_destinations_match_download_bytes(self):
         expected = dict(self.download_bytes(cid) for cid in self.ids)

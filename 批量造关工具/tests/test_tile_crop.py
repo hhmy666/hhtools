@@ -9,7 +9,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from board_codec import decode, encode, integer, message
 from engine import VECTORS, _hits, _rect, validate
-from tile_crop import _groups, _rigid_solution, center, dimensions, fit_errors, is_centered, max_width, optimize, projection_dimensions
+import pure_crop
+from tile_crop import _groups, _rigid_solution, center, dimensions, fit_errors, is_centered, max_width, optimize, projection_dimensions, tower_cut_budget
 
 
 def board(points=(), towers=(), canvas=(17, 19)):
@@ -136,6 +137,28 @@ def exhaustive_count(source, target=None):
 
 
 class TileCropTests(unittest.TestCase):
+    def test_pure_crop_clips_tower_faces_at_the_fixed_frame(self):
+        source = board([(2,5,0),(3,5,0),(13,5,0),(14,5,0),(8,16,0)],
+                       [(12,8,9,3),(2,9,5,3),(13,14,9,2),(13,10,2,3)])
+        clipped,report = pure_crop.clip(source)
+        self.assertEqual([(h['x'],h['y'],h['direction']) for h in clipped['towers']],[(12,8,3),(13,14,2)])
+        self.assertEqual([g.count for g in _groups(clipped) if g.direction is not None],[6,5])
+        self.assertEqual([(t['x'],t['y']) for t in clipped['tiles'][:2]],[(3,5),(13,5)])
+        self.assertEqual(report['clipRemoved'],len(source['tiles'])-13)
+        self.assertEqual(report['removedTowers'],2)
+        self.assertFalse(pure_crop.frame_errors(clipped))
+        self.assertEqual(projection_dimensions(clipped),(12,11.8))
+
+    def test_pure_alignment_moves_an_anchor_by_one_without_adding_structure_issues(self):
+        source = board([(4,5,0),(12,5,0),(5,11,0),(12,11,0)])
+        aligned,moves = pure_crop.align(source,None)
+        self.assertEqual(moves,1)
+        self.assertEqual([t['index'] for t in aligned['tiles']],[t['index'] for t in source['tiles']])
+        self.assertTrue(any(a!=b for a,b in zip(aligned['tiles'],source['tiles'])))
+        self.assertTrue(all(abs(a['x']-b['x'])+abs(a['y']-b['y'])<=1 for a,b in zip(aligned['tiles'],source['tiles'])))
+        self.assertFalse(pure_crop.frame_errors(aligned))
+        self.assertFalse(pure_crop.issues(aligned))
+
     def test_two_by_two_faces_use_all_layers_but_only_base_anchors(self):
         for d in range(4):
             with self.subTest(d=d):
@@ -493,6 +516,22 @@ class TileCropTests(unittest.TestCase):
         self.assertEqual(sum(g.count for g in retained)+sum(p[3] for p in placed), expected)
         self.assertIsNone(best_pack([(0, normals)], towers, canvas, frame, 4, 6, expected))
 
+    def test_xkd055_staggered_towers_keep_mirror_and_all_tiles(self):
+        # Source coordinates of xkd055, with the three repeated layer patterns.
+        bottom = [(4,2),(12,2),(6,4),(10,4),(8,6),(6,8),(10,8),(4,10),(12,10)]
+        odd = [(5,3),(11,3),(7,5),(9,5),(7,7),(9,7),(5,9),(11,9)]
+        even = bottom+[(8,4),(6,6),(10,6),(8,8)]
+        points = [(x,y,z) for z,layer in enumerate([bottom,odd,even,odd,even,odd,even]) for x,y in layer]
+        source = board(points,[(3,13,9,2),(7,12,9,2),(9,12,9,2),(13,13,9,2)])
+        cropped,report = optimize(source)
+        self.assertEqual([(h['x'],h['y'],h['direction']) for h in cropped['towers']],
+                         [(5,13,1),(7,12,2),(9,12,2),(11,13,3)])
+        self.assertEqual(cropped['tiles'][:len(points)],source['tiles'][:len(points)])
+        self.assertEqual(len(cropped['tiles']),108)
+        self.assertEqual(report['removed'],0)
+        self.assertEqual(fit_errors(cropped),[])
+        self.assert_preserves_overlaps(source,cropped)
+
     def test_mirrored_tower_banks_with_two_depths(self):
         from tower_packing import paired_flanks
 
@@ -503,7 +542,7 @@ class TileCropTests(unittest.TestCase):
         normals = [g for g in groups if g.direction is None]
         towers = [g for g in groups if g.direction is not None]
         def solve(towers):
-            return paired_flanks([(0,normals)], towers, canvas, canvas, 8, 16, len(src['tiles']))
+            return paired_flanks([(0,normals)], towers, canvas, canvas, 8, 16, len(src['tiles']),extra=tower_cut_budget(len(src['tiles'])))
         _, retained, plan = solve(towers)
         self.assertEqual(retained, normals)
         pairs = sorted((p[0],p[1],n,d) for _,p,d,n in plan)

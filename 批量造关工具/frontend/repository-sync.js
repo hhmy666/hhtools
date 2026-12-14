@@ -6,7 +6,7 @@ export const syncDestinations = [
 const previewLabels = {create:'将新增', same:'内容相同，跳过', conflict:'同名冲突'};
 const resultLabels = {created:'已新增', same:'相同已跳过', replaced:'已备份并替换', skipped:'冲突已跳过'};
 
-export function createRepositorySync({api, esc, settings, exportQuery, isCentering, note}){
+export function createRepositorySync({api, esc, settings, selectionQuery, isUpdating, note}){
   let selection=null, revision=0, plan=null, receipt=null, error='', busy='', replace=false, expanded=true;
   const targets=()=>syncDestinations.filter(t=>settings()[t.setting]&&
     (selection??settings().defaultSyncTargets??[]).includes(t.id)).map(t=>t.id);
@@ -22,7 +22,8 @@ export function createRepositorySync({api, esc, settings, exportQuery, isCenteri
       <div class="fields sync-targets">${syncDestinations.map(t=>`<label class="check"><input type="checkbox" data-sync-target="${t.id}" ${targets().includes(t.id)?'checked':''} ${!settings()[t.setting]?'disabled':''}>
         <span><strong>${t.label}</strong><small>${esc(settings()[t.setting]||'请在设置中选择目录')}</small></span></label>`).join('')}</div>
       <div id="sync-detail" aria-live="polite"></div>
-      <div class="end-actions"><button class="secondary" data-action="sync-preview">预览同步</button><button class="primary" data-action="sync-confirm" disabled>确认同步</button></div>
+      <div class="end-actions"><button class="secondary" data-action="sync-preview">预览同步</button><button class="primary" data-action="sync-confirm" aria-describedby="sync-preview-hint" disabled>确认同步</button></div>
+      <p class="hint action-hint" id="sync-preview-hint">请先预览同步，再确认同步。</p>
     </details>`;
   }
   function details(){
@@ -50,7 +51,7 @@ export function createRepositorySync({api, esc, settings, exportQuery, isCenteri
       detail.innerHTML=details();
       detail.renderedState=detailState;
     }
-    const canPreview=Boolean(!busy&&targets().length&&exportQuery().ids.length&&!isCentering());
+    const canPreview=Boolean(!busy&&targets().length&&selectionQuery().ids.length&&!isUpdating());
     host.querySelector('[data-action="sync-preview"]').disabled=!canPreview;
     host.querySelector('[data-action="sync-confirm"]').disabled=!canPreview||!plan;
   }
@@ -59,8 +60,8 @@ export function createRepositorySync({api, esc, settings, exportQuery, isCenteri
   }
   async function submit(action){
     const confirm=action==='sync-confirm';
-    const query=exportQuery(),selected=targets();
-    if(busy||!query.ids.length||!selected.length||isCentering()||(confirm&&!plan))return;
+    const query=selectionQuery(),selected=targets();
+    if(busy||!query.ids.length||!selected.length||isUpdating()||(confirm&&!plan))return;
     const body={...query,targets:selected};
     if(confirm)Object.assign(body,{token:plan.token,replace});
     invalidate();

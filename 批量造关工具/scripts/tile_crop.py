@@ -2,10 +2,11 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from itertools import product
 import math
 
 from engine import VECTORS, _hits, _rect
-from tower_packing import best_pack, paired_flanks, side_line
+from tower_packing import aligned_corners, best_pack, paired_flanks, side_line
 
 SCALE = 5  # A tower advances one fifth of an interval per additional tile.
 DOWN_TOWER_LIMIT = 16
@@ -639,10 +640,105 @@ def _tower_row_shift(original, canvas, width_limit, checkpoint=None):
     return None
 
 
-def _movable_tower_layout(original, canvas, width_limit, incumbent, rigid, checkpoint=None):
+def _mirror_staggered_towers(original, canvas, width_limit, checkpoint=None):
+    """Keep a mirrored exterior tower group on its original staggered rows."""
+    normals = [g for g in original if g.direction is None]
+    towers = {g.anchor:g for g in original if g.direction is not None}
+    if not normals or len(towers)<2 or any(g.count<2 for g in towers.values()):
+        return None
+
+    def fits(before, after):
+        if (_dimensions(after)[0]>width_limit
+                or any(v>cap for v,cap in zip(_projection_dimensions(after),FRAME_INTERVALS))
+                or any(_keep_count(g,0)!=g.count for g in after if g.direction is not None)):
+            return False
+        caps = _regional_canvas_caps(before,after,canvas)
+        return all(caps.get(g.source,g.count)==g.count for g in after) and not _conflicts(before,after,checkpoint)
+
+    for axis in (0,1):
+        cross = 1-axis
+        rows = {g.anchor[cross] for g in towers.values()}
+        edges = [g.anchor[cross] for g in normals]
+        edge_center = (min(edges)+max(edges))/2
+        if len(rows)<2 or not (min(rows)>edge_center or max(rows)<edge_center):
+            continue
+        inward = -1 if min(rows)>edge_center else 1
+        coordinates = [g.anchor[axis] for g in normals]
+        axis_sum = min(coordinates)+max(coordinates)
+        def point(anchor, along):
+            return (along,anchor[1]) if axis==0 else (anchor[0],along)
+        def mirror(anchor):
+            return point(anchor,axis_sum-anchor[axis])
+        reflected = (0,3,2,1) if axis==0 else (2,1,0,3)
+        plan = dict(towers)
+        pairs = []
+        for g in towers.values():
+            partner = towers.get(mirror(g.anchor))
+            if not partner or (g.levels,reflected[g.direction])!=(partner.levels,partner.direction):
+                break
+            if 2*g.anchor[axis]<axis_sum:
+                pairs.append((g,partner))
+        else:
+            if not pairs:
+                continue
+            pairs.sort(key=lambda pair:-pair[0].anchor[axis])
+            fixed = normals+[g for g in towers.values() if 2*g.anchor[axis]==axis_sum]
+            outward = 1 if axis==0 else 0
+            budget = 2048
+            row_places = {}
+
+            def place(i, before, placed, shifts, turn):
+                nonlocal budget
+                if i==len(pairs):
+                    return True
+                left,right = pairs[i]
+                row = left.anchor[cross]
+                row_already_placed = row in row_places
+                directions = (left.direction,) if not turn else dict.fromkeys(
+                    (left.direction,outward,reflected[outward],(left.direction+2)%4))
+                cross_options = (row_places[row],) if row in row_places else range(row,row+inward*(shifts+1),inward)
+                for direction in directions:
+                    for along,cross_pos in product(range(max(0,left.anchor[axis]),min(canvas[axis],(axis_sum+1)//2)),cross_options):
+                        if budget==0:
+                            return False
+                        budget -= 1
+                        if checkpoint:
+                            checkpoint()
+                        if not 0<=cross_pos<canvas[cross] or any(
+                            (row-prev)*(cross_pos-next_row)<=0 for prev,next_row in row_places.items() if prev!=row):
+                            continue
+                        if cross_pos!=row and any(g.anchor[cross]==row for g in fixed if g.direction is not None):
+                            continue
+                        anchor = (along,cross_pos) if axis==0 else (cross_pos,along)
+                        other = mirror(anchor)
+                        if not 0<=other[axis]<canvas[axis]:
+                            continue
+                        a = replace(left,anchor=anchor,direction=direction)
+                        b = replace(right,anchor=other,direction=reflected[direction])
+                        if any(g.required and g!=moved for g,moved in ((left,a),(right,b))):
+                            continue
+                        old,new = before+[left,right],placed+[a,b]
+                        if not fits(old,new):
+                            continue
+                        row_places[row] = cross_pos
+                        if place(i+1,old,new,shifts,turn):
+                            plan[left.source],plan[right.source] = a,b
+                            return True
+                        if not row_already_placed:
+                            del row_places[row]
+                return False
+
+            for shifts,turn in ((0,False),(1,False),(0,True),(2,False),(2,True)):
+                row_places.clear()
+                if place(0,fixed,fixed,shifts,turn):
+                    return [(plan.get(g.source,g),g.count) for g in original]
+    return None
+
+
+def _movable_tower_layout(original, canvas, width_limit, incumbent, rigid, checkpoint=None, *, extra):
     towers=[g for g in original if g.direction is not None]
     if not towers:
-        return None
+        return None,None
     normals=[g for g in original if g.direction is None]
     layouts=[(0,normals)]
     if normals:
@@ -663,18 +759,30 @@ def _movable_tower_layout(original, canvas, width_limit, incumbent, rigid, check
     for g in towers:
         limit = _keep_count(g, 0) if g.required else min(g.count, 1 + SCALE * (max(FRAME_INTERVALS) - 2))
         if limit < g.required:
-            return None
+            return None,None
         if limit >= 2:
             eligible.append(replace(g, count=limit))
     if not eligible:
-        return None
+        return None,None
     plan=best_pack(layouts,eligible,canvas,FRAME_INTERVALS,width_limit,DOWN_TOWER_LIMIT,incumbent,checkpoint)
     optimum = incumbent if plan is None else sum(g.count for g in plan[1]) + sum(n for _,_,_,n in plan[2])
     if not optimum:
-        return None
+        return None,None
     full_rigid_row = rigid and sum(n for g,n in rigid[4] if g.direction is not None)==sum(g.count for g in towers)
     if full_rigid_row and not plan:
-        return None
+        return None,None
+
+    def placement(layout, kind):
+        if not layout:
+            return None
+        angle,normals,placed=layout
+        kept=[(g,g.count) for g in normals]
+        kept.extend((replace(full[g.source],anchor=anchor,direction=direction),count) for g,anchor,direction,count in placed)
+        return kind,angle,0,False,kept,(0,0)
+
+    unrestricted = placement(plan,'individual')
+    if plan and _already_mirrored_row(towers,plan[2]):
+        return unrestricted,unrestricted
     # A quarter turn can put the non-tower region flush against the board.
     # One interval of clearance lets a neighbouring tower unfold at that edge.
     line_layouts = list(layouts)
@@ -688,22 +796,32 @@ def _movable_tower_layout(original, canvas, width_limit, incumbent, rigid, check
                     moved = [replace(g, anchor=(g.anchor[0]+(delta if axis==0 else 0),
                                                 g.anchor[1]+(delta if axis==1 else 0))) for g in groups]
                     line_layouts.append((angle, moved))
-    aligned = side_line(line_layouts,eligible,canvas,FRAME_INTERVALS,width_limit,DOWN_TOWER_LIMIT,optimum,checkpoint)
+    aligned = side_line(line_layouts,eligible,canvas,FRAME_INTERVALS,width_limit,DOWN_TOWER_LIMIT,optimum,checkpoint,extra=extra)
     scope = 'towerLine' if aligned else 'individual'
     if not aligned and len(eligible)==len(towers) and all(t.count==full[t.source].count for t in eligible):
-        aligned = paired_flanks(line_layouts,eligible,canvas,FRAME_INTERVALS,width_limit,DOWN_TOWER_LIMIT,optimum,checkpoint)
+        aligned = paired_flanks(line_layouts,eligible,canvas,FRAME_INTERVALS,width_limit,DOWN_TOWER_LIMIT,optimum,checkpoint,extra=extra)
         if aligned:
             scope = 'pairedFlanks'
     if aligned and full_rigid_row:
         retained = sum(g.count for g in aligned[1]) + sum(n for _,_,_,n in aligned[2])
         if retained < incumbent:
-            return None
-    plan = aligned or plan
-    if plan:
-        angle,normals,placed=plan
-        kept=[(g,g.count) for g in normals]
-        kept.extend((replace(full[g.source],anchor=anchor,direction=direction),count) for g,anchor,direction,count in placed)
-        return scope,angle,0,False,kept,(0,0)
+            aligned = None
+
+    return placement(aligned,scope) or unrestricted,unrestricted
+
+
+def _already_mirrored_row(towers, placed):
+    if len(placed)!=len(towers) or not any(len({g.source[a] for g in towers})==1 for a in (0,1)):
+        return False
+    for axis in (0,1):
+        if len({pos[1-axis] for _,pos,_,_ in placed})!=1:
+            continue
+        row = sorted((pos[axis],direction,count) for _,pos,direction,count in placed)
+        center = row[0][0]+row[-1][0]
+        mirror = (0,3,2,1) if axis==0 else (2,1,0,3)
+        if row==[(center-coordinate,mirror[direction],count) for coordinate,direction,count in reversed(row)]:
+            return True
+    return False
 
 
 def _rigid_solution(original, canvas, width_limit, total, checkpoint=None):
@@ -729,7 +847,7 @@ def _rigid_solution(original, canvas, width_limit, total, checkpoint=None):
     return best_count, winner
 
 
-def optimize(board, target_columns=None, *, checkpoint=None):
+def optimize(board, target_columns=None, *, checkpoint=None, alternatives=None):
     """Crop to the client frame, keeping exterior tower rows together where feasible."""
     width_limit = max_width(target_columns)
     canvas = board.get('width', 17), board.get('height', 19)
@@ -756,18 +874,49 @@ def optimize(board, target_columns=None, *, checkpoint=None):
             winner = 'none', 0, 0, False, [(g, g.count) for g in original], shift
             best_count = total
     if best_count < total:
-        shifted = _tower_row_shift(original,canvas,width_limit,checkpoint)
+        shifted = (_mirror_staggered_towers(original,canvas,width_limit,checkpoint)
+                   or _tower_row_shift(original,canvas,width_limit,checkpoint))
         if shifted:
             winner = 'individual',0,0,False,shifted,(0,0)
         else:
-            winner = _movable_tower_layout(original,canvas,width_limit,best_count,winner,checkpoint) or winner
-        if winner:
-            best_count = sum(count for g,count in winner[4])
+            extra = tower_cut_budget(total)
+            aligned,unrestricted = _movable_tower_layout(original,canvas,width_limit,best_count,winner,checkpoint,extra=extra)
+            if alternatives is not None and aligned and aligned!=unrestricted:
+                baseline = unrestricted or winner
+                if baseline:
+                    alternatives.append(_render_placement(board,original,baseline,target_columns))
+            winner = aligned or winner
     if winner is None:
         if any(g.required for g in original):
             raise ManualCropRequired('保留特殊牌或扩展字段的原始位置、方向后，无法满足宽高与向下塔限制')
         raise ManualCropRequired('没有能同时满足尺寸、向下塔和塔牌数量要求的自动裁减结果')
 
+    return _render_placement(board,original,winner,target_columns)
+
+
+def tower_cut_budget(tile_count):
+    return (tile_count+19)//20
+
+
+def aligned_corner_option(board, target_columns, minimum, accept, checkpoint=None):
+    original = _groups(board)
+    normals = [g for g in original if g.direction is None]
+    towers = [g for g in original if g.direction is not None and g.count>=2]
+    if len(normals)+len(towers)!=len(original):
+        return None
+
+    def render(plan):
+        angle,retained,placed = plan
+        kept = [(g,g.count) for g in retained]+[(replace(g,anchor=p,direction=d),n) for g,p,d,n in placed]
+        return _render_placement(board,original,('towerCorners',angle,0,False,kept,(0,0)),target_columns)
+
+    plan = aligned_corners(normals,towers,(board.get('width',17),board.get('height',19)),FRAME_INTERVALS,
+                           max_width(target_columns),DOWN_TOWER_LIMIT,minimum,
+                           lambda keep,placed:accept(*render((0,keep,placed))),checkpoint)
+    return render(plan) if plan else None
+
+
+def _render_placement(board, original, winner, target_columns):
     scope, na, ta, heads_fixed, kept, (dx, dy) = winner
     directions = {g.source: g.direction for g, count in kept if g.direction is not None}
     positions = {g.source: (g.anchor[0] + dx, g.anchor[1] + dy) for g, count in kept}
@@ -792,7 +941,7 @@ def optimize(board, target_columns=None, *, checkpoint=None):
         before=list(projection_dimensions(board)), after=list(projection_dimensions(cropped)),
         targetColumns=target_columns, rotation=na if scope == 'board' else 0, rotationScope=scope,
         normalRotation=na, towerRotation=ta, towerDirectionOnly=heads_fixed,
-        removed=total - best_count,
+        removed=len(board['tiles'])-len(cropped['tiles']),
         removedTowers=len(board['towers']) - len(cropped['towers']),
         shortenedTowers=len(trims), trimmedTowerTiles=sum(trims),
     )
@@ -801,7 +950,7 @@ def optimize(board, target_columns=None, *, checkpoint=None):
     if scope == 'pairedFlanks':
         depths = sorted(count for g,count in kept if g.direction is not None)
         report['towerBanks'] = [dict(depth=depth, count=depths.count(depth)) for depth in sorted(set(depths))]
-    if scope in ('individual', 'towerLine', 'pairedFlanks'):
+    if scope in ('individual', 'towerLine', 'pairedFlanks', 'towerCorners'):
         source_dirs = {g.source:g.direction for g in original}
         report['towerMoves'] = [dict(source=list(g.source),anchor=list(g.anchor),
                                      fromDirection=source_dirs[g.source],direction=g.direction)

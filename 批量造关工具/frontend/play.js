@@ -292,12 +292,14 @@ export function openPlay(board,name,onClose,mode){
     fullscreen.setAttribute('aria-pressed',String(expanded()));
   }
   async function leaveFullscreen(){
-    if(document.fullscreenElement===surface)await document.exitFullscreen();
+    if(document.fullscreenElement===surface){
+      try{await document.exitFullscreen();}catch(error){console.warn('退出试玩全屏失败',error);}
+    }
     fallback=false;syncFullscreen();
   }
   fullscreen.onclick=async()=>{
     if(expanded()){await leaveFullscreen();return;}
-    try{await surface.requestFullscreen();}catch{fallback=true;}
+    try{await surface.requestFullscreen();}catch(error){console.warn('浏览器全屏不可用，改用窗口内全屏',error);fallback=true;}
     syncFullscreen();
   };
   document.addEventListener('fullscreenchange',syncFullscreen);

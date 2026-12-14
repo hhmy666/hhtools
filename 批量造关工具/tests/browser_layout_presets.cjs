@@ -19,6 +19,9 @@ async function run(){
     const page=await browser.newPage({viewport:{width:1366,height:900}});
     page.setDefaultTimeout(15000);
     const errors=[];page.on('pageerror',err=>errors.push(String(err)));
+    const screenshot=async name=>{
+      if(process.env.PRESET_SCREENSHOTS)await page.screenshot({path:path.join(process.env.PRESET_SCREENSHOTS,name+'.png')});
+    };
     await page.goto(base+'#config/C');
     await page.locator('#connection.online').waitFor();
     const opt=k=>page.locator('[data-option="'+k+'"]');
@@ -31,15 +34,29 @@ async function run(){
     await opt('symmetry').selectOption('center');
     await page.locator('#preset-name').fill('下方双塔');
     await page.locator('[data-preset-action=save]').click();
-    const presetRow=name=>page.locator('.preset-row').filter({has:page.getByText(name,{exact:true})});
-    await presetRow('下方双塔').waitFor();
-    await presetRow('下方双塔').locator('[data-preset-action=rename]').click();
-    const renameBounds=await presetRow('下方双塔').locator('.actions').evaluate(actions=>
+    const presetChip=name=>page.locator('.preset-chip').filter({has:page.getByRole('button',{name,exact:true})});
+    const presetDialog=page.getByRole('dialog',{name:'自定义配置',exact:true});
+    async function openPreset(name){
+      await presetChip(name).getByRole('button',{name,exact:true}).click();
+      await presetDialog.getByRole('heading',{name,exact:true}).waitFor();
+      await presetDialog.getByRole('button',{name:'载入',exact:true}).waitFor();
+    }
+    const chipBounds=await presetChip('下方双塔').boundingBox();
+    const saveBounds=await page.getByRole('button',{name:'保存当前配置',exact:true}).boundingBox();
+    assert.ok(chipBounds.x>saveBounds.x+saveBounds.width&&Math.abs(chipBounds.y-saveBounds.y)<8);
+    await openPreset('下方双塔');
+    assert.ok((await presetDialog.boundingBox()).width<=510);
+    assert.equal(await presetDialog.getByText('候选数量',{exact:true}).locator('+ dd').innerText(),'1 个');
+    assert.equal(await presetDialog.getByText('非塔对称方式',{exact:true}).locator('+ dd').innerText(),'中心对称');
+    await presetDialog.getByRole('button',{name:'重命名',exact:true}).click();
+    const renameBounds=await presetDialog.locator('.preset-detail-controls').evaluate(actions=>
       Array.from(actions.children,el=>el.getBoundingClientRect().toJSON()));
     assert.ok(renameBounds[0].right<=renameBounds[1].left && renameBounds[1].right<=renameBounds[2].left);
     await page.locator('#preset-rename').fill('全塔在下');
     await page.locator('[data-preset-action=confirm-rename]').click();
-    await presetRow('全塔在下').waitFor();
+    await presetDialog.getByRole('heading',{name:'全塔在下',exact:true}).waitFor();
+    await presetDialog.getByRole('button',{name:'关闭',exact:true}).click();
+    await presetChip('全塔在下').waitFor();
     await page.locator('[data-region=auto]').click();
     await opt('symmetry').selectOption('x');
     for(const [k,v] of Object.entries({a:36,b:0,layers:6,towerCount:0,towerTiles:0}))await fixed(k,v);
@@ -49,22 +66,23 @@ async function run(){
     await page.locator('[data-group-tiles="1"]').fill('20');
     await page.locator('#preset-name').fill('横排中厚');
     await page.locator('[data-preset-action=save]').click();
-    await presetRow('横排中厚').waitFor();
+    await presetChip('横排中厚').waitFor();
     await page.locator('#preset-name').fill('待删除配置');
     await page.locator('[data-preset-action=save]').click();
-    const disposable=presetRow('待删除配置');
+    const disposable=presetChip('待删除配置');
     await disposable.getByRole('checkbox').check();
     await page.locator('[data-preset-action=check]').click();
     await page.locator('.preset-report').waitFor();
+    await openPreset('待删除配置');
     page.once('dialog',dialog=>dialog.dismiss());
-    await disposable.locator('[data-preset-action=delete]').click({timeout:2000});
+    await presetDialog.getByRole('button',{name:'删除',exact:true}).click();
     assert.equal(await disposable.count(),1);
     page.once('dialog',dialog=>dialog.accept());
-    await disposable.locator('[data-preset-action=delete]').click();
+    await presetDialog.getByRole('button',{name:'删除',exact:true}).click();
     await disposable.waitFor({state:'detached'});
     assert.equal(await page.locator('.preset-report').count(),0);
     await page.reload();
-    await presetRow('横排中厚').waitFor();
+    await presetChip('横排中厚').waitFor();
     assert.equal(await disposable.count(),0);
     await fixed('baseArea',8);
     await page.locator('[data-action=generate]').click();
@@ -124,7 +142,7 @@ async function run(){
     await outside.check();
     await page.locator('#preset-name').fill('四边外圈与中心塔');
     await page.locator('[data-preset-action=save]').click();
-    await presetRow('四边外圈与中心塔').waitFor();
+    await presetChip('四边外圈与中心塔').waitFor();
     for(const region of ['top','left','right','bottom'])await page.locator('[data-region='+region+']').click();
     assert.equal(await outside.count(),0);
     await page.locator('[data-region=top]').click();
@@ -138,11 +156,13 @@ async function run(){
     async function savePreset(name){
       await page.locator('#preset-name').fill(name);
       await page.locator('[data-preset-action=save]').click();
-      await presetRow(name).waitFor();
+      await presetChip(name).waitFor();
     }
     async function loadPreset(name){
-      await presetRow(name).locator('[data-preset-action=load]').click();
+      await openPreset(name);
+      await presetDialog.getByRole('button',{name:'载入',exact:true}).click();
       await page.getByText('已载入「'+name+'」。',{exact:true}).waitFor();
+      assert.equal(await presetDialog.count(),0);
     }
     const mixedCases=[['上方朝上',['top','center'],'0'],['上方朝下',['center','top'],'2']];
     for(const [name,order,direction] of mixedCases){
@@ -183,17 +203,30 @@ async function run(){
       assert.equal(await opt('centerTowerDirection').inputValue(),'1');
       assert.equal(await opt('towerDirection').inputValue(),direction);
     }
-    await presetRow('四边外圈与中心塔').locator('[data-preset-action=load]').click();
+    await loadPreset('四边外圈与中心塔');
     await page.waitForFunction(()=>document.querySelector('#tower-outside-normal')?.checked);
     assert.equal(await opt('centerTowerDirection').inputValue(),'0');
-    await presetRow('全塔在下').waitFor();
-    await presetRow('全塔在下').locator('[data-preset-action=load]').click();
+    const firstChip=await page.locator('.preset-chip').first().boundingBox();
+    const saveButton=await page.getByRole('button',{name:'保存当前配置',exact:true}).boundingBox();
+    assert.ok(firstChip.x>saveButton.x+saveButton.width&&Math.abs(firstChip.y-saveButton.y)<8);
+    await screenshot('presets-desktop');
+    await page.setViewportSize({width:390,height:844});
+    await openPreset('四边外圈与中心塔');
+    const mobileBounds=await presetDialog.boundingBox();
+    assert.ok(mobileBounds.x>=12&&mobileBounds.x+mobileBounds.width<=378);
+    await screenshot('preset-mobile');
+    await page.keyboard.press('Escape');
+    await presetDialog.waitFor({state:'hidden'});
+    await page.setViewportSize({width:1366,height:900});
+    await loadPreset('全塔在下');
     await page.waitForFunction(()=>document.querySelector('[data-region=bottom]')?.getAttribute('aria-pressed')==='true');
     const names=['全塔在下','横排中厚','四边外圈与中心塔',...mixedCases.map(([name])=>name)];
-    for(const name of names)await presetRow(name).locator('input[type=checkbox]').check();
+    for(const name of names)await presetChip(name).getByRole('checkbox').check();
     await page.locator('[data-preset-action=check]').click();
     await page.locator('[data-preset-action=submit]').click();
     await page.waitForURL('**/#jobs');
+    await page.getByRole('heading',{name:'任务队列',exact:true}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'创建任务',exact:true}).count(),0);
     const deadline=Date.now()+120000;
     let state;
     do{

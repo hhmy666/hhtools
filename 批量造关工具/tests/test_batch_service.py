@@ -1050,7 +1050,8 @@ class BatchServiceTests(unittest.TestCase):
         with self.store.db:
             self.store.db.execute('ALTER TABLE candidates RENAME TO fresh')
             self.store.db.execute(batch_store.CANDIDATE_SCHEMA.replace('geometry TEXT NOT NULL','geometry TEXT UNIQUE NOT NULL'))
-            self.store.db.execute('INSERT INTO candidates SELECT * FROM fresh')
+            columns = 'rowid,id,job,source,parent,name,board,geometry,metrics,seed'
+            self.store.db.execute(f'INSERT INTO candidates({columns}) SELECT {columns} FROM fresh')
             self.store.db.execute('DROP TABLE fresh')
         self.store.db.close()
         self.store = batch_store.Store(self.root)
@@ -1135,7 +1136,8 @@ class BatchServiceTests(unittest.TestCase):
         for tile in old_board['tiles']:
             tile['protected'] = False
         with db:
-            db.execute('''INSERT INTO candidates SELECT 'old-id',job,source,id,'duplicateName',
+            db.execute('''INSERT INTO candidates(id,job,source,parent,name,board,geometry,metrics,seed)
+                SELECT 'old-id',job,source,id,'duplicateName',
                 ?,geometry,metrics,seed FROM candidates WHERE id=?''',(json.dumps(old_board),original['id']))
         folder = self.root/'new-out'
         request = {'ids':[original['id'],'old-id'],'output':str(folder),'namingRule':'different{序号}'}

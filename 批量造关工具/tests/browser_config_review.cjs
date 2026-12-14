@@ -31,16 +31,26 @@ async function run(){
         if(hold){heldRequests.delete(endpoint);hold.received(body);await hold.wait;}
       }
       const jobs=[job],submissions=[],sources=[source];
+      let failImportRefresh=false;
       await page.route('http://batch.test/**',async route=>{
         const url=new URL(route.request().url()),resource=url.pathname;
+        if(resource==='/api/state'&&failImportRefresh){
+          failImportRefresh=false;
+          return route.fulfill({status:503,json:{error:'刷新失败'}});
+        }
         if(resource==='/api/state')return route.fulfill({json:{
-          apiVersion:30,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
+          apiVersion:35,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
         }});
         if(resource==='/api/import'){
           const {files,ids}=route.request().postDataJSON();
-          const added=[...ids,...files.map(file=>file.name.replace('_m.bytes',''))].map(name=>({id:'s_'+name,name,metrics}));
+          await waitIfHeld('import',{files,ids});
+          if(files.length===87)failImportRefresh=true;
+          const added=[...ids.filter(name=>!['missingID','sameBoard'].includes(name)),
+            ...files.map(file=>file.name.replace('_m.bytes',''))].map(name=>({id:'s_'+name,name,metrics}));
           for(const row of added)if(!sources.some(previous=>previous.id===row.id))sources.push(row);
-          return route.fulfill({json:{sources:added,errors:[]}});
+          const errors=ids.includes('missingID')?[{name:'missingID',error:'仓库未找到该模板。'}]:[];
+          const duplicates=ids.includes('sameBoard')?[{name:'sameBoard',kept:'backgroundOK'}]:[];
+          return route.fulfill({json:{sources:added,errors,duplicates}});
         }
         if(resource==='/api/jobs'||resource==='/api/control'){
           const body=route.request().postDataJSON(),i=jobs.length,id='round'+i;
@@ -344,11 +354,48 @@ async function run(){
       {
         await page.locator('[data-mode=A]').click();
         await page.locator('#source-ids').fill('earlier');
+        const importing=delayNext('import');
         await page.locator('#import-button').click();
+        assert.deepEqual((await importing.started).ids,['earlier']);
+        await page.locator('[data-mode=D]').click();
+        await page.locator('[data-mode=A]').click();
+        assert.ok(await page.locator('#import-button').isDisabled());
+        importing.release();
         await page.waitForURL('**/#config/A');
+        await page.locator('#feedback').getByText('已导入 1 个模板',{exact:true}).waitFor();
         await page.locator('[data-action=back-entry]').click();
         assert.equal(await page.locator('.previous-sources').count(),0);
+        await page.locator('#source-ids').fill('backgroundOK missingID sameBoard');
+        const background=delayNext('import');
+        await page.locator('#import-button').click();
+        await background.started;
+        await page.locator('[data-mode=D]').click();
+        const refreshed=page.waitForResponse(async r=>r.url().includes('/api/state')&&
+          (await r.json()).sources?.some(source=>source.name==='backgroundOK'));
+        background.release();
+        await refreshed;
+        assert.match(new URL(page.url()).hash,/D$/);
+        await page.locator('[data-mode=A]').click();
+        await page.waitForURL('**/#config/A');
+        const summary=page.getByRole('region',{name:'本次导入'});
+        await summary.getByText('成功 1 份 · 合并重复 1 份 · 失败 1 份',{exact:true}).waitFor();
+        await summary.locator('summary').click();
+        await summary.getByText('missingID',{exact:true}).waitFor();
+        await summary.getByText(/仓库未找到该模板/).waitFor();
+        await page.reload();
+        await summary.getByText('成功 1 份 · 合并重复 1 份 · 失败 1 份',{exact:true}).waitFor();
+        await summary.locator('summary').click();
+        await summary.getByText('missingID',{exact:true}).waitFor();
+        await page.locator('[data-action=back-entry]').click();
         await page.locator('[data-import-tab=files]').click();
+        await page.locator('#source-files').evaluate(input=>{
+          const transfer=new DataTransfer(),blob=new Blob([new Uint8Array(1024*1024)]);
+          for(let i=0;i<24;i++)transfer.items.add(new File([blob],i+'_m.bytes'));
+          input.files=transfer.files;
+          input.dispatchEvent(new Event('change',{bubbles:true}));
+        });
+        await page.locator('#import-button').click();
+        await page.getByText(/请求超过 32 MiB/).waitFor();
         const names=Array.from({length:87},(_,index)=>'upload'+(index+1));
         await page.locator('#source-files').setInputFiles(names.map(name=>({
           name:name+'_m.bytes',mimeType:'application/octet-stream',buffer:Buffer.from('test')
@@ -357,6 +404,9 @@ async function run(){
         await page.waitForURL('**/#config/A');
         const list=page.locator('.config-source-list');
         assert.equal(await list.locator('tbody tr').count(),87);
+        await page.locator('#feedback').filter({hasText:'已按本次导入回执恢复清单'}).waitFor();
+        await summary.getByText('成功 87 份 · 合并重复 0 份 · 失败 0 份',{exact:true}).waitFor();
+        assert.equal(await summary.locator('summary').count(),0);
         assert.equal(await list.locator('tbody tr').filter({hasText:'earlier'}).count(),0);
         assert.ok(await list.evaluate(el=>el.clientHeight>=245));
         const row=list.locator('[data-source-row=s_upload45]');
@@ -395,7 +445,9 @@ async function run(){
         const foreignJobs=['C','D'].map(mode=>({...job,id:'isolated'+mode,mode,retainedFrom:null,
           candidates:[{id:'choice'+mode,name:'isolated'+mode,sourceId:mode==='D'?'src':null,metrics},
             ...(mode==='D'?[{id:'duplicateD',name:'duplicateD',sourceId:'src',metrics:{...metrics,deliveredDuplicate:'previousDelivery'}}]:[])]}));
-        jobs.unshift(...foreignJobs);
+        const positions={...job,id:'positionC',mode:'C',retainedFrom:null,candidates:Array.from({length:8},(_,i)=>
+          ({id:'position'+i,name:'position'+i,sourceId:i<4?'src':'s_earlier',metrics}))};
+        jobs.unshift(...foreignJobs,positions);
         await page.reload();
         await page.locator('[data-mode=A][aria-current=page]').waitFor();
         assert.equal(await row.evaluate(el=>el.classList.contains('chosen-row')),true);
@@ -404,7 +456,7 @@ async function run(){
         await page.getByRole('button',{name:/已有相同成品/}).hover();
         await page.getByRole('tooltip').getByText(/previousDelivery/).waitFor();
         assert.equal(await page.locator('[data-download=duplicateD]').isDisabled(),true);
-        await page.locator('#export-check-all').check();
+        await page.getByRole('button',{name:'选择推荐方案'}).click();
         await page.locator('#export-files').getByText(/choiceD_m.bytes/).waitFor();
         assert.deepEqual(exportIds,['choiceD']);
         await page.goto('http://batch.test/#review/isolatedC');
@@ -425,6 +477,27 @@ async function run(){
         await page.waitForURL('**/#export/isolatedC');
         await page.getByRole('button',{name:'返回候选',exact:true}).click();
         await page.waitForURL('**/#review/isolatedC');
+        await page.locator('[data-filter=job]').selectOption('positionC');
+        await page.locator('[data-filter=name]').fill('position');
+        await page.locator('[data-review-filters] summary').click();
+        await page.locator('[data-filter=minCount]').fill('10');
+        await page.locator('[data-group="positionC/s_earlier"]').click();
+        await page.locator('[data-page="1"]').click();
+        const scroll=await page.evaluate(()=>{window.scrollTo(0,320);return window.scrollY;});
+        if(viewport.width<700)assert.ok(scroll>0);
+        await page.locator('[data-mode=D]').evaluate(el=>el.click());
+        await page.locator('[data-mode=C]').evaluate(el=>el.click());
+        await page.waitForURL('**/#review/positionC');
+        assert.equal(await page.locator('[data-filter=name]').inputValue(),'position');
+        assert.equal(await page.locator('[data-filter=minCount]').inputValue(),'10');
+        assert.match(await page.locator('.group-tabs .selected').innerText(),/earlier/);
+        assert.match(await page.locator('.pager').innerText(),/2 \/ 2/);
+        assert.equal(await page.evaluate(()=>window.scrollY),scroll);
+        await page.locator('[data-filter=job]').selectOption('isolatedC');
+        assert.equal(await page.locator('[data-filter=name]').inputValue(),'');
+        await page.locator('[data-filter=job]').selectOption('positionC');
+        assert.equal(await page.locator('[data-filter=name]').inputValue(),'position');
+        assert.match(await page.locator('.pager').innerText(),/2 \/ 2/);
       }
       assert.deepEqual(errors,[]);
       console.log(viewport.width+'px · 参数恢复、候选保留与跨轮导出、重建、建批回执防重和本地预检提示清除通过');

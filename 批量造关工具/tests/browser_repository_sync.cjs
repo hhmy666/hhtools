@@ -71,6 +71,7 @@ async function run() {
     const target = key => panel.locator('[data-sync-target="' + key + '"]');
     const preview = panel.locator('[data-action=sync-preview]');
     const confirm = panel.locator('[data-action=sync-confirm]');
+    await panel.getByText('请先预览同步，再确认同步。',{exact:true}).waitFor();
     const selected = page.locator('[data-export-check="' + candidates[1].id + '"]');
     await panel.waitFor();
     const syncHeading = panel.locator('summary');
@@ -154,7 +155,12 @@ async function run() {
     await page.locator('.crop-results [data-export-check]').check();
     assert.ok(await target('tile').isChecked());
     assert.equal(await target('template').isChecked(), false);
+    await page.locator('#export-dir').fill(tile);
+    await page.locator('#export-files').getByText(/需要独立/).waitFor();
+    assert.ok(await page.locator('[data-action=confirm-export]').isDisabled());
     await clickRequest(preview, 'sync-preview');
+    await page.locator('#export-dir').fill(path.join(tile,'another-local-folder'));
+    assert.ok(await confirm.isEnabled());
     const cropReceipt = await clickRequest(confirm, 'sync-confirm');
     assert.equal(cropReceipt.created, 1);
     await page.waitForResponse(r => r.url().startsWith(base + 'api/state?since='));

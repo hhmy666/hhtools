@@ -16,7 +16,7 @@ export function createMagicBrush({canvas,pointOf,hits,transform,commit,paint,sta
   }
   function off(){clear();mode='off';}
   function apply(operation){
-    if(!indices.size)return;
+    if(!indices.size&&operation?.towerDirection===undefined)return;
     try{commit(transform(indices,operation));}
     catch(e){error(e.message);}
   }

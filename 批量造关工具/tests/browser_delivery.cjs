@@ -100,9 +100,10 @@ async function run(){
     await page.locator('#export-check-all').check();
     assert.equal(await check(old.id).isChecked(),true);
     assert.equal(await check(other.id).isChecked(),true);
-    await page.locator('.table-action[data-edit="'+old.id+'"]').click();
+    const editRow=id=>page.locator('.outcomes tbody tr').filter({has:check(id)});
+    await editRow(old.id).getByRole('button',{name:'去编辑',exact:true}).click();
     const modal=page.locator('#board-dialog');
-    await modal.getByRole('button',{name:'去编辑',exact:true}).click();
+    await modal.getByRole('button',{name:'退出编辑',exact:true}).waitFor();
     const board=await get('board?id='+old.id);
     const canvas=modal.locator('.be-card canvas').last();
     const box=await canvas.boundingBox(),unit=Math.min(box.width/18,box.height/20);
@@ -213,7 +214,6 @@ async function run(){
     // Recolor three unlocked ordinary A tiles after registering the parent as
     // a historical file with exactly the same geometry.
     await page.locator('.table-action[data-edit="'+edited.id+'"]').click();
-    await modal.getByRole('button',{name:'去编辑',exact:true}).click();
     await modal.getByRole('button',{name:/^B 笔刷/}).click();
     const level=modal.getByLabel('显示层');
     await level.focus();await page.keyboard.press('Home');
@@ -268,6 +268,12 @@ pathlib.Path(sys.argv[2]).write_bytes(archived)
     const lockedJob=await post('jobs',{mode:'B',params:{lockedIndices:[lock]},sourceIds:[src.id],count:1,seed:53});
     await page.goto(base+'#progress/'+lockedJob.id);await page.waitForURL('**/#review/'+lockedJob.id);
     const [lockedCandidate]=(await get('state')).jobs.find(j=>j.id===lockedJob.id).candidates;
+    await page.locator('[data-export-pick="'+lockedCandidate.id+'"]').click();
+    await page.locator('[data-action=export-preview]').click();
+    await editRow(lockedCandidate.id).getByRole('button',{name:'去编辑',exact:true}).click();
+    await modal.getByRole('button',{name:'退出编辑',exact:true}).waitFor();
+    await modal.getByRole('button',{name:'返回候选列表'}).click();
+    await page.getByRole('button',{name:'返回候选',exact:true}).click();
     const before=await get('board?id='+lockedCandidate.id);
     const toConvert=[before.tiles.find(t=>t.index===lock),...before.tiles.filter(t=>t.index!==lock&&isOrdinaryA(t,before)).slice(0,2)];
     assert.equal(toConvert.length,3);

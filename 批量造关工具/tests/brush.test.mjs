@@ -60,6 +60,20 @@ test('新同层交叠、加重旧交叠和同锚点占位都被阻止，远离�
   assert.throws(()=>brushTransform(turn,select(0,1),'cw'),/同层/);
 });
 
+test('塔底座方向键只原位转向刷选的塔，并拒绝碰撞和改动受保护塔',()=>{
+  const b=board([tile(4,5,0,1),tile(4,5,1,2),tile(9,8,0,3),tile(9,8,1,4),tile(6,5,0,5)],
+    [{x:4,y:5,direction:0,index:0},{x:9,y:8,direction:2,index:1}]);
+  const selected=select(1,3,4);
+  const after=brushTransform(b,selected,{towerDirection:1},'D');
+  assert.deepEqual(after.towers,b.towers.map(head=>({...head,direction:1})));
+  assert.equal(after.tiles,b.tiles);
+  assert.throws(()=>brushTransform(b,selected,{towerDirection:3},'D'),/相交/);
+  assert.throws(()=>brushTransform(b,select(4),{towerDirection:1},'D'),/选中.*塔/);
+  b.towers[1].protected=true;
+  assert.throws(()=>brushTransform(b,selected,{towerDirection:1},'D'),/扩展字段/);
+  assert.deepEqual(b.towers.map(head=>head.direction),[0,2]);
+});
+
 test('保护源牌、塔头、塔归属及展开空间，失败后原棋盘和选区均完整',()=>{
   const b=board([tile(4,8,0,1),tile(8,8,0,3),tile(8,8,1,9)],[{x:8,y:8,direction:1}]);
   const selection=select(2),before=structuredClone(b);

@@ -41,7 +41,7 @@ async function run(){
     });
     await page.route('http://batch.test/**',async route=>{
       const url = new URL(route.request().url());
-      if(url.pathname==='/api/state') return route.fulfill({json:{apiVersion:30,cursor:'1',
+      if(url.pathname==='/api/state') return route.fulfill({json:{apiVersion:35,cursor:'1',
         ...(url.searchParams.get('since')==='1'?{unchanged:true}:{sources:[source],jobs:[job,cropJob],settings:{maxWorkers:2}})}});
       if(url.pathname==='/api/board'){
         const id=url.searchParams.get('id');
@@ -87,6 +87,20 @@ async function run(){
     const level=modal.getByLabel('显示层');
     assert.equal(await cycle('全遮盖',0).isDisabled(),true);
     await clickButton('去编辑');
+    const originalWidth=(await modal.boundingBox()).width;
+    await clickButton('全屏');
+    await modal.getByRole('button',{name:'退出全屏',exact:true}).waitFor();
+    assert.ok((await modal.boundingBox()).width>originalWidth);
+    await clickButton('退出全屏');
+    await modal.getByRole('button',{name:'全屏',exact:true}).waitFor();
+    assert.equal((await modal.boundingBox()).width,originalWidth);
+    await modal.locator('.board-workbench').evaluate(el=>{el.requestFullscreen=()=>Promise.reject(new Error('测试窗口不支持全屏'));});
+    await clickButton('全屏');
+    await modal.getByRole('button',{name:'退出全屏',exact:true}).waitFor();
+    assert.ok((await modal.boundingBox()).width>originalWidth);
+    await page.keyboard.press('Escape');
+    await modal.getByRole('button',{name:'全屏',exact:true}).waitFor();
+    assert.equal((await modal.boundingBox()).width,originalWidth);
     assert.equal(await modal.locator('select,.be-coord-input').count(),0);
     assert.equal(await modal.getByLabel('标记挪动').isChecked(),false);
     assert.match(await modal.locator('.be-summary').innerText(),/原模板 8 张 → 候选 6 张 → 草稿 6 张/);
@@ -146,7 +160,19 @@ async function run(){
     assert.equal((await current()).tiles.at(-1).tile_id,-10);
     await at(3,5,{button:'right'});assert.deepEqual(await current(),board);
     assert.match(await modal.locator('.be-card').last().locator('figcaption').innerText(),/全遮盖 0 张/);
+    await page.evaluate(()=>{
+      const write=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(key,value){
+        if(!key.startsWith('level-maker-draft/'))return write.call(this,key,value);
+        Storage.prototype.setItem=write;
+        throw new DOMException('quota','QuotaExceededError');
+      };
+    });
     await at(1,15);
+    await modal.locator('.be-save-feedback').filter({hasText:'最新修改仅在当前页面中'}).waitFor();
+    await modal.getByRole('button',{name:'返回候选列表'}).click();
+    await page.getByRole('dialog',{name:'保存本次编辑吗？'}).getByText(/未能暂存到浏览器/).waitFor();
+    await page.getByRole('button',{name:'继续编辑',exact:true}).click();
     await cycle('悬空',2).click();assert.match(await modal.locator('p[role=status]').innerText(),/新模板.*1,15,1/);
     await clickButton('撤销');assert.deepEqual(await current(),board);
     await clickButton('重做');assert.equal((await current()).tiles.at(-1).z,1);
@@ -218,6 +244,11 @@ async function run(){
     assert.deepEqual(turned.tiles.slice(0,2),cropBoard.tiles.slice(0,2));
     assert.deepEqual(turned.towers.map(t=>[t.x,t.y,t.direction]),[[12,11,3],[8,11,1]]);
     await clickButton('撤销');assert.deepEqual(await current(),brushed);
+    await clickButton('撤销');assert.deepEqual(await current(),cropBoard);
+    await at(11,9);
+    await clickButton('选中塔转向右');
+    assert.equal(await chosen.innerText(),'已选 2 张');
+    assert.deepEqual(await current(),{...cropBoard,towers:[{...cropBoard.towers[0],direction:3},cropBoard.towers[1]]});
     await clickButton('撤销');assert.deepEqual(await current(),cropBoard);
     await clickButton('下一层');
     await modal.getByLabel('仅看当前层').check();

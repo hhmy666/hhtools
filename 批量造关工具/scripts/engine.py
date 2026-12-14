@@ -660,7 +660,7 @@ def metrics(board, source=None):
     return result
 
 
-def _editor_structure_warnings(board, crop_projection=False):
+def _editor_structure_warnings(board, crop_projection=False, *, issue_points=None):
     """Diagnose the actual tile faces shown in the editor, including tower offsets."""
     anchors = defaultdict(list)
     directions = {_xy(t): t['direction'] for t in board['towers']}
@@ -699,12 +699,19 @@ def _editor_structure_warnings(board, crop_projection=False):
                 if next_layer < len(seen) and seen[next_layer] < high:
                     break
             else:
+                if issue_points is not None:
+                    issue_points.update(((x,y,low),(x,y,high)))
                 warnings.append(f'全遮盖：({x},{y}) 第 {low+1} 层与第 {high+1} 层的非塔牌完全重合')
     for x, y, z, px, py, cells in sorted(faces):
         if z and not any(abs(px-bx)<side and abs(py-by)<side for cell in cells
                          for bx, by in by_cell[cell].get(z-1, ())):
+            if issue_points is not None:
+                issue_points.add((x,y,z))
             warnings.append(f'悬空：第 {z+1} 层 ({x},{y}) 紧邻下层无牌面承接')
     return warnings
+
+
+TOWER_SYMMETRY_WARNING = '塔坐标、层高与展开方向未满足塔组对称'
 
 
 def validate(board,source=None,lineage=None,*,check_groups=True,check_tower_depth=True,crop_projection=False):
@@ -777,7 +784,7 @@ def validate(board,source=None,lineage=None,*,check_groups=True,check_tower_dept
     if not _normal_symmetries(normal):
         errors.append('非塔各层占位未满足同一对称方式')
     if towers and not _regional_tower_policy(towers,(),None,w,h):
-        errors.append('塔坐标、层高与展开方向未满足塔组对称')
+        errors.append(TOWER_SYMMETRY_WARNING)
     x0,y0,x1,y1 = _visual(normal,towers,step=0.2 if crop_projection else 16/85)
     if abs(x0+x1-w+1)>1+1e-8 or abs(y0+y1-h+1)>1+1e-8:
         errors.append('阵型偏离画布中心超过半格。如需居中，可勾选模板后点击「批量居中新模板」。' if crop_projection
