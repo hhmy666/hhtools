@@ -15,10 +15,9 @@ from typing import Iterable, Iterator, Mapping
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-sys.path.insert(0, str(SCRIPTS.parents[2] / "ai模拟玩家行为"))
 
 from puzzle_core.online_player_simulation import PlayerBoard, ReplayEvidence, observe_replay  # noqa: E402
-from restore_player_replay import ConfigCatalog, ReplayRestorer, parse_int, parse_replay  # noqa: E402
+from tools.training_replay import ConfigCatalog, ReplayRestorer, parse_int, parse_replay  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -121,7 +120,7 @@ _SWAP_COUNTERS = (
 class PlayerReplayLoader:
     def __init__(self, config_dir: Path, template_dir: Path, *, cache_size: int = 2048) -> None:
         self.catalog = ConfigCatalog(config_dir)
-        self.restorer = ReplayRestorer(self.catalog, template_dir, SCRIPTS, 0)
+        self.restorer = ReplayRestorer(self.catalog, template_dir, 0)
         self.template_dir = template_dir
         self.stats: Counter[str] = Counter()
         strategy_path = config_dir / "config_level_strategy_group.csv"

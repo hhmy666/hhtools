@@ -20,7 +20,7 @@ from audit_consumption_replay_join import CostCell, ParameterCell, csv_rows
 from player_replay_training_data import PlayerReplayLoader, ReplaySource, template_fold
 from puzzle_core.online_player_simulation import PlayerBoard, PlayerPolicy, _State, _CAPACITY, _PRESSURE_SLOTS
 from puzzle_core.player_candidate_rollout import load_player_model
-from restore_player_replay import DEFAULT_CONFIG_DIR, DEFAULT_TEMPLATE_DIR
+from tools.training_replay import DEFAULT_CONFIG_DIR, DEFAULT_TEMPLATE_DIR
 
 
 @dataclass(frozen=True)

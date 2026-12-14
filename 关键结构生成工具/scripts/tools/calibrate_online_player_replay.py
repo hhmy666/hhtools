@@ -21,7 +21,6 @@ from random import Random
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-sys.path.insert(0, str(SCRIPTS.parents[2] / "ai模拟玩家行为"))
 
 from puzzle_core.online_player_simulation import (  # noqa: E402
     FEATURE_COUNT,
@@ -33,7 +32,7 @@ from puzzle_core.online_player_simulation import (  # noqa: E402
     observe_replay,
     simulate_players,
 )
-from restore_player_replay import (  # noqa: E402
+from tools.training_replay import (  # noqa: E402
     ConfigCatalog,
     DEFAULT_CONFIG_DIR,
     DEFAULT_TEMPLATE_DIR,
@@ -71,7 +70,7 @@ def load_attempts(
     path: Path, config_dir: Path, template_dir: Path,
 ) -> tuple[list[Attempt], dict[tuple[str, ...], PlayerBoard], Counter[str], dict[str, int]]:
     catalog = ConfigCatalog(config_dir)
-    restorer = ReplayRestorer(catalog, template_dir, SCRIPTS, 0)
+    restorer = ReplayRestorer(catalog, template_dir, 0)
     levels = {}
     boards = {}
     reasons: Counter[str] = Counter()

@@ -255,7 +255,7 @@ def fit(loader, sources, limit):
 
 
 def main():
-    from restore_player_replay import DEFAULT_CONFIG_DIR, DEFAULT_TEMPLATE_DIR
+    from tools.training_replay import DEFAULT_CONFIG_DIR, DEFAULT_TEMPLATE_DIR
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", type=Path, nargs="+")

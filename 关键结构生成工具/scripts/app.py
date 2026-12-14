@@ -100,6 +100,7 @@ from services.calibration_config_write_service import (  # noqa: E402
 )
 from services.desktop_service import open_directory  # noqa: E402
 from services.calibration_control import CalibrationCancellation, CalibrationCancelled  # noqa: E402
+from player_engine.production_model import MODELS  # noqa: E402
 from services.player_consumption_estimate import DEFAULT_PLAYER_TRIALS  # noqa: E402
 from services.profile_service import Profile, ProfileService  # noqa: E402
 from services.selection_service import (  # noqa: E402
@@ -1137,7 +1138,7 @@ class AppState:
         self.generation_recommendation_undos: dict[str, dict[str, Any]] = {}
         self.generation_preflight_undos: dict[str, dict[str, Any]] = {}
         self.player_preview_lock = threading.Lock()
-        self.player_previews: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+        self.player_previews: dict[tuple[str, str, Path, int, int], dict[str, Any]] = {}
 
     def profile(self) -> Profile:
         profile = self.profile_service.active_profile()
@@ -3280,13 +3281,13 @@ class AppState:
             return {"status": "unsupported"}
         model_path = self.profile_service.settings_path.parent / "online-player-model.json"
         if not model_path.is_file():
-            model_path = TOOL_ROOT.parent / "通关数据模拟" / "resources" / "models" / "online-player-model.json"
+            model_path = MODELS / "online-player-model.json"
         try:
             stat = model_path.stat()
         except FileNotFoundError:
             return {"status": "unavailable"}
 
-        cache_key = job_id, candidate_id, stat.st_mtime_ns, stat.st_size
+        cache_key = job_id, candidate_id, model_path, stat.st_mtime_ns, stat.st_size
         with self.player_preview_lock:
             if cache_key in self.player_previews:
                 return self.player_previews[cache_key]
