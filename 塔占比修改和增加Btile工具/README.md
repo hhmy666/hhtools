@@ -25,12 +25,12 @@
 
 ```zsh
 brew install python@3.13
-echo 'export PATH="$(brew --prefix python@3.13)/libexec/bin:$PATH"' >> ~/.zprofile
-source ~/.zprofile
-python3 --version
+python3.13 --version
 ```
 
-安装完成后，回到 Finder 重新双击启动器。如果提示 `brew: command not found`，可以到 [Python 官网](https://www.python.org/downloads/macos/) 下载 Python 3.13 的 macOS installer（`.pkg`），双击安装后新开终端，再用 `python3 --version` 确认版本。[Homebrew Python 3.13 说明](https://formulae.brew.sh/formula/python@3.13)
+启动器会自动查找 Python，并显示实际使用的版本。无需修改环境变量。
+
+安装完成后，回到 Finder 重新双击启动器。如果提示 `brew: command not found`，可以到 [Python 官网](https://www.python.org/downloads/macos/) 下载 Python 3.13 的 macOS installer（`.pkg`），安装后重新双击启动器。[Homebrew Python 3.13 说明](https://formulae.brew.sh/formula/python@3.13)
 
 ### macOS 提示「Apple 无法验证」时
 
