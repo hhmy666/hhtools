@@ -331,6 +331,7 @@ class Handler(BaseHTTPRequestHandler):
                   '/api/presets/jobs':store.create_preset_jobs,'/api/control':store.control,'/api/edit':store.edit,
                   '/api/crop-center':store.center_crop,'/api/crop-repair':store.repair_crop,
                   '/api/sync-preview':store.preview_sync,'/api/sync-confirm':store.confirm_sync,
+                  '/api/version-preview':store.preview_version,'/api/version-export':store.export_version,
                   '/api/export':store.export,'/api/export-preview':store.preview_export,'/api/history':store.import_history}
         if path not in routes:
             return self.reply({'error':'找不到接口。'},404)

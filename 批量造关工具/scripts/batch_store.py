@@ -22,6 +22,7 @@ from pathlib import Path
 import board_codec
 import crop_cover_repair
 import engine
+import export_versions
 import near_geometry
 import pure_crop
 import repository_sync
@@ -475,6 +476,11 @@ CREATE INDEX IF NOT EXISTS delivery_sha ON deliveries(sha);
 CREATE TABLE IF NOT EXISTS downloads(sha TEXT PRIMARY KEY,candidate TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS issued_names(
     name TEXT PRIMARY KEY COLLATE NOCASE, candidate TEXT NOT NULL, base TEXT NOT NULL, sha TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS version_replacements(
+    backup TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, old_sha TEXT NOT NULL,
+    candidate TEXT NOT NULL, sha TEXT NOT NULL, retained_sha TEXT);
+CREATE INDEX IF NOT EXISTS replaced_sha ON version_replacements(old_sha);
+CREATE INDEX IF NOT EXISTS promoted_name ON version_replacements(name,candidate);
 CREATE TABLE IF NOT EXISTS legacy_downloads(sha TEXT PRIMARY KEY, candidate TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS issued_candidate ON issued_names(candidate,base);
 CREATE INDEX IF NOT EXISTS issued_sha ON issued_names(sha);
@@ -590,7 +596,8 @@ class Store:
                 SELECT name,candidate,base,sha FROM deliveries ORDER BY rowid''')
             self.db.execute('''INSERT OR IGNORE INTO legacy_downloads(sha,candidate)
                 SELECT d.sha,d.candidate FROM downloads d WHERE NOT EXISTS
-                (SELECT 1 FROM issued_names i WHERE i.sha=d.sha)''')
+                (SELECT 1 FROM issued_names i WHERE i.sha=d.sha)
+                AND NOT EXISTS (SELECT 1 FROM version_replacements r WHERE r.old_sha=d.sha)''')
             self.recover_delivered_content()
             old = self.db.execute("""SELECT geometry,source,board FROM candidates c WHERE c.id NOT GLOB 'd_*' AND NOT EXISTS
                 (SELECT 1 FROM near_shapes n WHERE n.geometry=c.geometry)""").fetchall()
@@ -1477,7 +1484,7 @@ class Store:
             max_source,max_candidate = self.db.execute('SELECT (SELECT coalesce(max(rowid),0) FROM sources),'
                 '(SELECT coalesce(max(rowid),0) FROM candidates)').fetchone()
             presets = [dict(row) for row in self.db.execute('SELECT id,name,mode FROM presets ORDER BY rowid DESC')]
-            return {'apiVersion':40,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
+            return {'apiVersion':41,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
                     'jobs':list(jobs.values()), 'sources':sources, 'settings':settings,
                     'historyCount':history_count, 'schedulerError':self.scheduler_error}
 
@@ -2251,6 +2258,12 @@ class Store:
     def confirm_sync(self, body):
         return repository_sync.synchronize(self, body, True, board_codec.content_digest)
 
+    def preview_version(self, body):
+        return export_versions.version(self,body,False,MANIFEST_DIR,MAX_INPUT_BYTES,checked_board)
+
+    def export_version(self, body):
+        return export_versions.version(self,body,True,MANIFEST_DIR,MAX_INPUT_BYTES,checked_board)
+
     def preview_export(self, body):
         with self.history_lock,self.export_lock:
             names = {}
@@ -2315,7 +2328,7 @@ class Store:
                     raise ValueError('旧版记录中多个候选使用了同一 ID，请为本次导出调整命名规则。')
                 return plan['name'],plan
             known = self.db.execute('SELECT name FROM issued_names WHERE candidate=? AND base=? COLLATE NOCASE '
-                                    'ORDER BY rowid',(candidate,base)).fetchall()
+                                    'ORDER BY name=base COLLATE NOCASE DESC,rowid',(candidate,base)).fetchall()
 
         def available(name):
             if name.lower() in occupied or self.registered_name_conflicts(candidate,name):
@@ -2375,7 +2388,10 @@ class Store:
             match = self.db.execute('''SELECT h.path FROM history_names h WHERE h.content=?
                 AND (?<>'D' OR h.sha<>substr(?,3))
                 AND NOT EXISTS (SELECT 1 FROM issued_names i WHERE i.name=? AND i.candidate=? AND i.sha=h.sha)
-                LIMIT 1''',(content,row['mode'],row['source_id'],name,row['id'])).fetchone()
+                AND NOT EXISTS (SELECT 1 FROM version_replacements r JOIN issued_names i
+                    ON i.name=r.name AND i.candidate=r.candidate AND i.sha=r.sha
+                    WHERE r.name=? AND r.candidate=? AND r.retained_sha=h.sha)
+                LIMIT 1''',(content,row['mode'],row['source_id'],name,row['id'],name,row['id'])).fetchone()
         if match:
             raise ValueError(f"候选 {row['name']} 与已登记历史模板的成品内容完全相同：{match['path']}。请取消勾选或调整牌面后再导出。")
 

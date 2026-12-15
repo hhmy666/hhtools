@@ -414,3 +414,11 @@ button.warning-tag {border:0;cursor:help;line-height:inherit;font-weight:inherit
 .import-summary .split-line {flex-wrap:wrap;gap:6px 12px}
 .import-summary details {margin-top:8px}
 .import-summary ul {max-height:12rem;overflow:auto;overflow-wrap:anywhere;padding-inline-start:24px;margin-block:8px 0}
+
+.version-row,.version-controls {display:flex;align-items:center;gap:12px}
+.version-row {justify-content:space-between}
+.version-row button {flex:none}
+.version-controls {flex-wrap:wrap}
+.version-controls input[hidden] {display:none}
+#board-dialog:has(.version-dialog) {width:min(760px,calc(100vw - 24px));padding:20px;max-height:90dvh}
+.version-preview {margin:16px 0;overflow-wrap:anywhere}

@@ -227,6 +227,20 @@ async function run(){
     const recolored=job(await get('state')).candidates.find(c=>c.parentId===edited.id);
     assert.ok(recolored);assert.equal(recolored.metrics.ordinaryB,3);assert.equal(recolored.metrics.ordinaryA,0);
     await download(page.locator('[data-download="'+recolored.id+'"]'),'recolored.bytes');
+    await page.locator('[data-version-for="'+recolored.id+'"]').click();
+    const versions=page.getByRole('dialog',{name:'版本管理'});
+    const method=versions.getByLabel('导出方式');
+    assert.equal(await method.inputValue(),'auto');
+    await method.selectOption('custom');
+    await versions.getByLabel('自定义名称').fill('bad/name');
+    await versions.getByRole('button',{name:'更新预览'}).click();
+    await versions.getByText(/自定义名称限/).waitFor();
+    await method.selectOption('replace');
+    await versions.locator('canvas').nth(1).waitFor();
+    await versions.getByText('备份并确认替换').click();
+    const backup=(await receipt.getByText(/旧版备份保存在/).textContent()).split('保存在 ')[1];
+    assert.deepEqual(await fs.readFile(path.join(backup,selectedFilename)),await fs.readFile(path.join(temp,'selected.bytes')));
+    await receipt.getByRole('button',{name:'关闭',exact:true}).last().click();
     const archiveDir=path.join(temp,'external-history'),historyFile=path.join(archiveDir,'旧版.bytes');
     await fs.mkdir(archiveDir);
     execFileSync(python,['-c',`
@@ -242,6 +256,10 @@ pathlib.Path(sys.argv[2]).write_bytes(archived)
 `,path.join(temp,'recolored.bytes'),historyFile],{env:runtime});
     await post('history',{paths:[archiveDir]});
     await page.locator('#export-rule').fill('anotherRevision');
+    // A different name collides with the newly promoted history entry. Retrying
+    // the original name must still catch the independent external duplicate.
+    await page.locator('#export-files').getByText(/成品内容完全相同/).waitFor();
+    await page.locator('#export-rule').fill('selected{序号}');
     await page.locator('#export-files').getByText(historyFile,{exact:false}).waitFor();
     assert.equal(await page.locator('[data-action=confirm-export]').isDisabled(),true);
     assert.equal(await page.locator('[data-action=zip]').isDisabled(),true);
@@ -356,8 +374,9 @@ with zipfile.ZipFile(base/'delivery.zip') as archive:
     assert model==expected['selectedFilename'] and (base/'selected.bytes').read_bytes()==raw
     board=board_codec.decode(raw)
     assert model==board['template_id']+'_m.bytes' and contents(board)==contents(expected['board'])
-    assert (pathlib.Path(expected['folder'])/model).read_bytes()==raw
+    promoted=board_codec.decode((pathlib.Path(expected['folder'])/model).read_bytes())
     recolored=board_codec.decode((base/'recolored.bytes').read_bytes())
+    assert promoted['template_id']==board['template_id'] and contents(promoted)==contents(recolored)
     assert engine.fingerprint(recolored)==engine.fingerprint(board)
     assert sum(t['tile_id']==engine.B for t in recolored['tiles'])==len(board['tiles'])
 models=[]

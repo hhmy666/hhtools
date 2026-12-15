@@ -154,7 +154,7 @@ function note(message,error=false,source='') {
   box.dataset.source=source;box.textContent=message; box.classList.toggle('error',error);
   notificationTimer=setTimeout(()=>{box.textContent='';},error?11000:5000);
 }
-const minimumApiVersion=40;
+const minimumApiVersion=41;
 async function requireCurrentService(){
   if(!stateCursor)await syncTail;
   if(Number(data.apiVersion||0)<minimumApiVersion)throw new Error('请重新启动批量造关工具并刷新页面，以使用新版后台。');
@@ -1712,7 +1712,7 @@ function paintExportPreview(){
   repositorySync.paint();
   const files=exportPlan?.files||[];
   const updating=waitingForCrop(ids);
-  output.innerHTML=exportError?`<p class="error-text">${esc(exportError)}</p>`:!ids.length?(selected.length?'所选模板暂无可导出的结果，请查看各行提示。':'请勾选需要导出的候选。'):updating?'所选结果正在批量处理，完成后会更新预览。':files.length?files.map(f=>`<div class="break">${esc(f)}</div>`).join(''):'正在更新预览…';
+  output.innerHTML=exportError?`<p class="error-text">${esc(exportError)}</p>`:!ids.length?(selected.length?'所选模板暂无可导出的结果，请查看各行提示。':'请勾选需要导出的候选。'):updating?'所选结果正在批量处理，完成后会更新预览。':files.length?files.map((f,i)=>`<div class="version-row"><div class="break">${esc(f)}</div><button class="table-action" data-version-for="${esc(ids[i])}">版本管理</button></div>`).join(''):'正在更新预览…';
   const included=new Set(ids);
   if(cropDeliveryId){
     const receipt=$('#crop-receipt');
@@ -1777,12 +1777,71 @@ async function downloadFile(endpoint,id){
     note(`ZIP 已打包 ${exported.files.length} 份，跳过 ${exported.summary.skipped.length} 份。详情见导出模板。`);
   }
 }
+function openVersion(itemId){
+  const query={...confirmedExport(),itemId};
+  const {host,token}=openHost('版本管理');
+  host.classList.add('version-dialog');
+  host.innerHTML=`<div class="dialog-heading"><h2>版本管理</h2><button class="icon-button" aria-label="关闭" data-action="close-board">${icon('close')}</button></div>
+    <p class="hint">仅导出当前这一份到本地目录，不同步模板仓或 Tile 仓。</p>
+    <div class="version-controls"><select aria-label="导出方式"><option value="auto">自动递增版本</option><option value="replace">替换已有版本</option><option value="custom">自定义名称</option></select>
+    <input hidden aria-label="自定义名称" placeholder="英文字母或数字" maxlength="180"><button class="secondary">更新预览</button></div>
+    <div class="version-preview" aria-live="polite"></div><div class="end-actions"><button class="primary" disabled>导出此版本</button></div>`;
+  const method=$('select',host),custom=$('input',host),preview=$('.version-preview',host);
+  const refresh=$('.secondary',host),submit=$('.primary',host);
+  let generation=0,request=null;
+  function reset(){
+    generation++;request=null;submit.disabled=true;
+    preview.textContent='请输入名称并更新预览。';
+  }
+  async function update(){
+    reset();
+    const revision=generation,replace=method.value==='replace';
+    custom.hidden=method.value!=='custom';
+    submit.textContent=replace?'备份并确认替换':'导出此版本';
+    if(!custom.hidden&&!custom.value)return;
+    preview.textContent='正在核对版本…';
+    const body={...query,method:method.value,customName:custom.value};
+    try{
+      const plan=await api('version-preview',body);
+      if(token!==boardToken||generation!==revision)return;
+      const boards=replace?[plan.previous,plan.current]:[plan.current];
+      preview.innerHTML=`<p class="break">${esc(plan.path)}</p>
+        ${replace?`<p class="hint break">将 ${esc(plan.automatic)} 另存为 ${esc(plan.name)}。${plan.missing?'原文件已移除，旧版由交付记录还原。':''}旧版将自动备份，已有的其他版本文件会保留。</p>`:''}
+        <div class="compare-grid">${boards.map((board,i)=>`<article><strong class="break">${replace&&!i?'旧版':'新版'} · ${esc(board.template_id)} · ${board.tiles.length} 张</strong><canvas></canvas></article>`).join('')}</div>`;
+      $$('canvas',preview).forEach((canvas,i)=>drawBoard(canvas,boards[i],{mode:plan.mode,minPixelRatio:2}));
+      request={...body,versionToken:plan.versionToken};submit.disabled=false;
+    }catch(error){
+      if(token===boardToken&&generation===revision)preview.textContent=error.message;
+    }
+  }
+  method.onchange=refresh.onclick=update;
+  custom.oninput=reset;
+  custom.onkeydown=e=>{if(e.key==='Enter')update();};
+  submit.onclick=async()=>{
+    if(!request)return;
+    submit.disabled=method.disabled=refresh.disabled=custom.disabled=true;
+    try{
+      const result=await api('version-export',request);
+      if(view==='export'){invalidateExport();paintExportPreview();scheduleExportPreview(0);}
+      if(token===boardToken)showExportReceipt({...result,singleVersion:true});
+      else note('已导出 '+result.files[0]);
+    }catch(error){
+      if(token!==boardToken)return;
+      reset();preview.textContent=error.message;
+      method.disabled=refresh.disabled=custom.disabled=false;
+    }
+  };
+  return update();
+}
 function showExportReceipt(result){
   const title=result.error?'导出中断':result.summary?.skipped.length?'导出结果':'导出成功';
   const {host}=openHost(title);
   host.classList.add('compact-dialog');
   host.innerHTML=`<div class="dialog-heading"><h2 id="export-done-heading">${title}</h2><button class="icon-button" aria-label="关闭" data-action="close-board">${icon('close')}</button></div>
     <p class="receipt-summary">已导出 ${result.files.length} 个模板。</p><div class="export-list break">${esc(result.output)}</div>
+    ${result.singleVersion?`<p class="break">${esc(filename(result.files[0]))}</p>`:''}
+    ${result.backup?`<p class="break">旧版备份保存在 ${esc(result.backup)}</p>`:''}
+    ${(result.warnings||[]).map(w=>`<p class="error-note">${esc(w)}</p>`).join('')}
     ${result.error?`<p class="error-note">${esc(result.error)}</p>`:''}${cropReceipt(result)}
     <div class="end-actions"><button class="secondary" data-action="close-board">关闭</button><button class="primary" data-action="open-output">打开输出模板目录</button></div>`;
   host.querySelector('[data-action="open-output"]').dataset.output=result.output;
@@ -1826,6 +1885,7 @@ function planRows(p){
 }
 async function action(button) {
   const ds=button.dataset;
+  if(ds.versionFor)return openVersion(ds.versionFor);
   if(['all-crop','recommend-crop','clear-crop'].includes(ds.action)){
     const rows=deliveryRows();
     const automatic=ds.action==='recommend-crop';
