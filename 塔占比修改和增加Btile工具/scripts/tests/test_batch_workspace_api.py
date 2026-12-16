@@ -99,13 +99,14 @@ class WorkspaceApiTests(ApiContractCase):
         self.start_server();group=self.create_workspace();workspace=group['workspace_id']
         self.assertEqual(len(group['jobs']),3);self.assertEqual(group['progress']['total'],3)
         self.assertEqual(group['progress']['percent'],100)
-        bootstrap=self.request('GET','/api/bootstrap')[2]
+        bootstrap=self.request('GET','/api/history')[2]
         self.assertEqual(bootstrap['batch_workspaces'][0]['workspace_id'],workspace)
         plan=self.request('POST',f'/api/workspaces/{workspace}/export',json_body={'action':'preview','export_root':str(self.export_root)})
         self.assertEqual(plan[0],200,plan[3]);data=plan[2]
         self.assertEqual(len({row['job_id'] for row in data['items']}),3)
         result=self.request('POST',f'/api/workspaces/{workspace}/export',json_body={'action':'commit','plan_id':data['plan_id'],'confirmation_token':data['confirmation_token'],'conflict_decisions':{}})
         self.assertEqual(result[0],200,result[3]);self.assertTrue(result[2]['ok'],result[2])
+        self.assertFalse(any(row['has_unexported'] for row in self.request('GET',f'/api/workspaces/{workspace}')[2]['jobs']))
         downloaded=self.request('POST',f'/api/workspaces/{workspace}/download',json_body={})
         self.assertEqual(downloaded[0],200,downloaded[3][:200])
         self.assertTrue(zipfile.ZipFile(io.BytesIO(downloaded[3])).namelist())

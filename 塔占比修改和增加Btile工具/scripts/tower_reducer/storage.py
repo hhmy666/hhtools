@@ -817,6 +817,8 @@ class JobRepository:
             self._identity = directory_identity(fd)
         self.file_ops = file_ops or FileOps()
         self._jobs = {}
+        self._lazy_recovery = False
+        self._opening = [threading.Lock() for _ in range(32)]
         with _ROOT_LOCKS_GUARD:
             self.lock = _ROOT_LOCKS.setdefault(self._identity, threading.RLock())
         self.diagnostics = []
@@ -894,27 +896,41 @@ class JobRepository:
             job = AnalysisJob(self, state); self._jobs[job_id] = job
             return job
 
+    def begin_session(self):
+        # Only jobs created by this session may bypass first-open recovery.
+        with self.lock:
+            self._jobs.clear()
+            self._lazy_recovery = True
+
     def get(self, job_id):
         if not isinstance(job_id, str) or not JOB_PATTERN.fullmatch(job_id):
             raise ValueError('invalid job id')
         with self.lock:
             self._check_root()
+            cached = self._jobs.get(job_id)
+            if cached is not None:
+                safe_directory(self.root/job_id)
+                return cached
+            opening = self._opening[hash(job_id) % len(self._opening)]
+        # Serialize first access to this job without blocking unrelated work.
+        with opening:
+            with self.lock:
+                if job_id in self._jobs:
+                    return self._jobs[job_id]
             try:
                 directory = safe_directory(self.root/job_id)
-                if job_id not in self._jobs:
-                    state = validate_state(json.loads(read_regular(directory/'state.json')), job_id)
-                    # The manifest/key schema is job-wide. Each template's disk
-                    # directory is checked by its own read/recovery boundary so
-                    # a missing or linked template cannot hide healthy siblings.
-                    self._jobs[job_id] = AnalysisJob(self, state)
-                return self._jobs[job_id]
+                state = validate_state(json.loads(read_regular(directory/'state.json')), job_id)
             except FileNotFoundError as exc:
                 raise KeyError('job_not_found') from exc
+            job = AnalysisJob(self, state)
+            if self._lazy_recovery:
+                self._recover(job)
+            with self.lock:
+                return self._jobs.setdefault(job_id, job)
 
     load = get
 
-    def discover(self, limit=200, scan_limit=1000):
-        """Startup only: mark active work interrupted; never resume execution."""
+    def _candidates(self, limit, scan_limit):
         if type(limit) is not int or type(scan_limit) is not int or min(limit, scan_limit) < 1:
             raise ValueError('positive discovery limits required')
         self._check_root()
@@ -937,6 +953,56 @@ class JobRepository:
                 except OSError as exc:
                     diagnose({'job_id': name, 'code': 'invalid_job_entry', 'message': str(exc)})
         candidates.sort(reverse=True)
+        return candidates, diagnose
+
+    def history_records(self, limit=200, scan_limit=1000):
+        """Read summaries without registering jobs or touching output files."""
+        candidates, diagnose = self._candidates(limit, scan_limit)
+        rows = []
+        for _, name in candidates:
+            try:
+                state = validate_state(json.loads(read_regular(self.root/name/'state.json')), name)
+                if name not in self._jobs and state['status'] in ACTIVE_STATES:
+                    state['status'] = 'interrupted'
+                rows.append(AnalysisJob(self, state))
+                if len(rows) >= limit:
+                    break
+            except (ValueError, KeyError, OSError, TypeError) as exc:
+                diagnose({'job_id': name, 'code': 'invalid_job_state', 'message': str(exc)})
+        return rows
+
+    def history(self):
+        return [job.history_summary() for job in self.history_records()]
+
+    def _recover(self, job):
+        with job.lock:
+            state = job.snapshot(); changed = False
+            invalid_current = False
+            if state['status'] in ACTIVE_STATES:
+                state['status'] = 'interrupted'; changed = True
+            for key, row in state['templates'].items():
+                try:
+                    job._checked_source(key, row)
+                    for artifact_id in row['output_artifacts']:
+                        job._read_artifact(artifact_id, require_verified=False, checked_state=state)
+                except (ValueError, KeyError, OSError, TypeError) as exc:
+                    for artifact_id in row['output_artifacts']:
+                        record = state['artifacts'].pop(artifact_id, None)
+                        if record is not None:
+                            row.setdefault('unavailable_artifacts', {})[artifact_id] = record
+                    row.update(status='failed', output_artifacts=[], error={'code': 'recovery_verification_failed',
+                               'stage': 'recovery', 'message': str(exc)})
+                    changed = True
+                    invalid_current = True
+                if row['status'] in ACTIVE_STATES:
+                    row['interrupted_stage'] = row['status']; row['status'] = 'interrupted'; changed = True
+            if invalid_current:
+                state['status'] = 'partial_failed' if any(row['status'] in VERIFIED_STATES for row in state['templates'].values()) else 'failed'
+            if changed:
+                job._save(state)
+
+    def discover(self, limit=200, scan_limit=1000):
+        candidates, diagnose = self._candidates(limit, scan_limit)
         result = []
         for _, name in candidates:
             if len(result) >= limit:
@@ -944,31 +1010,7 @@ class JobRepository:
                 break
             try:
                 job = self.get(name)
-                with job.lock:
-                    state = job.snapshot(); changed = False
-                    invalid_current = False
-                    if state['status'] in ACTIVE_STATES:
-                        state['status'] = 'interrupted'; changed = True
-                    for key, row in state['templates'].items():
-                        try:
-                            job._checked_source(key, row)
-                            for artifact_id in row['output_artifacts']:
-                                job._read_artifact(artifact_id, require_verified=False, checked_state=state)
-                        except (ValueError, KeyError, OSError, TypeError) as exc:
-                            for artifact_id in row['output_artifacts']:
-                                record = state['artifacts'].pop(artifact_id, None)
-                                if record is not None:
-                                    row.setdefault('unavailable_artifacts', {})[artifact_id] = record
-                            row.update(status='failed', output_artifacts=[], error={'code': 'recovery_verification_failed',
-                                       'stage': 'recovery', 'message': str(exc)})
-                            changed = True
-                            invalid_current = True
-                        if row['status'] in ACTIVE_STATES:
-                            row['interrupted_stage'] = row['status']; row['status'] = 'interrupted'; changed = True
-                    if invalid_current:
-                        state['status'] = 'partial_failed' if any(row['status'] in VERIFIED_STATES for row in state['templates'].values()) else 'failed'
-                    if changed:
-                        job._save(state)
+                self._recover(job)
                 result.append(job)
             except (ValueError, KeyError, OSError, TypeError) as exc:
                 diagnose({'job_id': name, 'code': 'invalid_job_state', 'message': str(exc)})

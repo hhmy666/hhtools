@@ -787,15 +787,10 @@ class Application:
         self.sync_mutation_ready = not (
             sync_recovery_failed or sync_recovery_required or bool(sync_diagnostics)
         )
-        history_unavailable = False
-        try:
-            self.recent_jobs = list(self.repository.discover())
-        except Exception:
-            logging.exception("无法读取历史任务目录")
-            history_unavailable = True
-            self.recent_jobs = []
+        self.repository.begin_session()
+        self.recent_jobs = []
         self.recovery = {
-            "history_unavailable": history_unavailable,
+            "history_unavailable": False,
             "sync": _public_sync_recovery(sync_recovery),
             "sync_locked": not self.sync_mutation_ready,
             "sync_diagnostic_count": len(sync_diagnostics),
@@ -922,6 +917,30 @@ class Application:
         self.sync_mutation_ready = False
         self.recovery["sync_locked"] = True
 
+    @staticmethod
+    def has_unexported(state):
+        delivered = {row['artifact_id'] for batch in state['exports'] if isinstance(batch, list)
+                     for row in batch if isinstance(row, dict) and row.get('status') == 'exported'
+                     and isinstance(row.get('artifact_id'), str)}
+        return any(aid not in delivered for row in state['templates'].values()
+                   for aid in row['output_artifacts'])
+
+    def history(self):
+        recovery = dict(self.recovery)
+        try:
+            rows = self.repository.history()
+        except OSError:
+            logging.exception("无法读取历史任务目录")
+            recovery["history_unavailable"] = True
+            rows = []
+        recovery["invalid_jobs"] = sum(row.get("code") == "invalid_job_state"
+                                       for row in self.repository.diagnostics)
+        for item in rows:
+            ns = item.pop("updated_at_ns")
+            if type(ns) is int and 0 <= ns < 253402300799000000000:
+                item["updated_at"] = datetime.fromtimestamp(ns / 1e9, timezone.utc).isoformat().replace("+00:00", "Z")
+        return {"recent_jobs": rows, "recovery": recovery}
+
     def bootstrap(self):
         execution = self.execution_settings()
         with self._resource_lock:
@@ -933,21 +952,6 @@ class Application:
         with self._plan_lock:
             self._cleanup_plans_locked()
             resources["confirmation_plans"] = len(self._export_plans) + len(self._sync_plans)
-        recent = []
-        for job in self.recent_jobs[:20]:
-            try:
-                item = job.history_summary()
-                updated_ns = item.pop("updated_at_ns")
-                updated_at = None
-                if type(updated_ns) is int and updated_ns >= 0:
-                    updated_at = datetime.fromtimestamp(
-                        updated_ns / 1_000_000_000, timezone.utc
-                    ).isoformat().replace("+00:00", "Z")
-                if updated_at is not None:
-                    item["updated_at"] = updated_at
-                recent.append(item)
-            except Exception:
-                continue
         return {
             "protocol": PROTOCOL_VERSION,
             "status": {"ready": self.ready, "local_only": True,
@@ -958,7 +962,7 @@ class Application:
                              "two_phase_export", "safe_sync", "zip_download", "increase_towers", "increase_preview", "reduce_min_added_layers"],
             "resources": resources,
             "execution": execution,
-            "recent_jobs": recent,
+            "recent_jobs": [job.history_summary() for job in self.recent_jobs[:20]],
             "recovery": self.recovery,
         }
 
@@ -2362,7 +2366,7 @@ class Application:
                 "stop_requested": bool(state.get('stop_requested') or self._worker_stops.get(job_id, threading.Event()).is_set()),
                 "revision": state["revision"], "progress": progress, "parameters": _plain(state.get("parameters", {})),
                 "logs": list(state.get("logs", ()))[-200:], "templates": templates,
-                "artifacts": artifacts}
+                "has_unexported": self.has_unexported(state), "artifacts": artifacts}
 
     def rerun(self, job_id, key, payload):
         _strict_object(payload, ("defaults",), ("defaults",))
@@ -2638,7 +2642,7 @@ class Application:
                          expires_at=float(self.clock()) + PLAN_TTL_SECONDS)
 
         try:
-            threading.Thread(target=run, name=task_id, daemon=True).start()
+            threading.Thread(target=run, name=task_id, daemon=False).start()
         except Exception:
             with self._export_task_lock:
                 self._export_tasks.pop(task_id, None)
@@ -2703,7 +2707,7 @@ class Application:
                          expires_at=float(self.clock()) + PLAN_TTL_SECONDS)
 
         try:
-            threading.Thread(target=run, name=task_id, daemon=True).start()
+            threading.Thread(target=run, name=task_id, daemon=False).start()
         except Exception:
             self._finish_plan(self._export_plans, payload['plan_id'], plan, reusable=True)
             with self._export_task_lock:

@@ -353,7 +353,7 @@ function routeTo(route, moveFocus = true) {
     if (active) control.setAttribute("aria-current", "page");
     else control.removeAttribute("aria-current");
   });
-  if (route === "history") {renderHistory();window.towerBatchUI?.renderHistory(state.bootstrap.batch_workspaces||[]);window.towerBatchUI?.refreshHistory();}
+  if (route === "history") refreshHistory();
   if (route === "settings") loadSettings(false);
   if (route === "parameters") window.towerParameterUI?.enter();
   document.title = `${ROUTE_TITLES[route] || "塔占比修改"} · 塔占比修改及增加Btile工具`;
@@ -507,7 +507,7 @@ function normalizeTemplate(row, key, index) {
 }
 
 function normalizeJob(payload) {
-  return VM.normalizeJob(payload, state.currentJobId);
+  return {...VM.normalizeJob(payload, state.currentJobId), hasUnexported: payload.has_unexported};
 }
 
 function statusLabel(status) {
@@ -616,7 +616,54 @@ async function loadSettings(showBinding = true) {
   }
 }
 
-async function initialize(historyOnly = false) {
+async function refreshHistory() {
+  const refresh = byId("refresh-history");
+  if (refresh.disabled) return;
+  refresh.disabled = true;
+  byId("history-table-body").innerHTML = '<tr><td colspan="5" class="table-empty">正在读取任务清单…</td></tr>';
+  try {
+    const data = await apiRequest("/api/history");
+    Object.assign(state.bootstrap, data);
+    window.towerBatchUI?.renderHistory(data.batch_workspaces);
+  } catch (error) {
+    showToast("读取运行记录失败：" + error.message, "error");
+  } finally {
+    refresh.disabled = false;
+    renderHistory();
+  }
+}
+
+function connectPage(token) {
+  let controller, retry;
+  async function connect() {
+    const current = controller = new AbortController();
+    try {
+      const response = await fetch("/api/page", {
+        method: "POST", body: "{}", signal: current.signal,
+        headers: {"Content-Type": "application/json", "X-CSRF-Token": token}
+      });
+      if (response.status === 403) {
+        setServiceStatus("is-offline", "服务已重启，请刷新页面");
+        return;
+      }
+      if (response.ok) {
+        const reader = response.body.getReader();
+        while (!(await reader.read()).done) { /* discard keepalives */ }
+      }
+    } catch (error) {
+      if (current.signal.aborted) return;
+    }
+    if (!current.signal.aborted) retry = window.setTimeout(connect, 1000);
+  }
+  window.addEventListener("pagehide", () => {
+    window.clearTimeout(retry);
+    controller.abort();
+  });
+  window.addEventListener("pageshow", event => { if (event.persisted) connect(); });
+  connect();
+}
+
+async function initialize() {
   for (let attempt = 1; attempt <= 3; attempt++) {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 4000);
@@ -628,6 +675,18 @@ async function initialize(historyOnly = false) {
       state.bootstrap = bootstrap;
       state.csrfToken = asText(bootstrap.csrf_token);
       setServiceStatus("is-online", "本地服务已连接");
+      if (!state.batchContext?.embedded && bootstrap.session_id) {
+        // This public marker lets the launcher distinguish live and stale tabs
+        // without exposing a CSRF token or navigating a running workspace.
+        window.history.replaceState(null, "", "#tower-" + bootstrap.session_id);
+        connectPage(state.csrfToken);
+        if (safeStorage.get("tower-session") !== bootstrap.session_id) {
+          state.currentJobId = "";
+          safeStorage.remove("tower-reducer-current-job");
+          safeStorage.remove("tower-current-workspace");
+          safeStorage.set("tower-session", bootstrap.session_id);
+        }
+      }
       break;
     } catch (error) {
       if (attempt === 3 || (error.status >= 400 && error.status < 500)) {
@@ -651,8 +710,8 @@ async function initialize(historyOnly = false) {
     console.error("运行记录显示失败", error);
     showToast("运行记录显示失败，可继续导入模板。", "error");
   }
-  if (historyOnly !== true) await loadSettings(!state.batchContext?.embedded);
-  if(window.towerBatchUI && historyOnly!==true){
+  await loadSettings(!state.batchContext?.embedded);
+  if(window.towerBatchUI){
     try{await window.towerBatchUI.initialize(state.bootstrap,state.settings);if(window.towerBatchUI.isOpen())return;}
     catch(error){showToast(`读取分批记录失败：${error.message}`,'error');}
   }
@@ -660,8 +719,7 @@ async function initialize(historyOnly = false) {
   const rememberedJobId = state.currentJobId;
   if (!rememberedJobId) return;
   try {
-    const loaded = await loadJob(rememberedJobId, Boolean(state.batchContext?.embedded), true);
-    if (loaded && state.currentJob && !TERMINAL_JOB_STATES.has(state.currentJob.status)) schedulePoll();
+    await loadJob(rememberedJobId, true, true);
   } catch (error) {
     if (state.currentJobId !== rememberedJobId) return;
     if (error.status === 404) {
@@ -2152,7 +2210,18 @@ function bindManualEditor() {
     const tile=event.target.closest("[data-tile-index]");
     manualAction(deleting?"delete":"add",point.x,point.y,tile?Number(tile.dataset.tileIndex):null);
   });
-  window.addEventListener("beforeunload",event=>{if(state.manualDraft?.history.length||state.manualDraft?.recovery){event.preventDefault();event.returnValue="";}});
+  window.addEventListener("beforeunload", event => {
+    const group = window.towerBatchUI?.workspace();
+    const job = state.currentJob;
+    const pending = group ? group.preparation_status === "preparing" ||
+      group.jobs.some(row => row.has_unexported || (row.job_id && !TERMINAL_JOB_STATES.has(row.status))) :
+      job && (job.hasUnexported || !TERMINAL_JOB_STATES.has(job.status));
+    if (state.manualDraft?.history.length || state.manualDraft?.recovery ||
+        (!state.batchContext?.embedded && (pending || state.jobCreationPending || state.batchCenter || state.exportTask))) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
 }
 
 function previewTranslationAvailable() {
@@ -3750,7 +3819,7 @@ function bindEvents() {
   byId("preview-sync-button").addEventListener("click", previewSync);
   byId("commit-sync-button").addEventListener("click", commitSync);
   byId("download-zip-button").addEventListener("click", downloadBundle);
-  byId("refresh-history").addEventListener("click", () => initialize(true));
+  byId("refresh-history").addEventListener("click", refreshHistory);
   byId("placement-strategy").addEventListener("change", (event) => {
     byId("seed-field").hidden = event.target.value !== "seeded_random";
   });
@@ -3899,7 +3968,7 @@ if(window.TowerBatchWorkspaces){
     });
   }else{
     window.towerBatchUI=window.TowerBatchWorkspaces.createController({document,window,request:apiRequest,notify:showToast,openDialog,closeDialog,setDialogPending,
-      onOpen(workspace){cancelPolling();state.currentJob=null;state.currentJobId='';state.importId ||= workspace.import_id||'workspace-view';routeTo(state.mode==='ordinary_add'?'ordinary_add':'workspace',false);showStep(3,false);},
+      onOpen(workspace){cancelPolling();safeStorage.remove("tower-reducer-current-job");state.currentJob=null;state.currentJobId='';state.importId ||= workspace.import_id||'workspace-view';routeTo(state.mode==='ordinary_add'?'ordinary_add':'workspace',false);showStep(3,false);},
     });
   }
 }

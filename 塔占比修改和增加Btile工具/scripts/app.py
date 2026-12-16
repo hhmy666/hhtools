@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 from email.parser import BytesParser
 from email.policy import default as EMAIL_POLICY
 import http.client
@@ -14,10 +15,11 @@ import logging
 import mimetypes
 from pathlib import Path
 import re
-import subprocess
-import sys
 import secrets
 import signal
+import subprocess
+import sys
+import select
 import threading
 import urllib.parse
 import webbrowser
@@ -45,7 +47,7 @@ def choose_local_directory():
 TOOL_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_ROOT = TOOL_ROOT / "frontend"
 SERVICE_ID = "tile-family.tower-ratio-reducer-tool"
-APP_VERSION = "0.9.6"
+APP_VERSION = "0.9.7"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 LAST_PORT = 8775
@@ -61,6 +63,49 @@ def _api_types():
     return ApiError, Application
 
 
+class PageLifetime:
+    """Count top-level browser connections; timers in hidden tabs may freeze."""
+    def __init__(self, shutdown, grace=10):
+        self.lock = threading.Lock()
+        self.shutdown = shutdown
+        self.grace = grace
+        self.pages = 0
+        self.timer = None
+        self.closing = False
+
+    def attach(self):
+        with self.lock:
+            if self.closing:
+                return False
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+            self.pages += 1
+            return True
+
+    def detach(self):
+        with self.lock:
+            self.pages -= 1
+            if not self.pages and not self.closing:
+                self.timer = threading.Timer(self.grace, self.expire)
+                self.timer.daemon = True
+                self.timer.start()
+
+    def expire(self):
+        with self.lock:
+            if self.timer is not threading.current_thread() or self.pages:
+                return
+            self.closing = True
+        self.shutdown()
+
+    def close(self):
+        with self.lock:
+            self.closing = True
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+
+
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -72,6 +117,8 @@ class LocalServer(ThreadingHTTPServer):
             handler = handler_or_application
         elif handler_or_application is not None:
             application = handler_or_application
+        self.lifetime = PageLifetime(self.shutdown)
+        self.session_id = secrets.token_hex(16)
         self.application = application
         self.workspace_service = None
         self.workspace_application = None
@@ -79,6 +126,7 @@ class LocalServer(ThreadingHTTPServer):
         super().__init__(server_address, handler)
 
     def server_close(self):
+        self.lifetime.close()
         if self.workspace_service is not None:
             self.workspace_service.close()
         application = self.application
@@ -117,6 +165,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
             if method in {"POST", "PUT", "PATCH", "DELETE"}:
                 self._validate_write_request()
+            if path == "/api/page" and method == "POST":
+                self._read_json()
+                self._page_connection()
+                return
             if path.startswith("/api/") or path == "/api":
                 status, value, headers = self._dispatch_api(method, path)
                 if isinstance(value, bytes):
@@ -141,6 +193,27 @@ class RequestHandler(BaseHTTPRequestHandler):
             payload = {"error": {"protocol": PROTOCOL_VERSION, "code": "internal_error",
                                  "message": "本地服务处理失败，请重试", "request_id": request_id}}
             self._json(500, payload)
+
+    def _page_connection(self):
+        lifetime = self.server.lifetime
+        if not lifetime.attach():
+            self._json(503, {"error": {"message": "服务正在关闭"}})
+            return
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Connection", "close")
+            self._security_headers()
+            self.end_headers()
+            while not lifetime.closing:
+                self.wfile.write(b".")
+                if select.select([self.connection], [], [], 10)[0]:
+                    break
+        except OSError:
+            pass  # The document went away or explicitly aborted its stream.
+        finally:
+            lifetime.detach()
 
     def _validate_host(self):
         ApiError, _ = _api_types()
@@ -179,12 +252,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                          "protocol": PROTOCOL_VERSION,
                          "instance_id": TOOL_INSTANCE_ID,
                          "status": "ready" if ready else "starting",
-                         "local_only": True, "port": self.server.server_port}, {}
+                         "local_only": True, "port": self.server.server_port, "pages": self.server.lifetime.pages,
+                         "session_id": self.server.session_id}, {}
         if app is None:
             raise ApiError(503, "service_not_ready", "本地服务尚未就绪")
         if path == "/api/bootstrap" and method == "GET":
             payload = app.bootstrap()
-            payload['batch_workspaces'] = self._workspaces().list_recent()
+            payload["session_id"] = self.server.session_id
+            return 200, payload, {}
+        if path == "/api/history" and method == "GET":
+            payload = app.history()
+            payload["batch_workspaces"] = self._workspaces().list_recent(200)
             return 200, payload, {}
         if path == '/api/execution' and method == 'PUT':
             return 200, app.update_execution(self._read_json()), {}
@@ -436,6 +514,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            # Early rejection can leave a body that HTTP/1.1 would parse as the next request.
+            if status >= 400 and self.command != "GET":
+                self.send_header("Connection", "close")
             self._security_headers()
             for name, value in (headers or {}).items(): self.send_header(name, value)
             self.end_headers()
@@ -452,7 +533,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         pass
 
 
-def is_same_service(port: int, *, reject_stale=False) -> bool:
+def is_same_service(port: int, *, reject_stale=False, info=None) -> bool:
     connection = http.client.HTTPConnection(HOST, port, timeout=0.3)
     try:
         connection.request("GET", "/api/health")
@@ -465,7 +546,7 @@ def is_same_service(port: int, *, reject_stale=False) -> bool:
                 and payload.get("instance_id") == TOOL_INSTANCE_ID
                 and (payload.get("version"), payload.get("protocol")) != (APP_VERSION, PROTOCOL_VERSION)):
             raise RuntimeError(f"端口 {port} 正在运行此工具的旧版本。请关闭原启动器窗口后重新打开。")
-        return (
+        matches = (
             payload.get("service_id") == SERVICE_ID
             and payload.get("version") == APP_VERSION
             and payload.get("protocol") == PROTOCOL_VERSION
@@ -473,22 +554,25 @@ def is_same_service(port: int, *, reject_stale=False) -> bool:
             and payload.get("status") == "ready"
             and payload.get("local_only") is True
         )
+        if matches and info is not None:
+            info.update(payload)
+        return matches
     except (OSError, ValueError, json.JSONDecodeError, http.client.HTTPException):
         return False
     finally:
         connection.close()
 
 
-def select_server(start_port=DEFAULT_PORT, end_port=LAST_PORT) -> Tuple[int, Optional[LocalServer], bool]:
+def select_server(start_port=DEFAULT_PORT, end_port=LAST_PORT, *, info=None) -> Tuple[int, Optional[LocalServer], bool]:
     for candidate in range(start_port, end_port + 1):
-        if candidate > 0 and is_same_service(candidate, reject_stale=True): return candidate, None, True
+        if candidate > 0 and is_same_service(candidate, reject_stale=True, info=info): return candidate, None, True
     for candidate in range(start_port, end_port + 1):
         try:
             server = LocalServer((HOST, candidate), RequestHandler)
             return server.server_port, server, False
         except OSError as error:
             if error.errno != errno.EADDRINUSE: raise
-            if is_same_service(candidate, reject_stale=True): return candidate, None, True
+            if is_same_service(candidate, reject_stale=True, info=info): return candidate, None, True
     raise RuntimeError("8766–8775 端口均不可用，未启动本地服务。")
 
 
@@ -506,27 +590,119 @@ def _default_application():
                        settings_path=runtime / "settings.json", discovery_root=Path.home())
 
 
+# Only an explicit "absent" permits opening another tab. A failed Apple
+# event (including the first macOS Automation prompt) is inconclusive.
+FOCUS_SCRIPT = """
+function run(argv) {
+    const base = argv[0], marker = "#tower-" + argv[1];
+    const roots = [base, base.replace("127.0.0.1", "localhost")];
+    let previous = null, uncertain = false;
+
+    function select(match, refresh) {
+        const {browser, win, index, safari} = match;
+        const tab = win.tabs[index];
+        if (tab.url() !== match.url) return "changed";
+        if (safari) win.currentTab = tab;
+        else win.activeTabIndex = index + 1;
+        if (!safari && win.minimized()) win.minimized = false;
+        win.index = 1;
+        browser.activate();
+        if (refresh) {
+            if (safari) {
+                const root = match.url.split("#")[0].replace(/index[.]html$/, "");
+                tab.url = match.url.startsWith(root + "index.html") ? root : root + "index.html";
+            }
+            else tab.reload();
+        }
+        return "focused";
+    }
+
+    // A headless Chrome process can report running but never answer Apple
+    // events. Address the actual GUI process, not an arbitrary bundle instance.
+    ObjC.import("AppKit");
+    const workspace = $.NSWorkspace.sharedWorkspace;
+    const preferred = workspace.URLForApplicationToOpenURL($.NSURL.URLWithString(base));
+    const supported = ["com.microsoft.edgemac", "com.google.Chrome", "com.apple.Safari"];
+    const browsers = workspace.runningApplications.js.filter(app =>
+        Number(app.activationPolicy) === 0 && supported.includes(ObjC.unwrap(app.bundleIdentifier)));
+    const isDefault = app => Number(app.bundleURL.isEqual(preferred));
+    browsers.sort((a, b) => isDefault(b) - isDefault(a));
+    for (const app of browsers) {
+        try {
+            const browser = Application(Number(app.processIdentifier));
+            const safari = ObjC.unwrap(app.bundleIdentifier) === "com.apple.Safari";
+            for (const win of browser.windows()) {
+                const urls = win.tabs.url();
+                for (let index = 0; index < urls.length; index++) {
+                    const url = urls[index];
+                    if (!url || !roots.includes(url.split("#")[0].replace(/index[.]html$/, ""))) continue;
+                    const match = {browser, win, index, url, safari};
+                    if (url.endsWith(marker)) return select(match, false);
+                    if (argv[2] === "cold") return select(match, true);
+                    if (!previous) previous = match;
+                }
+            }
+        } catch (error) {
+            uncertain = true;
+        }
+    }
+    if (previous) return select(previous, argv[2] === "detached");
+    return uncertain ? "unknown" : "absent";
+}
+"""
+
+
+def open_tool_page(address, session_id, *, cold, pages):
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["osascript", "-l", "JavaScript", "-e", FOCUS_SCRIPT,
+                 address, session_id, "cold" if cold else ("live" if pages else "detached")],
+                capture_output=True, text=True, timeout=6)
+            outcome = result.stdout.strip() if result.returncode == 0 else "unknown"
+        except (OSError, subprocess.TimeoutExpired):
+            outcome = "unknown"
+        if outcome == "focused":
+            print("已唤起现有工具页。", flush=True)
+            return
+        if outcome != "absent":
+            print("无法确认工具页状态，未重复打开。请检查系统设置中的自动化权限，或手动切换至工具页。", flush=True)
+            return
+    if pages:
+        print("已有工具页连接，请切换至该页面。", flush=True)
+        return
+    webbrowser.open(address)
+
+
 def main():
     parser = argparse.ArgumentParser(description="塔占比修改及增加Btile工具本地服务")
     parser.add_argument("--open", action="store_true", help="在浏览器打开工具")
     args = parser.parse_args()
-    port, server, reused = select_server()
-    address = "http://{}:{}/".format(HOST, port)
-    if reused:
-        print("已复用本地服务：{}".format(address), flush=True)
-        if args.open:
-            webbrowser.open(address)
-        return 0
-    try:
-        # Recovery and discovery finish before the page can observe this
-        # process.  A failed initialization closes the reserved socket.
-        server.application = _default_application()
-    except Exception:
-        server.server_close()
-        raise
-    print("本地服务已启动：{}".format(address), flush=True)
-    if args.open:
-        webbrowser.open(address)
+    # Coalesce simultaneous launcher clicks, including the interval before
+    # the first service can answer /api/health. No persistent lock file.
+    with open(__file__, "rb") as launcher:
+        try:
+            fcntl.flock(launcher, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("启动器正在处理上一次打开请求。", flush=True)
+            return 0
+        info = {}
+        port, server, reused = select_server(info=info)
+        address = "http://{}:{}/".format(HOST, port)
+        if reused:
+            print("已复用本地服务：{}".format(address), flush=True)
+            if args.open:
+                open_tool_page(address, info["session_id"], cold=False, pages=info["pages"])
+            return 0
+        try:
+            server.application = _default_application()
+            print("本地服务已启动：{}".format(address), flush=True)
+            if args.open:
+                open_tool_page(address, server.session_id, cold=True, pages=0)
+        except Exception:
+            server.server_close()
+            raise
+
     def request_stop(_signum, _frame):
         raise KeyboardInterrupt
     previous_term_handler = signal.signal(signal.SIGTERM, request_stop)

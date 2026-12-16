@@ -1691,8 +1691,7 @@ class SyncService:
                         )
                         return
                     jobs += 1
-                    job = self.repository.get(name)
-                    sync_root = job.directory / "sync"
+                    sync_root = self.repository.root / name / "sync"
                     try:
                         with directory_fd(sync_root) as sync_fd, os.scandir(sync_fd) as plans:
                             for plan_entry in plans:
@@ -1700,7 +1699,7 @@ class SyncService:
                                 if not PLAN_PATTERN.fullmatch(plan_id) or not plan_entry.is_dir(follow_symlinks=False):
                                     continue
                                 yielded += 1
-                                yield job, plan_id
+                                yield self.repository.get(name), plan_id
                                 if yielded >= max_plans:
                                     self._diagnose(
                                         "sync_plan_scan_truncated",

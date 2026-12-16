@@ -290,7 +290,7 @@ class ParameterFlow:
                 progress(**terminal)
 
         try:
-            threading.Thread(target=run, name=task_id, daemon=True).start()
+            threading.Thread(target=run, name=task_id, daemon=False).start()
         except Exception:
             progress(status='failed', phase='failed', error={'code': 'parameter_busy', 'message': '无法启动处理，请重新计算。'})
 
@@ -306,7 +306,7 @@ class ParameterFlow:
         if not target.is_file():
             target = root / 'csv' / 'config_level.csv'
         jobs = []
-        for job in self.app.recent_jobs:
+        for job in self.app.repository.history_records():
             try:
                 state = job.snapshot()
                 label = datetime.fromtimestamp(state['updated_at_ns'] / 1_000_000_000).strftime('%m-%d %H:%M')
@@ -398,7 +398,7 @@ class ParameterFlow:
 
     def _artifact_index(self, progress=None):
         index = {('sources',): {}, ('all_artifacts',): [], ('progress',): progress}
-        jobs = list(self.app.recent_jobs)
+        jobs = self.app.repository.history_records()
         for number, job in enumerate(jobs):
             if progress:
                 progress(phase='indexing', completed=number, total=len(jobs), current_filename=job.job_id)

@@ -62,6 +62,13 @@ class FaultingRecoverySyncService(RecoveringSyncService):
 
 
 class ServerLifecycleTests(ApiContractCase):
+    def test_stale_page_connection_rejects_token_and_closes_unread_body(self):
+        self.start_server()
+        response = self.request("POST", "/api/page", json_body={}, headers={"X-CSRF-Token": "stale"})
+        self.assert_error(response, 403, "csrf_failed")
+        self.assertEqual(response[1].get("connection"), "close")
+        self.assertEqual(self.request("GET", "/api/health")[2]["pages"], 0)
+
     def test_dual_sync_and_same_content_issue_exact_confirmed_repository_directories(self):
         self._confirmed_bindings()
         application = self.start_server(sync_service=SyncService(self.repository,self.settings_path))
@@ -125,7 +132,31 @@ class ServerLifecycleTests(ApiContractCase):
         self.assertEqual(payload["local_only"], True)
         self.assertEqual(headers["x-frame-options"], "SAMEORIGIN")
 
-    def test_startup_marks_job_and_template_active_states_interrupted_without_auto_resume(self):
+    def test_bootstrap_and_history_do_not_verify_or_mutate_old_jobs(self):
+        raw, plan = synthetic()
+        jobs = []
+        for name in ('first', 'second'):
+            job = self.repository.create([InputSnapshot(raw, "tower_m.bytes")])
+            key = next(iter(job.snapshot()['templates']))
+            job.register_output(key, rewrite_template(raw, plan, name), plan, name)
+            job.set_status("succeeded")
+            jobs.append(job)
+        before = [(job.directory/'state.json').read_bytes() for job in jobs]
+        with patch.object(self.repository, '_recover', wraps=self.repository._recover) as recover:
+            self.start_server()
+            self.assertEqual(self.request('GET', '/api/bootstrap')[2]['recent_jobs'], [])
+            self.assertEqual(len(self.request('GET', '/api/history')[2]['recent_jobs']), 2)
+            self.assertEqual(len(self.request('GET', '/api/parameters/context')[2]['jobs']), 2)
+            recover.assert_not_called()
+            for _ in range(2):
+                response = self.request('GET', '/api/jobs/' + jobs[0].job_id)[2]
+                self.assertTrue(response['has_unexported'])
+                self.assertEqual(response['status'], 'succeeded')
+            self.assertEqual(recover.call_count, 1)
+            self.assertEqual(recover.call_args.args[0].job_id, jobs[0].job_id)
+        self.assertEqual(before, [(job.directory/'state.json').read_bytes() for job in jobs])
+
+    def test_first_open_marks_old_active_states_interrupted_without_auto_resume(self):
         raw, _ = synthetic()
         job = self.repository.create([InputSnapshot(raw, "tower_m.bytes")])
         key = next(iter(job.snapshot()["templates"]))
@@ -170,7 +201,7 @@ class ServerLifecycleTests(ApiContractCase):
         healthy = self.repository.create([InputSnapshot(raw + b"\x78\x01", "healthy_m.bytes")])
         (broken.directory / "state.json").write_text("[]", encoding="utf-8")
         self.start_server()
-        bootstrap = self.request("GET", "/api/bootstrap")[2]
+        bootstrap = self.request("GET", "/api/history")[2]
         recent = {row["job_id"]: row for row in bootstrap["recent_jobs"]}
         self.assertIn(healthy.job_id, recent)
         self.assertNotIn(broken.job_id, recent)

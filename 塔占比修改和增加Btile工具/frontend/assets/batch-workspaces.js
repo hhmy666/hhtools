@@ -301,8 +301,7 @@
     return {create,load,leave,activate,updateSplit,renderExecution,renderDeliveryControls,invalidateDeliverySettings,previewAll,downloadAll,isOpen:()=>Boolean(workspace),
       async initialize(bootstrap,settings){renderExecution(bootstrap.execution);node('workspace-export-directory').value=settings.exportRoot||'';const id=remembered('tower-current-workspace');if(WORKSPACE.test(id))await load(id);},
       refresh,workspace:()=>workspace,
-      async refreshHistory(){try{const data=await request('/api/workspaces');this.renderHistory(data.workspaces||[]);}catch(error){notify(`分批记录暂未更新：${error.message}`,'error');}},
-      renderHistory(rows){const history=rows||[];node('workspace-history').hidden=!history.length;node('workspace-history-list').innerHTML=history.map(row=>`<button class="workspace-history-item" type="button" data-open-workspace="${escape(row.workspace_id)}"><strong>${escape(row.label||'批次组')} · ${row.jobs?.length||row.batch_count||0}批</strong><span>${progressView(row).completed}/${progressView(row).total} · 查看全部批次</span></button>`).join('');},
+      renderHistory(rows){const history=rows||[];node('workspace-history').hidden=!history.length;node('workspace-history-list').innerHTML=history.map(row=>`<button class="workspace-history-item" type="button" data-open-workspace="${escape(row.workspace_id)}"><strong>${escape(row.label||'批次组')} · ${row.jobs?.length||row.batch_count||0}批</strong><span>${row.input_count} 个模板 · 查看全部批次</span></button>`).join('');},
     };
   }
   return {splitCounts,resolveBatchCount,embeddingContext,frameUrl,storageKey,progressView,acceptFrameEvent,exportTaskResult,mountEmbeddedLayout,createController};

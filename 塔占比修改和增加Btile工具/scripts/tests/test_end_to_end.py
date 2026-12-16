@@ -260,7 +260,7 @@ class TowerReducerEndToEndTests(ApiContractCase):
         restarted_repository = JobRepository(self.runtime_root / "任务")
         self.repository = restarted_repository
         self.start_real_server(repository=restarted_repository)
-        status, _, bootstrap, raw = self.request("GET", "/api/bootstrap")
+        status, _, bootstrap, raw = self.request("GET", "/api/history")
         self.assertEqual(status, 200, raw[:1000])
         self.assertIn(job_id, {row["job_id"] for row in bootstrap["recent_jobs"]})
         self.assertFalse(bootstrap["recovery"]["sync_locked"])

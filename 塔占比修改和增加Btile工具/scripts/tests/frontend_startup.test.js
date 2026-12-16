@@ -8,20 +8,20 @@ const source = fs.readFileSync(path.join(__dirname, "../../frontend/assets/app.j
 const startup = source.slice(source.indexOf("async function initialize("),
   source.indexOf("\nfunction updateSelectedFiles("));
 
-function page({request, jobId = "", loadJob = async () => {}}) {
+function page({request, jobId = "", loadJob = async () => {}, session = ""}) {
   const statuses = [];
   const notices = [];
   const removed = [];
   const state = {currentJobId: jobId};
   const context = {
-    state, loadJob, AbortController,
-    window: {setTimeout: callback => { queueMicrotask(callback); }, clearTimeout() {}},
+    state, loadJob, AbortController, connectPage() {},
+    window: {history: {replaceState: (_, title, hash) => {state.marker = hash;}}, setTimeout: callback => { queueMicrotask(callback); }, clearTimeout() {}},
     asObject: value => value, asText: value => value,
     apiRequest: request,
     setServiceStatus: status => statuses.push(status),
     showToast: message => notices.push(message),
     renderHistory() {}, loadSettings: async () => {},
-    safeStorage: {remove: key => removed.push(key)}
+    safeStorage: {get: () => session, set() {}, remove: key => removed.push(key)}
   };
   vm.runInNewContext(startup, context);
   return {initialize: context.initialize, statuses, notices, removed, state};
@@ -75,4 +75,23 @@ test("a stalled bootstrap request is aborted before retrying", async () => {
   await screen.initialize();
   assert.equal(requests, 2);
   assert.deepEqual(screen.statuses, ["is-online"]);
+});
+
+test("a new process ignores both stale pointers without opening old templates", async () => {
+  const calls = [];
+  const screen = page({request: async () => ({...ready, session_id:"new"}),
+    session:"old", jobId:"old-job", loadJob: async id => calls.push(id)});
+  await screen.initialize();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(screen.removed, ["tower-reducer-current-job", "tower-current-workspace"]);
+});
+
+test("refresh in the same process navigates back to the current job", async () => {
+  const calls = [];
+  const screen = page({request: async () => ({...ready, session_id:"same"}),
+    session:"same", jobId:"active-job", loadJob: async (id, navigate) => calls.push([id, navigate])});
+  await screen.initialize();
+  assert.equal(screen.state.marker, "#tower-same");
+  assert.deepEqual(calls, [["active-job", true]]);
+  assert.deepEqual(screen.removed, []);
 });

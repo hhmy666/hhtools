@@ -22,6 +22,48 @@ def app_module():
 
 
 class LauncherTests(unittest.TestCase):
+    def test_last_page_grace_survives_reload_and_other_open_pages(self):
+        stopped = threading.Event()
+        lifetime = app_module().PageLifetime(stopped.set, grace=0.1)
+        self.addCleanup(lifetime.close)
+        self.assertTrue(lifetime.attach())
+        lifetime.detach()
+        self.assertTrue(lifetime.attach())
+        self.assertTrue(lifetime.attach())
+        lifetime.detach()
+        self.assertFalse(stopped.wait(0.2))
+        lifetime.detach()
+        self.assertTrue(stopped.wait(1))
+        self.assertFalse(lifetime.attach())
+
+    def test_browser_lookup_only_opens_on_confirmed_absence(self):
+        app = app_module()
+        for result, pages, opens in [('focused', 0, False), ('focused', 1, False),
+                                     ('unknown', 0, False), ('changed', 1, False),
+                                     ('absent', 1, False), ('absent', 0, True)]:
+            with self.subTest(result=result, pages=pages), patch.object(sys, 'platform', 'darwin'), \
+                    patch.object(app.subprocess, 'run') as lookup, patch.object(app.webbrowser, 'open') as new:
+                lookup.return_value.returncode = 0
+                lookup.return_value.stdout = result
+                app.open_tool_page('http://127.0.0.1:8766/', 'test', cold=False, pages=pages)
+                lookup.assert_called_once()
+                self.assertEqual(new.called, opens)
+
+    def test_first_automation_timeout_does_not_create_another_tab(self):
+        app = app_module()
+        with patch.object(sys, 'platform', 'darwin'), patch.object(app.subprocess, 'run',
+                side_effect=app.subprocess.TimeoutExpired('osascript', 6)), patch.object(app.webbrowser, 'open') as new:
+            app.open_tool_page('http://127.0.0.1:8766/', 'test', cold=True, pages=0)
+            new.assert_not_called()
+
+    def test_concurrent_click_does_not_start_a_second_service(self):
+        app = app_module()
+        with open(app.__file__, 'rb') as guard, patch.object(sys, 'argv', ['app.py', '--open']), \
+                patch.object(app, 'select_server') as select_server:
+            app.fcntl.flock(guard, app.fcntl.LOCK_EX)
+            self.assertEqual(app.main(), 0)
+            select_server.assert_not_called()
+
     def test_launcher_is_executable_and_invokes_local_app(self):
         launcher = TOOL_ROOT / "启动塔占比修改及增加Btile工具.command"
         self.assertTrue(launcher.is_file())
@@ -160,6 +202,7 @@ class LauncherTests(unittest.TestCase):
         events = []
 
         class FakeServer:
+            session_id = "test"
             application = None
 
             def serve_forever(self):
@@ -181,7 +224,7 @@ class LauncherTests(unittest.TestCase):
 
         with patch.object(app, "select_server", return_value=(8766, server, False)), \
                 patch.object(app, "_default_application", side_effect=initialize), \
-                patch.object(app.webbrowser, "open", side_effect=opened), \
+                patch.object(app, "open_tool_page", side_effect=lambda address, *args, **kwargs: opened(address)), \
                 patch.object(sys, "argv", ["app.py", "--open"]):
             self.assertEqual(app.main(), 0)
         self.assertEqual(events[0][0], "initialized")
@@ -193,6 +236,7 @@ class LauncherTests(unittest.TestCase):
         app = app_module()
 
         class FakeServer:
+            session_id = "test"
             application = None
             closed = False
 

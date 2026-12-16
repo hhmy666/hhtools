@@ -453,9 +453,11 @@ class BatchWorkspaces:
         for child in state['jobs']:
             total, done, status, error, template_count = child['input_count'], 0, 'preparing', child.get('error'), 0
             revision = None
+            unexported = False
             if child['job_id']:
                 try:
                     snapshot = self.application.repository.get(child['job_id']).snapshot()
+                    unexported = self.application.has_unexported(snapshot)
                     status, revision = snapshot['status'], snapshot['revision']
                     by_sha = {row['source_sha256']: row for row in snapshot['templates'].values()}
                     template_count = len(by_sha)
@@ -469,7 +471,7 @@ class BatchWorkspaces:
                 status = 'preparation_failed'
             terminal = status in _TERMINAL_JOBS
             jobs.append({'job_id': child['job_id'], 'label': child['label'], 'index': child['index'],
-                         'status': status, 'revision': revision, 'input_count': total,
+                         'status': status, 'revision': revision, 'input_count': total, 'has_unexported': unexported,
                          'template_count': template_count, 'progress': _progress(done, total, terminal), 'error': error})
             completed += done
             running += status in ACTIVE_STATES - {'created', 'queued'}
@@ -522,17 +524,11 @@ class BatchWorkspaces:
         for path in self.root.iterdir():
             if _WORKSPACE_RE.fullmatch(path.stem) and path.suffix == '.json':
                 try:
-                    state = self._state(path.stem)
-                    candidates.append((state.get('updated_at_ns', 0), state['workspace_id']))
+                    state = self._load(path.stem)
+                    candidates.append({key: state[key] for key in ('updated_at_ns', 'workspace_id', 'label', 'batch_count', 'input_count')})
                 except Exception:
                     continue
-        result = []
-        for _, workspace_id in sorted(candidates, reverse=True)[:min(limit, 200)]:
-            try:
-                result.append(self.get(workspace_id))
-            except Exception:
-                continue
-        return result
+        return sorted(candidates, key=lambda row: row['updated_at_ns'], reverse=True)[:min(limit, 200)]
 
     def attach(self, workspace_id, payload):
         """Retain an existing child when another independently configured job joins."""
@@ -774,7 +770,7 @@ class BatchWorkspaces:
                 progress(status='failed', phase='failed', error=error,
                          expires_at=float(self.application.clock()) + PLAN_TTL_SECONDS)
         try:
-            threading.Thread(target=run, name=task_id, daemon=True).start()
+            threading.Thread(target=run, name=task_id, daemon=False).start()
         except Exception:
             if plan is not None:
                 self.application._finish_plan(self.application._export_plans, payload['plan_id'], plan, reusable=True)
