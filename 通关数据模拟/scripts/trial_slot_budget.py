@@ -44,12 +44,14 @@ def plan_shortest_triples(state, candidates, first_clicks=None):
         targets[labels[pos]].append(1 << pos)
     for label, options in targets.items():
         needed = 3 - state.bag[label]
-        if needed <= free and sum(bool(mask & first_mask) for mask in options) >= 1 and len(options) >= needed:
+        if needed <= free and len(options) >= needed and any(mask & first_mask for mask in options):
             shortest = min(shortest, needed)
 
     for pos, cells in enumerate(state.exposed_cells):
+        if cells < 2 or state.tower_for[pos] is not None:
+            continue
         bit = 1 << pos
-        if cells < 2 or not remaining & bit or playable & bit or state.tower_for[pos] is not None:
+        if not remaining & bit or playable & bit:
             continue
         label = labels[pos]
         if 3 - state.bag[label] > shortest:
@@ -122,8 +124,10 @@ def visible_complexity(state, candidates):
     return (0 if kinds <= 5 else 1 if kinds <= 8 else 2), sparse
 
 
-def slot_weights(state, priorities, tower_bias=None, *, perception=None, miss_draw=None, profile_blend=None, **options):
-    candidates = state.choices()
+def slot_weights(state, priorities, tower_bias=None, *, perception=None, miss_draw=None, profile_blend=None,
+                 candidates=None, **options):
+    if candidates is None:
+        candidates = state.choices()
     legal = _eligible_clicks(state, candidates)
     length, routes = plan_shortest_triples(state, candidates, legal)
     goal = getattr(state, "slot_goal", None)

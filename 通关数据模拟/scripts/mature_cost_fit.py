@@ -1,8 +1,10 @@
 """Robust joint absolute and within-level cost fitting, with family-held-out selection."""
 
 from collections import defaultdict
-from math import log1p
-from statistics import fmean, pstdev
+from math import log1p, fsum
+from statistics import fmean, pvariance
+from decimal import Decimal, localcontext
+from fractions import Fraction
 
 from cost_model import solve
 from mature_cohorts import mature_rows
@@ -52,11 +54,20 @@ def raw_cost(row):
     return row["models"]["slot_budget"]["simulated_mean_cost"]
 
 
+def _population_scale(column):
+    # Round once after the square root. Older pstdev implementations round
+    # the variance to binary64 first, changing frozen training weights.
+    variance = pvariance(map(Fraction, column))
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return float((Decimal(variance.numerator) / variance.denominator).sqrt()) or 1
+
+
 def fit_residual(vectors, residual, penalty, *, pairs=(), pair_weight=0, scale=100):
     n = len(vectors)
     columns = list(zip(*vectors, strict=True))
     means = [fmean(col) for col in columns]
-    scales = [pstdev(col) or 1 for col in columns]
+    scales = [_population_scale(col) for col in columns]
     bounds = [(min(col), max(col)) for col in columns]
     design = [(1.0, *((x - mean) / spread for x, mean, spread in zip(values, means, scales, strict=True)))
               for values in vectors]
@@ -72,7 +83,7 @@ def fit_residual(vectors, residual, penalty, *, pairs=(), pair_weight=0, scale=1
         matrix = [[0.0] * size for _ in range(size)]
         rhs = [0.0] * size
         for x, y, base_weight in equations:
-            error = y - sum(a * b for a, b in zip(x, beta, strict=True))
+            error = y - fsum(a * b for a, b in zip(x, beta, strict=True))
             weight = base_weight / max(scale, abs(error))
             for i, value in enumerate(x):
                 v = value * weight
@@ -91,7 +102,7 @@ def residual_prediction(values, model):
     means, scales, bounds, beta = model
     x = [(min(high, max(low, val)) - mean) / spread for val, mean, spread, (low, high) in
          zip(values, means, scales, bounds, strict=True)]
-    return beta[0] + sum(coef * val for coef, val in zip(beta[1:], x, strict=True))
+    return beta[0] + fsum(coef * val for coef, val in zip(beta[1:], x, strict=True))
 
 
 def _cost_anchor(row, share):

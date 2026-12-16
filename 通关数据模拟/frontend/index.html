@@ -93,7 +93,7 @@
                   <thead><tr>
                     <th scope="col">输入的 ID</th><th scope="col">实际关卡 ID</th><th scope="col">模板 ID</th>
                     <th scope="col">副本号</th><th scope="col">最终参数</th><th scope="col">参数来源</th>
-                    <th scope="col">状态</th><th scope="col">操作</th>
+                    <th scope="col">状态</th><th scope="col">操作</th><th scope="col">指定投放关位</th>
                   </tr></thead>
                   <tbody></tbody>
                 </table>
@@ -112,6 +112,10 @@
               <div class="unit-field"><input id="trials" type="number" value="1000" min="1000" max="20000" step="1" required aria-describedby="trials-hint"><span aria-hidden="true">局</span></div>
               <p class="hint" id="trials-hint" aria-live="polite"></p>
             </div>
+            <div class="form-field">
+              <label for="simulation-seed">模拟随机种子（选填）</label>
+              <input id="simulation-seed" type="text" inputmode="numeric" pattern="[0-9]{1,19}" maxlength="19" placeholder="留空独立抽样，填相同值复算">
+            </div>
             <fieldset class="target-field">
               <legend>查找 FUUU 档位的关卡位置范围</legend>
               <div class="level-range-grid">
@@ -126,41 +130,36 @@
               </div>
               <p class="sr-only" id="level-range-hint">可留空，按全部关卡位置查询。</p>
             </fieldset>
-            <fieldset class="target-field">
-              <legend>参数推荐目标</legend>
-              <div class="target-grid">
-                <label class="sr-only" for="target-metric">目标指标</label>
-                <select id="target-metric" aria-describedby="target-hint">
-                  <option value="">不指定目标</option>
-                  <option value="mean_cost">预期人均消耗</option>
-                  <option value="naked_win_rate">预期裸胜率</option>
+            <fieldset id="recommend" class="target-field" hidden disabled>
+              <legend>推荐目标</legend>
+              <div class="goal-line">
+                <select id="target-metric" aria-label="主目标">
+                  <option value="mean_cost">人均消耗</option>
+                  <option value="naked_win_rate">裸胜率 %</option>
+                  <option value="mean_duration_seconds">时长（秒）</option>
                 </select>
-                <div id="target-value-group" class="unit-field" hidden>
-                  <label class="sr-only" for="target-value">目标值</label>
-                  <input id="target-value" aria-describedby="target-hint" type="number" inputmode="decimal" min="0" step="any" placeholder="输入目标值">
-                  <span id="target-unit" aria-hidden="true"></span>
+                <input id="target-value" aria-label="目标值或下限" type="number" min="0" step="any" placeholder="值或下限" required>
+                <input id="target-max" aria-label="目标上限" type="number" min="0" step="any" placeholder="上限可空">
+              </div>
+              <label for="search-mode">搜索方式</label>
+              <select id="search-mode">
+                <option value="quick">快速 · 默认初筛 12 / 复核 5</option>
+                <option value="smart">智能 · 默认初筛 64 / 复核 8</option>
+                <option value="deep">深度 · 默认初筛 224 / 复核 12</option>
+              </select>
+              <p class="hint" id="budget-hint"></p>
+              <details class="advanced" id="advanced">
+                <summary>参数限制、辅助目标与预算 <svg aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+                <div id="limit-list" class="hint"></div>
+                <div id="search-fields"></div>
+                <strong>辅助目标（可选）</strong>
+                <div id="auxiliary"></div>
+                <div class="level-range-grid">
+                  <label>初筛上限<input id="candidate-budget" type="number" min="1" max="500"></label>
+                  <label>正式复核上限<input id="review-count" type="number" min="1" max="20"></label>
                 </div>
-              </div>
-              <p class="hint" id="target-hint">未提供副本参数时，可设定目标来比较并推荐参数。</p>
+              </details>
             </fieldset>
-            <details class="advanced" id="advanced">
-              <summary>参数范围与种子 <svg aria-hidden="true"><use href="#i-chevron"/></svg></summary>
-              <div class="range-grid">
-                <span></span><span class="range-heading">最小值</span><span class="range-heading">最大值</span>
-                <span>A 单图案组数</span>
-                <input aria-label="A 单图案组数最小值" id="a_min" type="number" min="1" max="100" step="1" value="1" required>
-                <input aria-label="A 单图案组数最大值" id="a_max" type="number" min="1" max="100" step="1" value="4" required>
-                <span>B 单图案组数</span>
-                <input aria-label="B 单图案组数最小值" id="b_min" type="number" min="1" max="100" step="1" value="1" required>
-                <input aria-label="B 单图案组数最大值" id="b_max" type="number" min="1" max="100" step="1" value="4" required>
-                <span>Lucky</span>
-                <input aria-label="Lucky 最小值" id="luck_min" type="number" min="0" max="500" step="1" placeholder="默认">
-                <input aria-label="Lucky 最大值" id="luck_max" type="number" min="0" max="500" step="1" placeholder="默认">
-                <span>随机种子</span>
-                <input aria-label="随机种子最小值" id="seed_min" type="number" min="0" max="31" step="1" placeholder="0">
-                <input aria-label="随机种子最大值" id="seed_max" type="number" min="0" max="31" step="1" placeholder="31">
-              </div>
-            </details>
             <div class="run-bar">
               <button class="button button-secondary" id="back-import" type="button">返回导入</button>
               <div class="model-status" id="model-status">
@@ -181,6 +180,7 @@
       <div class="panel-heading">
         <h2 id="results-title" tabindex="-1">模拟结果</h2>
         <p class="hint" id="results-count"></p>
+        <button type="button" class="text-button" id="save-results" hidden>导出预测记录</button>
         <button class="button button-secondary" id="back-settings" type="button">返回设置</button>
       </div>
       <div class="job-status" id="job-status" role="status" hidden>
@@ -190,6 +190,8 @@
         </div>
         <progress id="job-progress" max="100" aria-label="模拟进度"></progress>
         <p class="hint" id="progress-detail"></p>
+        <button type="button" class="text-button" id="pause-job" hidden>暂停</button>
+        <button type="button" class="text-button" id="cancel-job" hidden>终止模拟</button>
         <button class="button button-secondary" id="retry-job" type="button" hidden>继续检查进度</button>
       </div>
       <div class="result-notice" id="result-notice" role="status" hidden></div>
@@ -256,7 +258,7 @@
       <form method="dialog"><button class="button button-quiet icon-button" aria-label="关闭消耗口径"><svg aria-hidden="true"><use href="#i-close"/></svg></button></form>
     </div>
     <div class="help-body">
-      <p>每套副本参数的首局资源总消耗除以该副本的模拟首局数。每局累计实际消耗的生命、道具和复活，并按线上权重折算。一次金币复活按复活道具计价。</p>
+      <p>每套副本参数的首局资源总消耗除以该副本的模拟首局数。生命、道具、复活和无限扩容按动作折算，最终预测另有模型校准，分项合计可能不同。一次金币复活按复活道具计价。</p>
       <p>配有线上消耗校准模型时，显示校准后的首局人均消耗。</p>
     </div>
   </dialog>
@@ -276,14 +278,18 @@
       </section>
       <section>
         <h3>设置模拟</h3>
-        <p>提供参数时按每组指定参数模拟。缺少参数时，工具会在 A、B 单图案组数各 1–4 的范围内取样。可以调整范围和随机种子，也可以用预期人均消耗或裸胜率作为推荐目标。</p>
+        <p>有参数的副本直接模拟。需要推荐时，在导入预览中清空该行参数并保存。未配置的模板可修改关位和副本号。主目标只填一个值即可，填上限则按区间评估。时长目标单位为秒。</p>
         <p>关卡区间可留空，只用于在 config_level_list 中定位 FUUU 档位，不筛除导入内容。按输入的关卡 ID 查询；找不到或无法唯一确定时使用第 1 档，不关联价值测试表。</p>
+        <p>新模板可在预览点「修改」指定投放关位和副本。200–10000 关普通首局按关位读取幸运值档位。关位缺失时使用旧路径估算，结果中会标明。</p>
+        <p>A、B 默认每种 1–4 组，自动模式允许全部合法种类。指定范围按图案种类计，零占位填 0。发牌 Seed 可选 0–31。Lucky 默认 100，策略沿用原配置。无塔的 Lucky 范围仅取其中最接近 100 的值。</p>
+        <p>发牌 Seed 是参数第二段。模拟随机种子控制机器人抽样，留空时每次重新抽样。快速搜索沿用原初筛。智能和深度会追加邻域探索和精筛，均按设置局数独立复核。消耗或裸胜率单点目标沿用历史排序，区间和组合目标按复核值排序。首选不一定是复核值最近的一组。</p>
+        <p>结果内可复制参数、同样本复算或换样本复测。换样本可能改变预测。历史同类误差来自第六轮独立验收，同副本、关段及有无塔分类，少于 10 组不显示均值。它无法表示单关的误差范围。关闭页面前可导出 JSON 留档。</p>
         <p>每套参数的画像数依据模型中可用的画像及模拟局数计算，结果表显示该次实际覆盖的画像数。</p>
       </section>
       <section>
         <h3>查看结果</h3>
-        <p>结果首列展示关卡 ID，模板与副本分别列出。裸胜率采用零消耗首局通关数 ÷ 未使用无限扩容的首局进入数；当前模拟未接入无限扩容，因此分母为模拟首局数。模型和抽样信息会随结果一起显示。</p>
-        <p>推荐方案继续按距目标的差值排序。距首选的目标偏差相差不超过目标消耗的 1%（至少 1），或裸胜率目标偏差相差不超过 1 个百分点时，提示当前模拟难以区分。这是展示阈值。历史平均误差来自历史回测，不能作为单关误差范围。</p>
+        <p>结果首列展示关卡 ID，模板与副本分别列出。裸胜率采用零消耗首局通关数 ÷ 未使用无限扩容的首局进入数；模型会按历史比例模拟无限扩容。模型和抽样信息会随结果一起显示。</p>
+        <p>推荐顺序取自搜索评分，目标偏差按复核值计算。距首选的目标偏差相差不超过目标消耗的 1%（至少 1），或裸胜率目标偏差相差不超过 1 个百分点时，提示当前模拟难以区分。这是展示阈值。历史平均误差来自历史回测，不能作为单关误差范围。</p>
         <p>幸运值使用旧版 L，按本地 ulinkconfig 的关卡列表和配置匹配 FUUU 档位。没有可用映射时使用档位 1。</p>
         <p>失败 FUUU 为出现无解的失败局中，无解进度超过 50% 的比例。胜利 FUUU 为出现高压的胜利局中，高压次数超过 3 次的比例。没有可计入分母的局时显示短横线。</p>
         <p>人均关卡时长以分钟显示两位小数。看板按 daily_level_duration 累计值 ÷ 用户关卡数汇总，包含同一玩家重复进入；当前模拟每位玩家仅进入一次，时长以既有回放间隔及客户端前台总时长比例估计，尚不包含重复进入的累计。</p>

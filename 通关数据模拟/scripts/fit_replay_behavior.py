@@ -19,8 +19,9 @@ if __package__:
 else:
     from mature_cohorts import mature_level_range
 
-STEP = re.compile(r"(\d+)#(\d+)(?::\d+(?:-\d+)*)?\Z")
-CLICK_PATTERN_SUFFIX = re.compile(r"((?:^|\|)\d+#1:\d+)_[^|]*")
+TARGET = r"[0-9]{1,9}(?:_[0-9]{1,9})?"
+STEP = re.compile(rf"([0-9]{{1,15}})#([0-9]{{1,9}})(?::{TARGET}(?:-{TARGET})*)?\Z")
+PATTERN_SUFFIX = re.compile(r"_[0-9]+")
 # UserActionRecorder writes runtime asset IDs, not the bot's enum.
 PROPS = frozenset({502, 503, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515, 516, 517})
 AUTOMATIC_SPACE = frozenset({601, 708, 801})
@@ -29,10 +30,23 @@ QUANTILES = (.10, .25, .50, .75, .90, .95, .99)
 
 
 def normalize_replay(replay: str | None) -> str:
-    """Keep the original action and tile number, dropping optional click pattern metadata."""
-    if not replay:
-        return ""
-    return CLICK_PATTERN_SUFFIX.sub(r"\1", replay) if "_" in replay else replay
+    """Identity-only key for deduplication and readers that only count assets."""
+    if not replay or "_" not in replay:
+        return replay or ""
+    return "|".join(PATTERN_SUFFIX.sub("", part) if STEP.fullmatch(part) else part
+                    for part in replay.split("|"))
+
+
+def replay_targets(action):
+    """Read each validated target as (TileNum, optional TileId)."""
+    token = action.partition(":")[2]
+    if not token:
+        return ()
+    result = []
+    for target in token.split("-"):
+        number, _, pattern = target.partition("_")
+        result.append((int(number), int(pattern) if pattern else None))
+    return tuple(result)
 
 
 def count(row, name):

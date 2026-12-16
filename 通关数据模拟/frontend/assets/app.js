@@ -27,6 +27,9 @@ const state = {
   fuuuTimer: null,
   pendingFuuu: false,
   renderedRows: 0,
+  rows: [],
+  received: 0,
+  source: null,
 };
 
 function icon(name) {
@@ -355,7 +358,7 @@ function renderImportPreview() {
     edit.addEventListener("click", () => editImportRow(row, entry, index));
     const actions = element("td");
     actions.append(edit);
-    row.append(status, actions);
+    row.append(status, actions, element("td", entry.level_index ?? "自动"));
     return row;
   }));
   byId("preview-count").textContent = rows.length + " 个副本" + (errors ? " · " + errors + " 项待修正" : "");
@@ -376,7 +379,23 @@ function editImportRow(row, entry, index) {
   params.value = entry.parameters;
   params.placeholder = "A|Seed|幸运值|B";
   params.setAttribute("aria-label", "最终副本参数");
-  for (const input of [id, params]) {
+  const position = element("input");
+  position.type = "number";
+  position.min = "1";
+  position.max = "1000000";
+  position.value = entry.level_index ?? "";
+  position.placeholder = "自动";
+  position.setAttribute("aria-label", "指定投放关位");
+  const duplicate = element("input");
+  duplicate.type = "number";
+  duplicate.min = "1";
+  duplicate.max = String(Math.max(entry.duplicate, 10));
+  duplicate.value = entry.duplicate;
+  duplicate.required = true;
+  duplicate.setAttribute("aria-label", "副本号");
+  if (!entry.level_id) row.cells[3].replaceChildren(duplicate);
+  row.cells[8].replaceChildren(position);
+  for (const input of [id, params, position, duplicate]) {
     input.addEventListener("keydown", event => {
       if (event.key === "Enter") {
         event.preventDefault();
@@ -396,8 +415,9 @@ function editImportRow(row, entry, index) {
   }
   save.addEventListener("click", async () => {
     const revision = state.importRevision;
+    if (!position.reportValidity() || (!entry.level_id && !duplicate.reportValidity())) return;
     save.disabled = cancel.disabled = true;
-    const edits = { ...state.rowEdits, [index]: { id: id.value.trim(), parameters: params.value.trim() } };
+    const edits = { ...state.rowEdits, [index]: { id: id.value.trim(), parameters: params.value.trim(), level_index: position.value, duplicate: duplicate.value === String(entry.duplicate) && !state.rowEdits[index]?.duplicate ? undefined : duplicate.value } };
     try {
       const preview = await request("/api/preview", { ...state.importPayload, row_edits: edits });
       if (revision !== state.importRevision) return;
@@ -417,6 +437,13 @@ function editImportRow(row, entry, index) {
   row.cells[0].replaceChildren(id);
   row.cells[4].replaceChildren(params);
   row.cells[7].replaceChildren(save, cancel);
+  if (entry.parameters) {
+    const recommend = element("button","改为推荐");
+    recommend.type = "button";
+    recommend.className = "text-button";
+    recommend.onclick = () => { params.value = ""; save.click(); };
+    row.cells[7].append(recommend);
+  }
   id.focus();
 }
 
@@ -452,6 +479,7 @@ function advanceToSettings() {
     return previewImport();
   }
   if (byId("confirm-import").disabled) return;
+  setupSearch();
   showStep(1);
   refreshFuuu();
 }
@@ -477,32 +505,137 @@ byId("paste").addEventListener("input", () => {
 
 const metric = byId("target-metric");
 const target = byId("target-value");
-metric.addEventListener("change", () => {
-  byId("target-value-group").hidden = !metric.value;
-  target.required = Boolean(metric.value);
-  const isWinRate = metric.value === "naked_win_rate";
-  byId("target-unit").textContent = isWinRate ? "%" : "";
-  target.value = "";
-  if (isWinRate) target.max = 100;
-  else target.removeAttribute("max");
-});
-form.addEventListener("invalid", event => {
-  if (event.target.closest("details")) byId("advanced").open = true;
-}, true);
+const targetMax = byId("target-max");
+const searchMode = byId("search-mode");
+const budgets = {quick:[12,5], smart:[64,8], deep:[224,12]};
+const budget = byId("candidate-budget"), reviews = byId("review-count");
+const axisNames = {a:"A", b:"B", seed:"Seed", luck:"Lucky"};
+const metricLabels = Object.fromEntries([...metric.options].map(o => [o.value,o.text]));
+const goals = {};
+function numeric(label, placeholder) {
+  const field = element("input");
+  field.type = "number";
+  field.min = "0";
+  field.step = "any";
+  field.placeholder = placeholder;
+  field.setAttribute("aria-label", label);
+  return field;
+}
 
-function readRanges() {
-  const ranges = {};
-  for (const [prefix, label] of [["a", "A 单图案组数"], ["b", "B 单图案组数"], ["luck", "Lucky"], ["seed", "随机种子"]]) {
-    const min = byId(prefix + "_min");
-    const max = byId(prefix + "_max");
-    if (min.value && max.value && min.valueAsNumber > max.valueAsNumber) {
-      byId("advanced").open = true;
-      max.focus();
-      throw new Error(label + "的最大值不能小于最小值。");
-    }
-    for (const field of [min, max]) if (field.value) ranges[field.id] = field.valueAsNumber;
+function updateGoals() {
+  const win = metric.value === "naked_win_rate";
+  for (const field of [target,targetMax]) {
+    if (win) field.max = 100;
+    else field.removeAttribute("max");
   }
-  return ranges;
+  for (const [key, label] of Object.entries(metricLabels)) {
+    if (!goals[key]) {
+      const row = element("div");
+      row.className = "goal-line";
+      const lo = numeric(label+"下限","值或下限"), hi = numeric(label+"上限","上限可空");
+      if (key === "naked_win_rate") lo.max = hi.max = 100;
+      row.append(element("span",label),lo,hi);
+      byId("auxiliary").append(row);
+      goals[key] = {row,lo,hi};
+    }
+    const {row,lo,hi} = goals[key];
+    row.hidden = lo.disabled = hi.disabled = key === metric.value;
+    if (row.hidden) lo.value = hi.value = "";
+  }
+}
+metric.onchange = () => { target.value = targetMax.value = ""; updateGoals(); };
+function budgetHint() {
+  const [n,m] = budgets[searchMode.value];
+  budget.placeholder = String(n);
+  const count = budget.valueAsNumber || n;
+  reviews.placeholder = String(Math.min(m,count));
+  byId("budget-hint").textContent = "最多初筛 " + count + " 组，正式复核 " +
+    (reviews.valueAsNumber || Math.min(m,count)) + " 组，每组 " + (byId("trials").value || "—") + " 局";
+}
+searchMode.onchange = () => { budget.value = reviews.value = ""; budgetHint(); };
+for (const el of [budget,reviews,byId("trials")]) el.addEventListener("input",budgetHint);
+
+function setupSearch() {
+  const list = state.preview.rows.filter(r => !r.parameters);
+  byId("recommend").hidden = byId("recommend").disabled = !list.length;
+  if (!list.length) return;
+  updateGoals();
+  budgetHint();
+  const caps = new Map(list.filter(r => r.limits).map(r => [r.template_id, r.limits]));
+  const span = v => v.tiles % 3 ? "无法三消分组" : v.max ? "1–"+v.max : "0";
+  byId("limit-list").replaceChildren(...Array.from(caps, ([id,v]) =>
+    element("div", id+" · 种类 A "+span(v.a)+" / B "+span(v.b))));
+  const canInherit = list.every(r => r.original_parameters);
+  const fields = byId("search-fields");
+  const signature = JSON.stringify([state.importRevision,canInherit,[...caps]]);
+  if (fields.dataset.signature === signature) return;
+  fields.dataset.signature = signature;
+  fields.replaceChildren();
+  for (const [key,label] of Object.entries(axisNames)) {
+    const kinds = key === "a" || key === "b";
+    const sizes = kinds ? [...caps.values()].map(v => v[key].max) : [];
+    const mixed = sizes.includes(0) && sizes.some(Boolean);
+    const row = element("div");
+    row.className = "search-axis";
+    const mode = element("select");
+    mode.id = key+"_mode";
+    mode.setAttribute("aria-label",label+"配置");
+    for (const [name,text] of Object.entries({auto:"自动",fixed:kinds?"指定种数":"指定值",
+          range:kinds?"种类范围":"指定范围",groups:"每种组数",inherit:"继承原值"})) {
+      if (name === "groups" && !kinds) continue;
+      const option = new Option(text,name);
+      option.disabled = (name === "inherit" && !canInherit) ||
+        (mixed && (name === "fixed" || name === "range"));
+      mode.add(option);
+    }
+    if (mixed) byId("limit-list").append(element("div", label+" 占位有无不一，指定统一种类数请分批导入。"));
+    mode.value = kinds ? "groups" : key === "seed" ? "auto" : "fixed";
+    row.append(element("label",label),mode);
+    row.firstChild.htmlFor = mode.id;
+    function fields() {
+      while (row.children.length > 2) row.lastChild.remove();
+      const groups = mode.value === "groups";
+      const fixed = mode.value === "fixed";
+      if (!(fixed || groups || mode.value === "range")) return;
+      const prefix = kinds && !groups ? key+"_kinds" : key;
+      const min = groups || (kinds && sizes.some(Boolean)) ? 1 : 0;
+      const max = groups ? 100 : kinds ? Math.min(19,...sizes) : key==="seed" ? 31 : 500;
+      for (const suffix of fixed ? ["value"] : ["min","max"]) {
+        const first = suffix==="min";
+        const input = numeric(label+" "+mode.selectedOptions[0].text+(fixed?"":first?"下限":"上限"),fixed?"指定值":first?"下限":"上限");
+        Object.assign(input,{id:prefix+"_"+suffix, min, max, step:1, required:true});
+        if (groups) input.value = first ? 1 : 4;
+        if (fixed && key==="luck") input.value = 100;
+        if (key==="seed" && !fixed) input.value = first ? min : max;
+        row.append(input);
+      }
+    }
+    mode.onchange = fields;
+    fields();
+    byId("search-fields").append(row);
+  }
+}
+form.addEventListener("invalid", event => {
+  const details = event.target.closest("details");
+  if (details) details.open = true;
+}, true);
+function readSearch() {
+  if (byId("recommend").disabled) return {};
+  const ranges = {}, auxiliary_targets = {};
+  for (const el of byId("search-fields").querySelectorAll("input,select")) {
+    ranges[el.id] = el.tagName==="SELECT" ? el.value : el.valueAsNumber;
+  }
+  for (const [key,{lo,hi}] of Object.entries(goals)) {
+    if (lo.disabled || (!lo.value && !hi.value)) continue;
+    if (!lo.value) throw new Error("请填写"+metricLabels[key]+"下限。");
+    auxiliary_targets[key] = [lo.valueAsNumber,hi.value ? hi.valueAsNumber : null];
+  }
+  return {target_metric:metric.value, target_value:target.valueAsNumber,target_max:targetMax.value ? targetMax.valueAsNumber : null,
+    auxiliary_targets,ranges,search_mode:searchMode.value,candidate_budget:budget.value,review_count:reviews.value};
+}
+function targetText(key, pair) {
+  const format = v => key==="naked_win_rate" ? formatMetric(v,percentage) : formatMetric(v,minutes);
+  return metricLabels[key].replace(" %","")+" "+[...new Set(pair)].map(format).join("–");
 }
 
 function readTemplateFile(file) {
@@ -529,6 +662,8 @@ function readLevelRange() {
 
 function setBusy(busy) {
   state.busy = busy;
+  for (const id of ["pause-job", "cancel-job"]) byId(id).hidden = !busy;
+  for (const b of document.querySelectorAll(".rerun")) b.disabled = busy;
   runButton.disabled = busy || state.pendingFuuu;
   runButton.replaceChildren(document.createTextNode(busy ? "正在模拟" : "开始模拟"), icon("arrow"));
 }
@@ -610,17 +745,32 @@ function renderResults(rows, reset = false) {
     }
     const parameters = element("td", row.parameters || "—");
     if (row.recommended) {
-      const badge = element("span", rank === 1 ? "最接近目标" : "方案 " + rank);
+      const badge = element("span", rank === 1 ? "推荐 1" : "推荐 " + rank);
       badge.className = "recommendation";
       parameters.append(badge);
       if (Number.isFinite(row.target_value) && Number.isFinite(row.target_delta)) {
         const win = row.target_metric === "naked_win_rate";
-        const goal = win ? formatMetric(row.target_value, percentage) : formatMetric(row.target_value);
+        const goal = targetText(row.target_metric,row.targets?.[row.target_metric] || [row.target_value]);
         const gap = comparisonDelta(row.target_delta, win);
-        const detail = element("small", "目标 " + goal + " · 差 " + gap);
+        const detail = element("small", "目标 " + goal + " · 差 " + gap + (row.target_metric==="mean_duration_seconds" ? " 秒" : ""));
         detail.className = "recommendation-detail";
         parameters.append(detail);
       }
+    }
+    if (!row.error) {
+      const parts = row.parameters.split("|");
+      if (row.effective_kinds && (+parts[0] !== row.effective_kinds.A || +parts[3] !== row.effective_kinds.B)) {
+        parameters.append(element("small", "占位实际种类 A " + row.effective_kinds.A + " · B " + row.effective_kinds.B));
+      }
+      if (row.fallback_reason) parameters.append(element("small", "旧路径 · " + row.fallback_reason));
+      if (row.recommended && row.parameters === row.nearest_parameters) {
+        parameters.append(element("small", row.outside_reviewed_range ? "目标超出复核范围 · 本组最近" : "复核值最近"));
+      }
+      if (rank===1 && row.partial_search) parameters.append(element("small","已停止 · 仅含完成复核的方案"));
+      if (rank===1 && row.targets && !row.meets_targets && !row.alternatives.some(r=>r.meets_targets))
+        parameters.append(element("small",row.screened_parameters < row.distinct_parameters ?
+          "暂未命中 · 可增加预算" : "暂未命中 · 可放宽 A/B 或 Seed 范围"));
+      parameters.append(predictionDetails(row,rank));
     }
     tr.append(level, template, element("td", row.duplicate ?? "—"), parameters);
 
@@ -673,9 +823,9 @@ function renderResults(rows, reset = false) {
     const extraRows = alternatives.map((alternative, i) => {
       const { tr: extra, parameters: detail } = resultRow({ ...row, ...alternative }, i + 2);
       extra.id = "alternative-" + index + "-" + i;
-      const close = Math.abs(alternative.target_delta) - Math.abs(row.target_delta) <= threshold;
+      const close = Math.abs(Math.abs(alternative.target_delta) - Math.abs(row.target_delta)) <= threshold;
       if (close) closeCount++;
-      extra.hidden = !close;
+      extra.hidden = i >= 2 && !close && alternative.parameters !== row.nearest_parameters;
       const reference = original || row;
       const prefix = original ? "较原参数 " : "较方案 1 ";
       const change = element("small", prefix + comparisonDelta(alternative[metricName] - reference[metricName], win));
@@ -707,9 +857,11 @@ function renderResults(rows, reset = false) {
   }
   body.append(fragment);
   state.renderedRows = rows.length;
+  byId("save-results").hidden = !rows.length;
   byId("results-empty").hidden = rows.length > 0 || state.busy;
   byId("results-table-wrap").hidden = rows.length === 0;
-  byId("results-count").textContent = rows.length ? number.format(rows.length) + " 项模拟结果" : "";
+  byId("results-count").textContent = rows.length ? number.format(rows.length) + " 项模拟结果" +
+    (state.inputChanged ? " · 输入已修改，仍显示上次提交的结果" : "") : "";
 }
 
 function renderWarnings(warnings, rows = [], costWarning = "") {
@@ -738,7 +890,7 @@ function renderWarnings(warnings, rows = [], costWarning = "") {
     if (messages.size) details.append(listOf(messages));
     if (methods.size) details.append(listOf(methods));
     if (costWarning) {
-      const heading = element("strong", "历史回测平均误差");
+      const heading = element("strong", "模型适用范围");
       const detail = element("p", costWarning);
       detail.className = "hint";
       details.append(heading, detail);
@@ -766,18 +918,24 @@ function renderProgress(label, message, value) {
 }
 
 function handleJob(job) {
-  const rows = Array.isArray(job.rows) ? job.rows : [];
-  if (Array.isArray(job.rows)) renderResults(rows);
+  if (Array.isArray(job.rows)) {
+    state.rows.push(...job.rows);
+    state.received += job.rows.length;
+  }
+  const rows = state.rows;
+  renderResults(rows);
+  byId("pause-job").textContent = job.status === "paused" ? "继续" : "暂停";
+  byId("pause-job").disabled = job.status === "cancelling";
   const completed = Number.isInteger(job.levels_total)
     ? " · 已完成 " + job.levels_done + "/" + job.levels_total + " 关" : "";
   const failed = job.levels_failed ? " · " + job.levels_failed + " 关有副本失败" : "";
-  if (job.status === "done" || job.status === "error") {
+  if (["done", "error", "cancelled"].includes(job.status)) {
     setBusy(false);
     state.jobId = null;
     byId("results-empty").hidden = true;
     const costWarning = job.cost_holdout_warning || (rows.length ? state.costHoldoutWarning : "");
     renderWarnings(job.warnings || [], rows, costWarning);
-    const label = job.status === "error" ? "模拟失败" : failed ? "模拟部分完成" : "模拟完成";
+    const label = job.status === "cancelled" ? "已停止" : job.status === "error" ? "模拟失败" : failed ? "模拟部分完成" : "模拟完成";
     renderProgress(label + completed + failed, job.message, job.status === "done" ? 100 : job.progress);
     byId("job-progress").hidden = job.status === "done";
     byId("progress-percent").hidden = job.status === "done";
@@ -786,7 +944,13 @@ function handleJob(job) {
     }
     return;
   }
-  renderProgress("正在模拟" + completed + failed, job.message, job.progress);
+  const status = {paused: "已暂停", cancelling: "正在停止"}[job.status] || "正在模拟";
+  const info = job.search;
+  const message = info ? [info.template+" D"+info.duplicate, info.stage, "参数空间 "+info.legal,
+    "已搜索 "+info.screened+"/"+info.screening_budget, "精筛 "+info.refined, "已复核 "+info.reviewed+"/"+info.review_budget,
+    "目标 "+targetText(info.metric,info.target), info.closest==null ? "" : "最近 "+targetText(info.metric,[info.closest])
+  ].filter(Boolean).join(" · ") : job.message;
+  renderProgress(status + completed + failed, message, job.progress);
   window.setTimeout(pollJob, 900);
 }
 
@@ -795,7 +959,7 @@ async function pollJob() {
   if (!jobId) return;
   byId("retry-job").hidden = true;
   try {
-    const job = await request("/api/jobs/" + encodeURIComponent(jobId));
+    const job = await request("/api/jobs/" + encodeURIComponent(jobId) + "?offset=" + state.received);
     if (state.jobId !== jobId) return;
     state.connectionErrors = 0;
     serviceStatus(true);
@@ -822,6 +986,13 @@ byId("retry-job").addEventListener("click", () => {
   pollJob();
 });
 
+form.addEventListener("input", () => {
+  if (state.hasJob && !state.inputChanged) {
+    state.inputChanged = true;
+    byId("results-count").textContent += " · 输入已修改，仍显示上次提交的结果";
+  }
+});
+
 form.addEventListener("submit", async event => {
   event.preventDefault();
   if (state.busy || state.pendingFuuu || byId("settings").hidden || !form.reportValidity()) return;
@@ -830,9 +1001,9 @@ form.addEventListener("submit", async event => {
     return;
   }
   note("form-error", "");
-  let ranges, levelRange;
+  let search, levelRange;
   try {
-    ranges = readRanges();
+    search = readSearch();
     levelRange = readLevelRange();
   } catch (error) {
     note("form-error", error.message);
@@ -842,18 +1013,32 @@ form.addEventListener("submit", async event => {
     ...state.importPayload,
     row_edits: state.rowEdits,
     trials: byId("trials").valueAsNumber,
-    target_metric: metric.value,
-    target_value: metric.value ? target.valueAsNumber : null,
-    ranges,
+    expected_snapshot: state.preview.snapshot,
+    expected_templates: state.preview.templates,
+    simulation_seed: byId("simulation-seed").value.trim(),
+    ...search,
     level_range: levelRange,
   };
+  await startJob(payload);
+});
+
+async function startJob(payload, append = false) {
+  if (state.busy) return;
   setBusy(true);
   try {
     const job = await request("/api/simulate", payload);
     if (!job.job_id) throw new Error(job.message || "本地服务未返回任务编号。");
     state.jobId = job.job_id;
     state.connectionErrors = 0;
-    renderResults([], true);
+    state.received = 0;
+    byId("pause-job").disabled = false;
+    byId("pause-job").textContent = "暂停";
+    if (!append) {
+      state.inputChanged = false;
+      state.source = {template_files: payload.template_files, repository: payload.repository};
+      state.rows = [];
+      renderResults([], true);
+    }
     renderWarnings([]);
     renderProgress("正在启动模拟", "已创建任务，等待本地服务返回进度。");
     state.hasJob = true;
@@ -862,9 +1047,92 @@ form.addEventListener("submit", async event => {
     await pollJob();
   } catch (error) {
     setBusy(false);
+    if (append) { renderWarnings([error.message]); return; }
     note("form-error", error.message);
     byId("form-error").scrollIntoView({ block: "nearest" });
   }
-});
+}
+
+function predictionDetails(row,rank) {
+  const block = element("details");
+  block.className = "forecast-details";
+  block.append(element("summary", "详情与复算"));
+  const ref = row.error_reference;
+  const lines = [
+    row.prediction_model + " · " + (row.level_index ? "第 " + row.level_index + " 关" : "未指定关位") + " · D" + row.duplicate,
+    "发牌 Seed " + row.parameters.split("|")[1] + " · 幸运值 " + row.parameters.split("|")[2] + " · FUUU " + (row.fuuu_profile ?? "默认"),
+    "模拟 " + row.trials + " 局 · 随机种子 " + row.simulation_seed,
+    ref && ref.mae != null ? "同类 " + ref.count + " 组历史平均消耗误差 " + ref.mae + "（非单关区间）" :
+      "同类历史样本不足" + (ref ? "（" + ref.count + " 组）" : ""),
+    "换样本复测会产生抽样波动。"
+  ];
+  if (row.strategy_id) lines.push("策略组 " + row.strategy_id + " · 未模拟动态干预");
+  if (row.baseline_help) lines.push("自定义帮助值 " + row.baseline_help);
+  if (ref) lines.push("参考范围 " + ref.band + " 关 · " + (ref.same_tower ? "有塔" : "无塔") + " · D" + row.duplicate + " · 每组 " + ref.validation_trials + " 局");
+  if (row.recommended) {
+    lines.push(row.ranking_method==="joint" ? "按复核值综合排序，优先满足主目标。" : "沿用历史排序，最近方案按正式预测标记。");
+    if (row.search_bounds) {
+      lines.push(({quick:"快速",smart:"智能",deep:"深度"})[row.search_mode]+"搜索 · 初筛每组 "+row.screening_trials+" 局");
+      lines.push(Object.entries(row.search_bounds).map(([k,p])=>axisNames[k]+" "+[...new Set(p)].join("–")).join(" · "),
+        "合法 "+row.legal_parameters+" · 已搜索 "+row.screened_parameters+" · 精筛 "+row.refined_parameters+" · 已复核 "+row.verified_parameters,
+        Object.entries(row.targets).map(([k,p])=>targetText(k,p)).join(" · "),
+        (row.reviewed_cost_range ? "复核消耗 "+row.reviewed_cost_range.map(v=>formatMetric(v,minutes)).join("–")+" · " : "")+"主目标最近 "+row.nearest_parameters);
+      if (row.luck_collapsed) lines.push("无塔，Lucky "+row.requested_bounds.luck.join("–")+" 仅取范围内最接近 100 的值。");
+      if (row.rejected_reasons.length) lines.push("跳过 "+row.skipped_parameters+" 项 · "+row.rejected_reasons.join(" / "));
+    }
+  }
+  for (const line of lines) block.append(element("small", line));
+  const copy = element("button", "复制参数");
+  copy.type = "button";
+  copy.className = "text-button";
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(row.parameters); copy.textContent = "已复制"; }
+    catch { copy.textContent = "请手动复制"; }
+  };
+  block.append(copy);
+  if (rank===1) {
+    const save = element("button",row.recommended ? "导出本组推荐" : "导出本组结果");
+    save.type = "button";
+    save.className = "text-button";
+    save.onclick = () => exportRows([row]);
+    block.append(save);
+  }
+  for (const fresh of [false, true]) {
+    const b = element("button", fresh ? "换样本复测" : "同样本复算");
+    b.className = "text-button rerun";
+    b.type = "button";
+    b.disabled = state.busy;
+    b.onclick = () => {
+      const keys = ["template_id","level_id","level_index","duplicate","parameters","strategy_id","seed_group","fuuu_profile"];
+      const scenario = Object.fromEntries(keys.map(k => [k, row[k]]));
+      startJob({...state.source, scenarios: [scenario], trials: row.trials, baseline_help: row.baseline_help,
+        simulation_seed: fresh ? null : row.simulation_seed,
+        expected_templates: {[row.template_id]: row.template_sha256},
+        expected_snapshot: {config_sha256: row.config_sha256, release_sha256: row.release_sha256}}, true);
+    };
+    block.append(b);
+  }
+  return block;
+}
+
+for (const name of ["pause", "cancel"]) {
+  const b = byId(name + "-job");
+  b.onclick = async () => {
+    if (!state.jobId) return;
+    const command = name === "pause" && b.textContent === "继续" ? "resume" : name;
+    try {
+      const data = await request("/api/jobs/" + state.jobId + "/" + command, {});
+      if (name === "pause") b.textContent = data.status === "paused" ? "继续" : "暂停";
+    } catch (error) { renderWarnings([error.message]); }
+  };
+}
+function exportRows(rows) {
+  const link = element("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify({version: 1, rows}, null, 2)], {type:"application/json"}));
+  link.download = "通关预测-" + Date.now() + ".json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+byId("save-results").onclick = () => exportRows(state.rows);
 
 loadSettings();

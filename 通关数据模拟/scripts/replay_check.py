@@ -15,7 +15,7 @@ from random import Random
 
 from app import player_model
 from config_paths import require_config
-from fit_replay_behavior import STEP, normalize_replay
+from fit_replay_behavior import STEP, normalize_replay, replay_targets
 from mature_cohorts import mature_level_range
 from fuuu import enrich
 from scenario_inputs import Entry, Parameters
@@ -46,6 +46,7 @@ class ReplayStep:
     elapsed_ms: int
     asset: int
     tile_numbers: tuple[int, ...]
+    tile_ids: tuple[int | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,8 @@ class Reconstruction:
     status: str
     verified: int
     verified_aids: int = 0
+    stopped_at: int | None = None
+    stopped_asset: int | None = None
 
 
 # These moves all transfer the recorded identities from the bag to staging.
@@ -105,6 +108,305 @@ def _common_length(paths):
     return min(map(len, paths))
 
 
+def _coin_config(config):
+    """Snapshot of the normal-stage coin path only, never used for prediction."""
+    with (config / "config_client_game.csv").open(encoding="utf-8-sig", newline="") as src:
+        game = {r["Key"]: r["Value"] for r in csv.DictReader(src)}
+    if game.get("coin_tile_switch") != "T":
+        return None
+    try:
+        start = int(game["level_coin_loop_start_level"])
+        loop = tuple(map(int, game["level_coin_loop_range"].split("|")))
+        unit = int(game["level_coin_tile_multiple_value"])
+        preferred = tuple(map(int, game["coin_tile_first_replace_tile"].split("|")))
+    except (ValueError, KeyError):
+        return None
+    if unit > 0 and loop and preferred:
+        return start, loop, unit, preferred
+
+
+def _coin_labels(initial, faces):
+    # Client ReplaceTileGenerator takes entire source classes in TileNum order,
+    # then truncates the last one. A price adjustment can change the quota.
+    # Require every predicted coin to be witnessed and rule out the next triple.
+    config = getattr(initial, "coin_rule", None)
+    if not config or 9000 in initial.board.labels:
+        return None
+    start, loop, unit, preferred = config
+    level = initial.level_index
+    if level < start:
+        return None
+    quota = loop[(level - start) % len(loop)] // unit * 3
+    coins = {i for i, t in faces.items() if t == 9000}
+    if not coins or len(coins) != quota:
+        return None
+    labels = initial.board.labels.copy()
+    by_id = [labels[pos] for pos in initial.slot_for_identity]
+    remaining = list(range(len(labels)))
+    chosen = []
+    rng = LegacyRandom(1711286452 + initial.deal_seed)
+    index = 0
+    while remaining and len(chosen) < quota + 3:
+        pattern = (preferred[index] if index < len(preferred)
+                   else by_id[remaining[rng.get_random(len(remaining))]])
+        chosen.extend(i for i in remaining if by_id[i] == pattern)
+        remaining = [i for i in remaining if by_id[i] != pattern]
+        index += 1
+    if set(chosen[:quota]) != coins:
+        return None
+    if chosen[quota:] and not any(i in faces for i in chosen[quota:quota + 3]):
+        return None
+    for identity in coins:
+        labels[initial.slot_for_identity[identity]] = 9000
+    if any(n % 3 for n in Counter(labels).values()):
+        return None
+    return labels
+
+
+def _rename_partial(initial, labels, faces):
+    mapping, reverse = {}, {}
+    for identity, face in faces.items():
+        label = labels[initial.slot_for_identity[identity]]
+        if mapping.setdefault(label, face) != face or reverse.setdefault(face, label) != label:
+            return None
+    reserved = set(labels) | set(reverse)
+    unused = (i for i in range(-1, -2 * len(labels) - 2, -1) if i not in reserved)
+    for label in labels:
+        if label not in mapping:
+            mapping[label] = next(unused) if label in reverse else label
+    return [mapping[x] for x in labels]
+
+
+def replay_board(initial, replay):
+    """Offline only. Restore identities before the first shuffle, never invent unseen faces.
+
+    A complete recording supersedes a mismatched deal. Partial recordings can
+    rename whole equivalence classes only when the correspondence is bijective.
+    """
+    if not replay or "_" not in replay:
+        return initial, None
+    faces = {}
+    labels = initial.board.labels
+    for part in replay.split("|"):
+        match = STEP.fullmatch(part)
+        if not match or int(match[2]) not in RECORDED_AIDS | {1}:
+            break
+        for number, face in replay_targets(part):
+            if face is None:
+                continue
+            if not 1 <= number <= len(labels):
+                return initial, "invalid_identity"
+            if faces.setdefault(number - 1, face) != face:
+                return initial, "identity_pattern_conflict"
+    if not faces:
+        return initial, None
+    if len(faces) == len(labels):
+        if any(n % 3 for n in Counter(faces.values()).values()):
+            return initial, "invalid_pattern_counts"
+        restored = [faces[i] for i in initial.identity_at_slot]
+    else:
+        restored = _rename_partial(initial, labels, faces)
+        if restored is None:
+            replaced = _coin_labels(initial, faces)
+            if replaced is not None:
+                restored = _rename_partial(initial, replaced, faces)
+            if restored is None:
+                return initial, "partial_deal_conflict"
+    state = initial.fork()
+    state.board.labels[:] = restored
+    state.recognizable_labels = Counter(x for x, cells in zip(restored, state.exposed_cells) if cells >= 2)
+    return state, None
+
+
+@dataclass(frozen=True)
+class TrayClick:
+    elapsed_ms: int
+    number: int
+    pattern: int
+    before: tuple[int, ...]
+    after: tuple[int, ...]
+    capacity: int
+
+
+def tray_prefix(replay, bag):
+    """Corroborated tray-only evidence. Never supplies board positions or alternatives."""
+    if not bag or not bag.isascii() or not bag.isdecimal():
+        return
+    tray, known, spent = {}, {}, set()
+    elapsed = clicks = 0
+    capacity = 7
+    for part in (replay or "").split("|"):
+        match = STEP.fullmatch(part)
+        if not match:
+            return
+        elapsed += int(match[1])
+        asset = int(match[2])
+        targets = replay_targets(part)
+        numbers = {n for n, _ in targets}
+        if len(numbers) != len(targets) or 0 in numbers or numbers & spent:
+            return
+        for n, face in targets:
+            if face is not None and known.setdefault(n, face) != face:
+                return
+        if asset in (508, UNLIMITED_EXPANSION) and not targets and capacity == 7:
+            capacity = 8
+        elif asset in BAG_TO_STAGE and numbers and numbers <= tray.keys():
+            for n in numbers:
+                del tray[n]
+        elif asset == 503 and numbers and not numbers & tray.keys():
+            faces = {known.get(n) for n in numbers}
+            if len(faces) != 1 or None in faces:
+                return
+            matching = {n for n, face in tray.items() if face in faces}
+            if len(matching) + len(numbers) != 3:
+                return
+            spent.update(matching | numbers)
+            for n in matching:
+                del tray[n]
+        elif asset == 506 and numbers and not numbers & tray.keys():
+            continue
+        elif asset == 1 and len(numbers) == 1 and clicks < len(bag) and len(tray) < capacity:
+            n, _ = targets[0]
+            if n in tray or n not in known:
+                return
+            before = tuple(tray.values())
+            tray[n] = face = known[n]
+            triple = {k for k, v in tray.items() if v == face}
+            if len(triple) == 3:
+                spent.update(triple)
+                for k in triple:
+                    del tray[k]
+            if len(tray) != int(bag[clicks]):
+                return
+            clicks += 1
+            yield TrayClick(elapsed, n, face, before, tuple(tray.values()), capacity)
+        else:
+            return
+
+
+def _future_clicks_possible(state, steps, start):
+    """Check all known locations through the next possible exchange, without guessing it."""
+    removed = state.removed
+    for i in range(start, min(start + 24, len(steps))):
+        step = steps[i]
+        if step.asset != 1 or len(step.tile_numbers) != 1:
+            break
+        positions = _positions(state, step.tile_numbers)
+        if not positions:
+            break
+        pos = positions[0]
+        if removed & (1 << pos):
+            # A staged tile may be replayed, and removing it can expose another.
+            return True
+        if state.board.blockers[pos] & ~removed:
+            return False
+        if state.tower_for[pos] is not None:
+            break
+        removed |= 1 << pos
+    return True
+
+
+def local_clicks(initial, luck, replay, bag, surface):
+    """Identity, position and release count only. Never infer unseen TileIds.
+
+    Stop before an unobserved exchange or intervention. No local click
+    promotes a partial recording to a completed board reconstruction.
+    """
+    try:
+        shown = tuple(map(int, surface.split("-")))
+    except ValueError:
+        return
+    if len(shown) != len(bag):
+        return
+    state = initial.fork()
+    for i, (part, click) in enumerate(zip(replay.split("|"), tray_prefix(replay, bag))):
+        match = STEP.fullmatch(part)
+        if not match or int(match[2]) != 1:
+            return
+        positions = _positions(state, (click.number,))
+        if not positions or positions[0] not in state.available:
+            return
+        pos = positions[0]
+        if luck and luck.switch and state.covered_tower_top(pos) is not None:
+            return
+        prior = len(state.available)
+        state._remove_from_board(pos)
+        if len(state.available) != shown[i]:
+            return
+        yield click, pos, len(state.available) - prior + 1
+
+
+def _advance(branches, step, luck, expected_bag, expected_surface):
+    next_branches = []
+    failure = "aid_mismatch"
+    for state, path in branches:
+        positions = _positions(state, step.tile_numbers)
+        if len(positions) != len(step.tile_numbers) or len(set(positions)) != len(positions):
+            failure = "invalid_identity"
+            continue
+        if step.asset != 1:
+            if _recorded_aid(state, step.asset, positions):
+                next_branches.append((state, path + [None]))
+            continue
+        pos = positions[0]
+        if state.size >= state.capacity or (pos not in state.available and pos not in state.stage_tops()):
+            failure = "not_clickable"
+            continue
+        top = state.covered_tower_top(pos) if luck is not None and luck.switch else None
+        choices = ((state, None),) if top is None else ((state, True), (state.fork(), False))
+        last_identity = None
+        for alternative, help_branch in choices:
+            if help_branch is not None:
+                alternative.old_luck_swap(pos, luck, observed_help=help_branch)
+                identity = alternative.identity_at_slot[top]
+                if identity == last_identity:
+                    continue
+                last_identity = identity
+            # TileNum is attached to the clicked tile even when the next
+            # hidden tile in its tower exchanges locations.
+            alternative.play(pos, None)
+            if alternative.size != expected_bag:
+                failure = "bag_mismatch"
+            elif len(alternative.available) != expected_surface:
+                failure = "surface_mismatch"
+            else:
+                next_branches.append((alternative, path + [help_branch]))
+    return next_branches, failure
+
+
+def _prove_suffix(branches, steps, start, clicks, bag, shown, luck, budget):
+    """Depth first proof when a wide frontier would overflow.
+
+    Never pick the first solution. If the work budget runs out, retain the
+    original frontier and its conservative common prefix. Two solutions already
+    prove ambiguity, but cannot establish a longer common prefix.
+    """
+    pending = [(pair, start, clicks) for pair in branches]
+    answer = []
+    while pending and budget:
+        pair, i, count = pending.pop()
+        if i == len(steps):
+            if count == len(bag):
+                answer.append(pair)
+                if len(answer) == 2:
+                    return None
+            continue
+        step = steps[i]
+        if step.asset == 1:
+            if len(step.tile_numbers) != 1 or count >= len(bag):
+                return None
+        elif step.asset not in RECORDED_AIDS:
+            return None
+        budget -= 1
+        moves, _ = _advance([pair], step, luck,
+                            int(bag[count]) if step.asset == 1 else None,
+                            shown[count] if step.asset == 1 else None)
+        for move in moves:
+            if len(moves) == 1 or _future_clicks_possible(move[0], steps, i + 1):
+                pending.append((move, i + 1, count + (step.asset == 1)))
+    return answer if not pending and answer else None
+
+
 def reconstruct_replay(initial, luck, replay, bag, surface, *, observe=None, before=None, max_branches=96):
     """Confirm the shared action prefix using recorded identities and both count histories.
 
@@ -124,22 +426,25 @@ def reconstruct_replay(initial, luck, replay, bag, surface, *, observe=None, bef
     if max_branches < 1:
         raise ValueError("max_branches must be positive")
 
+    initial, error = replay_board(initial, replay)
+    if error:
+        return Reconstruction(error, 0)
     steps = []
     elapsed = 0
     status = "complete"
-    for raw in normalize_replay(replay).split("|"):
+    for raw in (replay or "").split("|"):
         match = STEP.fullmatch(raw)
         if match is None:
             status = "invalid_action"
             break
         interval, asset = map(int, match.groups())
         elapsed += interval
-        token = raw.partition(":")[2]
-        numbers = tuple(map(int, token.split("-"))) if token else ()
-        steps.append(ReplayStep(elapsed, asset, numbers))
+        targets = replay_targets(raw)
+        steps.append(ReplayStep(elapsed, asset, tuple(n for n, _ in targets), tuple(t for _, t in targets)))
 
     branches = [(initial.fork(), [])]
     clicks = 0
+    stop = None
     for index, step in enumerate(steps):
         if step.asset != 1 and step.asset not in RECORDED_AIDS:
             status = "unsupported_aid"
@@ -147,58 +452,25 @@ def reconstruct_replay(initial, luck, replay, bag, surface, *, observe=None, bef
         if step.asset == 1 and (clicks == len(bag) or len(step.tile_numbers) != 1):
             status = "invalid_click"
             break
-        next_branches = []
-        failure = "aid_mismatch"
-        for state, path in branches:
-            positions = _positions(state, step.tile_numbers)
-            if len(positions) != len(step.tile_numbers) or len(set(positions)) != len(positions):
-                failure = "invalid_identity"
-                continue
-            if step.asset != 1:
-                if _recorded_aid(state, step.asset, positions):
-                    next_branches.append((state, path + [None]))
-                continue
-            pos = positions[0]
-            if state.size >= state.capacity or (pos not in state.available and pos not in state.stage_tops()):
-                failure = "not_clickable"
-                continue
-            top = state.covered_tower_top(pos) if luck is not None and luck.switch else None
-            choices = ((state, None),) if top is None else ((state, True), (state.fork(), False))
-            last_identity = None
-            for alternative, help_branch in choices:
-                if help_branch is not None:
-                    alternative.old_luck_swap(pos, luck, observed_help=help_branch)
-                    identity = alternative.identity_at_slot[top]
-                    if identity == last_identity:
-                        continue
-                    last_identity = identity
-                # TileNum is attached to the clicked tile even when the next
-                # hidden tile in its tower exchanges locations.
-                alternative.play(pos, None)
-                if alternative.size != int(bag[clicks]):
-                    failure = "bag_mismatch"
-                elif len(alternative.available) != shown[clicks]:
-                    failure = "surface_mismatch"
-                else:
-                    next_branches.append((alternative, path + [help_branch]))
+        next_branches, failure = _advance(
+            branches, step, luck, int(bag[clicks]) if step.asset == 1 else None,
+            shown[clicks] if step.asset == 1 else None)
         if not next_branches:
             status = failure
             break
-        if len(next_branches) > max_branches and index + 1 < len(steps):
-            next_step = steps[index + 1]
-            if next_step.asset == 1 and len(next_step.tile_numbers) == 1:
-                # Tower swaps happen after the player has chosen a tile. The
-                # next recorded identity must already be clickable in this state.
-                compatible = []
-                for state, path in next_branches:
-                    next_pos = _positions(state, next_step.tile_numbers)
-                    if next_pos and state.size < state.capacity and (
-                        next_pos[0] in state.available or next_pos[0] in state.stage_tops()
-                    ):
-                        compatible.append((state, path))
-                if compatible:
-                    next_branches = compatible
+        if len(next_branches) > 1 and index + 1 < len(steps):
+            compatible = [(candidate, path) for candidate, path in next_branches
+                          if _future_clicks_possible(candidate, steps, index + 1)]
+            if compatible:
+                next_branches = compatible
         if len(next_branches) > max_branches:
+            if status == "complete" and max_branches >= 96:
+                solution = _prove_suffix(next_branches, steps, index + 1,
+                                         clicks + (step.asset == 1), bag, shown, luck,
+                                         max_branches * 48)
+                if solution:
+                    branches = solution
+                    break
             branches = next_branches
             status = "tower_search_limit"
             break
@@ -207,11 +479,16 @@ def reconstruct_replay(initial, luck, replay, bag, surface, *, observe=None, bef
     else:
         if status == "complete" and clicks != len(bag):
             status = "truncated"
+        if status != "complete":
+            stop = len(steps) + 1
+    if status != "complete" and stop is None:
+        stop = index + 1
 
     paths = [path for _, path in branches]
     common_length = _common_length(paths)
     if common_length < len(paths[0]) and status == "complete":
         status = "ambiguous_tower"
+        stop = common_length + 1
     prefix = steps[:common_length]
     if observe is not None or before is not None:
         state = initial.fork()
@@ -228,7 +505,8 @@ def reconstruct_replay(initial, luck, replay, bag, surface, *, observe=None, bef
             if observe is not None:
                 observe(step, state)
     verified = sum(step.asset == 1 for step in prefix)
-    return Reconstruction(status, verified, common_length - verified)
+    asset = steps[stop - 1].asset if stop and stop <= len(steps) else None
+    return Reconstruction(status, verified, common_length - verified, stop, asset)
 
 
 def verify_prefix(state, luck, replay, bag, surface, *, capture=True, observe=None,
@@ -254,6 +532,9 @@ def verify_prefix(state, luck, replay, bag, surface, *, capture=True, observe=No
     def finish(status):
         return ReplayCheck(status, verified, tuple(checkpoints.values()))
 
+    state, error = replay_board(state, replay)
+    if error:
+        return finish(error)
     actions = normalize_replay(replay).split("|")
     mark("start")
     for action_index, action in enumerate(actions):
@@ -307,6 +588,7 @@ def replay_cases(paths, repository, config, audit, *, levels=(1, 10000), client_
             raise ValueError("unsupported_tile_effect")
         return _deal(source, params, level_index, catalog, ranges), _geometry(source)
 
+    coin_rule = _coin_config(config)
     seen = set()
     for path in paths:
         with path.open(encoding="utf-8-sig", newline="") as source:
@@ -362,9 +644,10 @@ def replay_cases(paths, repository, config, audit, *, levels=(1, 10000), client_
                               stages, can_expand=can_expand)
                 state.level_index = level
                 state.a_kinds = params.a_kinds
+                state.coin_rule = coin_rule
+                state.deal_seed = params.seed
                 luck = (OldLuck(LegacyRandom(1611232022 + params.seed), *factors, params.luck, dda, switch, hidden)
                         if towers and switch else None)
-                row["replay_info"] = replay
                 yield row, state, luck
 
 
@@ -379,6 +662,11 @@ def audit_reconstruction(paths, repository, config, *, levels=(1, 10000), client
         before = verify_prefix(state.fork(), deepcopy(luck), replay, bag, surface,
                                capture=False, include_unlimited_space=True)
         after = reconstruct_replay(state, luck, replay, bag, surface)
+        # These sets overlap. Do not add them up as full board supervision.
+        if after.status == "partial_deal_conflict":
+            stats["local_geometry_clicks"] += sum(
+                1 for _ in local_clicks(state, luck, replay, bag, surface))
+        stats["tray_clicks"] += sum(1 for _ in tray_prefix(replay, bag))
         stats["replays"] += 1
         stats["baseline_clicks"] += before.verified
         stats["reconstructed_clicks"] += after.verified
@@ -388,6 +676,12 @@ def audit_reconstruction(paths, repository, config, *, levels=(1, 10000), client
         stats["continued_past_prefix"] += after.verified > before.verified
         stats["shorter_than_prefix"] += after.verified < before.verified
         stats[f"status:{after.status}"] += 1
+        if after.stopped_at:
+            stats[f"stop:{after.status}:asset={after.stopped_asset}:step={after.stopped_at}"] += 1
+        if "_" in replay:
+            local = sum(1 for _ in tray_prefix(replay, bag))
+            stats["tray_only_verified_clicks"] += max(0, local - after.verified)
+            stats["tray_history_covered"] += bool(bag) and local == len(bag)
     return {"source": dict(audit), "boards": dict(groups)}
 
 

@@ -165,6 +165,8 @@ class State(_State):
         return [stack[-1] for stack in self.staging if stack]
 
     def released(self, index):
+        if not self.board.dependents[index]:
+            return ()
         remaining = ~self.removed
         upper = 1 << index
         return tuple(lower for lower in self.board.dependents[index]
@@ -692,23 +694,33 @@ def _visible_match_routes(state, candidates):
     labels = state.board.labels
     surface = Counter(labels[pos] for pos in candidates)
     free = state.capacity - state.size
+    # All choices have one of two remaining capacities. Count unchanged
+    # routes once, then update only the selected and newly released faces.
+    initial = {}
     routes = {}
+    bag = state.bag
     for pos, code in candidates.items():
         chosen = labels[pos]
         matches = bool(code & 1)
         free_after = free + 2 if matches else free - 1
-        chosen_count = 0 if matches else state.bag[chosen] + 1
-        # Only faces a player can already recognize may inform this choice.
-        revealed = Counter(labels[lower] for lower in state.released(pos)
-                           if state.exposed_cells[lower] >= 2) if pos in state.available else Counter()
-        available_routes = 0
-        for label, count in surface.items():
-            is_chosen = label == chosen
-            missing = 3 - (chosen_count if is_chosen else state.bag[label])
-            available_routes += missing <= min(free_after, count - is_chosen + revealed.pop(label, 0))
-        available_routes += sum(3 - state.bag[label] <= min(free_after, count)
-                                for label, count in revealed.items())
-        routes[pos] = min(2, available_routes)
+        if free_after not in initial:
+            initial[free_after] = {face for face, count in surface.items()
+                                   if 3 - bag[face] <= min(free_after, count)}
+        ready = initial[free_after]
+        available = len(ready) - (chosen in ready)
+        if available < 2:
+            revealed = {}
+            if pos in state.available and state.board.dependents[pos]:
+                for lower in state.released(pos):
+                    if state.exposed_cells[lower] >= 2:
+                        label = labels[lower]
+                        revealed[label] = revealed.get(label, 0) + 1
+            needed = 3 if matches else 2 - bag[chosen]
+            available += needed <= min(free_after, surface[chosen] - 1 + revealed.pop(chosen, 0))
+            for label, count in revealed.items():
+                if label not in ready and 3 - bag[label] <= min(free_after, surface[label] + count):
+                    available += 1
+        routes[pos] = min(2, available)
     return routes
 
 

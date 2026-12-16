@@ -37,6 +37,7 @@ def _lookups(config, versions):
         valid = all(value and all(part.lstrip("-").isdecimal() for part in value.split("|")) for value in arrays)
         fuuu[int(tag)] = int(tag) if valid else 0
 
+    positions = defaultdict(set)
     levels = defaultdict(set)
     for row in _rows(config / "config_level_list.csv"):
         number = row.get("LevelIndex") or ""
@@ -44,6 +45,7 @@ def _lookups(config, versions):
         if not number.isdecimal():
             continue
         report_value = fuuu.get(int(tag), 0) if tag.isdecimal() else 0
+        positions[int(number)].add((int(number), report_value))
         columns = DDA_COLUMNS if row.get("DDAType") == "1" else DDA_COLUMNS[:1]
         for column in columns:
             for code in (row.get(column) or "").split("|"):
@@ -56,7 +58,7 @@ def _lookups(config, versions):
         code = row.get("LevelId") or ""
         if code in levels and template:
             templates[template].update(levels[code])
-    return levels, templates, fuuu
+    return levels, templates, fuuu, positions
 
 
 def enrich(entry, config=None, level_range=None):
@@ -64,15 +66,22 @@ def enrich(entry, config=None, level_range=None):
     versions = []
     for name in ("config_client_level_fuuu_dup.csv", "config_level_list.csv", "config_level.csv"):
         try:
-            versions.append((config / name).stat().st_mtime_ns)
+            stat = (config / name).stat()
+            versions.append((stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
         except OSError:
             versions.append(None)
-    levels, templates, profiles = _lookups(config, tuple(versions))
+    levels, templates, profiles, positions = _lookups(config, tuple(versions))
+    if entry.fuuu is not None:
+        if entry.fuuu and profiles.get(entry.fuuu) != entry.fuuu:
+            raise ValueError(f"本地配置不含有效的 FUUU 档位 {entry.fuuu}。")
+        return entry, None
     if not profiles:
         return entry, "未找到本机 FUUU 配置；换牌只能使用客户端内置默认值。"
     matches = levels.get(entry.level_id, ()) if entry.level_id else templates.get(entry.template_id, ())
     if entry.level_index is not None:
         matches = {match for match in matches if match[0] == entry.level_index}
+        if not matches and not entry.level_id:
+            matches = positions.get(entry.level_index, ())
     if level_range is not None:
         matches = {match for match in matches if level_range[0] <= match[0] <= level_range[1]}
     report_values = {value for _, value in matches}

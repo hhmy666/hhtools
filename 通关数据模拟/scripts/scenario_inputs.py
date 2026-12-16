@@ -80,7 +80,9 @@ def _config_entries(text: str) -> list[Entry] | None:
                 extras = {}
                 for col, key in (("strategygroupid", "strategy_id"), ("randomseedgroupid", "seed_group"), ("levelindex", "level_index")):
                     value = cell(names.index(col)) if col in names else ""
-                    if value.isdecimal():
+                    if value:
+                        if not value.isdecimal() or (key == "level_index" and not 1 <= int(value) <= 1000000):
+                            raise ValueError(f"{template_id} 的 {col} 无效，请核对配置。")
                         extras[key] = int(value)
                 configured = []
                 for duplicate, index in sorted(indexes):

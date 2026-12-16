@@ -11,7 +11,7 @@ class ReplayCheckTest(unittest.TestCase):
         from replay_check import reconstruct_replay
 
         old = "9979#1:1|348#1:2|249#1:3"
-        mixed = "9979#1:1_300|348#1:2|249#1:3_769"
+        mixed = "9979#1:1_300|348#1:2|249#1:3_300"
 
         def replay_results(replay):
             board = state_for((300, 300, 300), (0,) * 3, ((),) * 3)
@@ -25,7 +25,35 @@ class ReplayCheckTest(unittest.TestCase):
             self.assertEqual((result.status, result.verified), ("complete", 3))
             return following_actions, steps
 
-        self.assertEqual(replay_results(old), replay_results(mixed))
+        old_next, legacy = replay_results(old)
+        new_next, dual = replay_results(mixed)
+        self.assertEqual(old_next, new_next)
+        self.assertEqual([x.tile_numbers for x in legacy], [x.tile_numbers for x in dual])
+        self.assertEqual([x.tile_ids for x in dual], [(300,), (None,), (300,)])
+
+    def test_recorded_faces_restore_complete_board_without_mutating_simulation(self):
+        from replay_check import reconstruct_replay, tray_prefix
+        state = state_for((1, 2, 1, 2, 1, 2), (0,) * 6, ((),) * 6)
+        raw = "|".join(f"2#1:{n}_{300 if n <= 3 else 400}" for n in range(1, 7))
+        result = reconstruct_replay(state, None, raw, "120120", "5-4-3-2-1-0")
+        self.assertEqual((result.status, result.verified), ("complete", 6))
+        self.assertEqual(state.board.labels[1], 2)
+        self.assertEqual(list(tray_prefix(raw, "120120"))[-1].after, ())
+        self.assertEqual(len(list(tray_prefix(raw, "121120"))), 2)
+        conflict = "2#1:1_300|2#502:1_301"
+        self.assertEqual(reconstruct_replay(state, None, conflict, "1", "5").status,
+                         "identity_pattern_conflict")
+        self.assertEqual(reconstruct_replay(state, None, "1#1:1_x", "1", "5").status,
+                         "invalid_action")
+
+    def test_mixed_targets_and_post_shuffle_evidence_are_bounded(self):
+        from replay_check import tray_prefix, replay_board
+        state = state_for((1, 1, 1), (0,) * 3, ((),) * 3)
+        raw = "2#1:1_10|2#1:2_10|3#509:1-2_10|1#1:1|9#515|3#1:1_40"
+        board, error = replay_board(state, raw)
+        self.assertIsNone(error)
+        self.assertEqual(board.board.labels[0], 10)
+        self.assertEqual([r.after for r in tray_prefix(raw, "1212")], [(10,), (10, 10), (10,)])
 
     def test_click_pattern_suffix_preserves_aid_observations(self):
         from audit_tray_pressure import aligned_actions
@@ -36,7 +64,8 @@ class ReplayCheckTest(unittest.TestCase):
         self.assertEqual(aligned_actions(mixed, "77"), aligned_actions(old, "77"))
         self.assertEqual(list(_reported_decisions(mixed, "77", "fail")),
                          [(False, True), (True, False)])
-        self.assertIsNone(aligned_actions("9979#1:12_300|0#509:1-2_300|348#1:13", "77"))
+        self.assertEqual(aligned_actions("9979#1:12_300|0#509:1-2_300|348#1:13", "77"),
+                         aligned_actions(old, "77"))
 
     def test_csv_readers_treat_both_replay_formats_as_the_same_sample(self):
         import csv
@@ -138,6 +167,20 @@ class ReplayCheckTest(unittest.TestCase):
         luck = OldLuck(FixedDraw(0), (100,), (100,) * 8, 100, 0, True, 1)
         result = reconstruct_replay(state, luck, "10#1:2|30#1:4", "12", "4-3", max_branches=1)
         self.assertEqual((result.status, result.verified), ("complete", 2))
+
+    def test_multi_click_constraint_and_stop_reason(self):
+        from replay_check import reconstruct_replay
+
+        state = state_for(
+            (1000, 1001, 1000, 1002, 1001, 1000),
+            (1 << 1, 0, 0, 1 << 4, 0, 0),
+            ((), (0,), (), (), (3,), ()), ((1, 0), (4, 3)), (0, 0, None, 1, 1, None),
+        )
+        luck = OldLuck(FixedDraw(0), (100,), (100,) * 8, 100, 0, True, 1)
+        result = reconstruct_replay(state, luck, "10#1:2|5#1:3|30#1:4|1#515",
+                                    "123", "4-3-2", max_branches=1)
+        self.assertEqual((result.status, result.verified), ("unsupported_aid", 3))
+        self.assertEqual((result.stopped_at, result.stopped_asset), (4, 515))
 
     def test_replay_tracks_recorded_undo_and_click_from_staging(self):
         from replay_check import reconstruct_replay

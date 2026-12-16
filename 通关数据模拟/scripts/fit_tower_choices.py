@@ -22,6 +22,7 @@ from random import Random
 from tempfile import NamedTemporaryFile
 
 from fit_replay_behavior import STEP, normalize_replay
+from replay_check import replay_board
 from fuuu import CONFIG, enrich
 from scenario_inputs import Entry, Parameters
 from sources import default_repository, model_path, read_template, repository_directory
@@ -126,7 +127,10 @@ def _verified_choices(row, data, entry, factors, tower_enabled, hidden_type, sta
 
     verified = 0
     choices = []
-    for raw in row["replay_info"].split("|"):
+    state, error = replay_board(state, row["replay_info"])
+    if error:
+        return [], 0, error
+    for raw in normalize_replay(row["replay_info"]).split("|"):
         match = STEP.fullmatch(raw)
         if match is None:
             return [], verified, "invalid_step"
@@ -231,7 +235,6 @@ def collect(replay_paths, repository, reference):
                 entry, note = enrich(Entry(template, duplicate, params, level_id=level_id, level_index=level_index))
                 if note:
                     stats["default_fuuu"] += 1
-                row["replay_info"] = raw
                 choices, verified, status = _verified_choices(
                     row, data, entry, fuuu.get(entry.fuuu, default_factors), tower_enabled, hidden_type, stages, reference,
                 )
