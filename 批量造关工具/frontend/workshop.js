@@ -108,6 +108,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
     roots.set(mode,root);dest.append(root);
     function start(){
       root.onclick=root.onchange=root.oninput=null;
+      delete root.dataset.liveLab;
       root.className='';
       root.removeAttribute('data-chapter');
       if(root.isConnected)root.closest('.view').querySelector('.page-heading h1').textContent=title(mode);
@@ -329,6 +330,8 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
     }
     function updateActions(){
       const busy=job&&active(job);
+      if(busy)root.dataset.liveLab=job.id;
+      else delete root.dataset.liveLab;
       find('fieldset').disabled=!!busy;
       const buttons=find('.lab-actions .actions');
       if(!busy||!find('[data-lab=pause]')){

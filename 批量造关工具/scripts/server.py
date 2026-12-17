@@ -27,9 +27,9 @@ from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
-import webbrowser
+from launcher import open_tool_page
 
-from batch_store import MAX_WORKERS, ROOT, PartialCropExport, Store, dump, produce
+from batch_store import API_VERSION, MAX_WORKERS, ROOT, PartialCropExport, Store, dump, produce
 from repository_paths import completed_folders, confirmed_folder
 
 def pick_directory(body):
@@ -194,6 +194,55 @@ class Scheduler:
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = False
     allow_reuse_address = True
+    desktop = False
+    grace = 10
+
+    def __init__(self,*args):
+        super().__init__(*args)
+        self.pages = 0
+        self.page_lock = threading.Lock()
+        self.idle_since = None
+        self.closing = threading.Event()
+
+    def watch_page(self, handler):
+        with self.page_lock:
+            if self.closing.is_set():
+                return
+            self.pages += 1
+            self.idle_since = None
+        try:
+            handler.send_response(200)
+            handler.send_header('Content-Type','application/octet-stream')
+            handler.send_header('Cache-Control','no-store')
+            handler.end_headers()
+            while not self.closing.is_set():
+                handler.wfile.write(b'.')
+                if self.closing.wait(1):
+                    break
+        finally:
+            with self.page_lock:
+                self.pages -= 1
+                if not self.pages:
+                    self.idle_since = time.monotonic()
+
+    def service_actions(self):
+        if self.idle_since is None or time.monotonic()-self.idle_since < self.grace:
+            return
+        # Simulations cannot resume a paused search after process exit.
+        with self.lab.lock:
+            if self.lab.jobs:
+                return
+        with self.store.lock:
+            if self.store.db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running') LIMIT 1").fetchone():
+                return
+        with self.page_lock:
+            if self.idle_since is not None and time.monotonic()-self.idle_since >= self.grace and not self.closing.is_set():
+                self.closing.set()
+                threading.Thread(target=self.shutdown,daemon=True).start()
+
+    def server_close(self):
+        self.closing.set()
+        super().server_close()
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'TileBatch/1'
@@ -249,7 +298,12 @@ class Handler(BaseHTTPRequestHandler):
         store = self.server.store
         if self.command in ('GET','HEAD'):
             if path == '/api/instance':
-                return self.reply({'instance':store.instance})
+                # Give a relaunch during the exit countdown time to reconnect its tab.
+                with self.server.page_lock:
+                    if self.headers.get('X-Batch-Launch') == store.instance and self.server.idle_since is not None:
+                        self.server.idle_since = time.monotonic()
+                    pages = self.server.pages
+                return self.reply({'apiVersion':API_VERSION,'instance':store.instance,'pages':pages,'desktop':self.server.desktop})
             if path == '/api/job-receipt':
                 ident = parse_qs(target.query).get('id',[''])[0]
                 return self.reply(store.lookup_job_receipt(ident))
@@ -257,12 +311,15 @@ class Handler(BaseHTTPRequestHandler):
                 since = parse_qs(target.query).get('since',[None])[0]
                 active = self.server.lab.active_count()
                 with store.lock:
-                    tag = f'"{store.instance}-{store.revision}-{active}"'
+                    recent = parse_qs(target.query).get('session') == ['1']
+                    tag = f'"{store.instance}-{store.revision}-{active}-{int(recent)}"'
                     if self.headers.get('If-None-Match') == tag:
                         result,status = b'',304
                     else:
-                        result,status = store.state(since),200
+                        result,status = store.state(since,session=recent),200
                         result['activeSimulations'] = active
+                        if self.server.desktop and not result.get('unchanged'):
+                            result['hasPending'] = store.pending_outputs()
                 return self.reply(result,status,etag=tag)
             if path == '/api/logs':
                 query = parse_qs(target.query)
@@ -277,8 +334,13 @@ class Handler(BaseHTTPRequestHandler):
             if front not in asset.parents or not asset.is_file() or any(
                 p.startswith('.') for p in asset.relative_to(front).parts):
                 return self.reply({'error':'找不到资源。'},404)
-            return self.reply(asset.read_bytes(),mime=mimetypes.guess_type(asset.name)[0] or 'application/octet-stream')
+            content = asset.read_bytes()
+            if self.server.desktop and asset == front/'index.html':
+                content = content.replace(b'<head>',f'<head><meta name="batch-session" content="{store.instance}">'.encode(),1)
+            return self.reply(content,mime=mimetypes.guess_type(asset.name)[0] or 'application/octet-stream')
         body = self.body()
+        if path == '/api/page' and self.server.desktop and body.get('instance') == store.instance:
+            return self.server.watch_page(self)
         if path in ('/api/export-zip','/api/download'):
             as_zip = path == '/api/export-zip'
             started = False
@@ -390,12 +452,6 @@ def acquire_profile(data):
         raise ProfileBusy('此数据目录已有运行中的服务。') from exc
     return stream
 
-def open_workbench(port):
-    url = f'http://127.0.0.1:{port}/'
-    print(url,flush=True)
-    if not webbrowser.open(url):
-        print('浏览器未自动打开，请复制上方地址访问工作台。',file=sys.stderr)
-
 def existing_port(info):
     # A simultaneous launch may hold the profile while still opening the database.
     deadline = time.monotonic() + 3
@@ -410,11 +466,14 @@ def existing_port(info):
             # Never follow redirects or open an address supplied by the data directory.
             connection = HTTPConnection('127.0.0.1',port,timeout=1)
             try:
-                connection.request('GET','/api/instance')
+                connection.request('GET','/api/instance',headers={'X-Batch-Launch':record['instance']})
                 response = connection.getresponse()
-                if response.status != 200 or json.loads(response.read(256)) != {'instance':record['instance']}:
+                state = json.loads(response.read(256))
+                if response.status != 200 or not isinstance(state,dict) or state.get('instance') != record['instance']:
                     raise ValueError('工作台标识不匹配')
-                return port
+                if state.get('apiVersion') != API_VERSION:
+                    raise ValueError('旧版工作台仍在运行，请先保存草稿，等待任务完成后关闭原服务。')
+                return port,state
             finally:
                 connection.close()
         except (OSError,ValueError,HTTPException) as exc:
@@ -427,21 +486,54 @@ def main():
     parser = argparse.ArgumentParser(description='Tile Family 批量造关工具')
     parser.add_argument('--port',type=int,default=0)
     parser.add_argument('--data',type=Path,help='保存批次、历史记录和设置的数据目录')
+    parser.add_argument('--desktop',action='store_true',help='跟随网页退出，不主动打开浏览器')
     parser.add_argument('--open',action='store_true',help='启动后打开默认浏览器')
     parser.add_argument('--verbose',action='store_true')
     args = parser.parse_args()
     data = (args.data or ROOT / '运行数据').expanduser().resolve()
+    if args.open:
+        data.mkdir(parents=True,exist_ok=True)
+        with (data/'.launch.lock').open('a+b') as gate:
+            if sys.platform=='darwin':
+                import fcntl
+                try:
+                    fcntl.flock(gate,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    print('正在打开工作台。')
+                    return
+            return run(args,data,gate)
+    return run(args,data,None)
+
+
+def run(args,data,gate):
     info = data / '.workbench.json'
     try:
         profile = acquire_profile(data)
     except ProfileBusy:
         if not args.open:
             raise
-        open_workbench(existing_port(info))
+        port,state = existing_port(info)
+        url = f'http://127.0.0.1:{port}/'
+        print(url,flush=True)
+        open_tool_page(url,state['instance'],state['pages'])
+        if state['desktop'] and not state['pages']:
+            # Keep concurrent clicks coalesced until the new tab connects.
+            for _ in range(25):
+                time.sleep(.1)
+                if existing_port(info)[1]['pages']:
+                    break
         return
     with profile:
         info.unlink(missing_ok=True)
-        with LocalServer(('127.0.0.1',args.port),Handler) as server:
+        preferred = args.port or (56689 if not args.data else 0)
+        try:
+            local = LocalServer(('127.0.0.1',preferred),Handler)
+        except OSError as exc:
+            if args.port or not preferred or exc.errno!=errno.EADDRINUSE:
+                raise
+            local = LocalServer(('127.0.0.1',0),Handler)
+        with local as server:
+            server.desktop = args.open or args.desktop
             store = Store(data, default_output=ROOT / '输出模板' if not args.data else None)
             server.store = store
             server.verbose = args.verbose
@@ -451,10 +543,19 @@ def main():
                 with info.open('x',encoding='utf-8') as stream:
                     stream.write(dump({'port':server.server_port,'instance':store.instance}))
                 signal.signal(signal.SIGTERM,lambda *_:threading.Thread(target=server.shutdown,daemon=True).start())
+                url = f'http://127.0.0.1:{server.server_port}/'
+                print(url,flush=True)
                 if args.open:
-                    open_workbench(server.server_port)
-                else:
-                    print(f'http://127.0.0.1:{server.server_port}/',flush=True)
+                    def launch():
+                        try:
+                            open_tool_page(url,store.instance,0)
+                            # Cover the window between browser launch and the first page connection.
+                            for _ in range(25):
+                                if server.pages or server.closing.wait(.1):
+                                    break
+                        finally:
+                            gate.close()
+                    threading.Thread(target=launch,daemon=True).start()
                 server.serve_forever()
             except KeyboardInterrupt:
                 pass

@@ -66,6 +66,38 @@ let routeRevision=0,generatingRoute=null,preflightSequence=0;
 const submittingDrafts=new WeakSet(),importingDrafts=new WeakSet();
 const pendingRecreates=new Map(),recreatingJobs=new Set();
 const cropOperations=new Map();
+const serviceId=document.querySelector('meta[name=batch-session]')?.content;
+let sessionOnly=!!serviceId&&!/^#(jobs|progress|review|export)\b/.test(location.hash);
+if(serviceId){
+  // The launcher reads the session from the URL without touching the route.
+  const url=new URL(location.href);
+  if(url.searchParams.get('batch')!==serviceId){
+    url.searchParams.set('batch',serviceId);
+    history.replaceState(history.state,'',url);
+  }
+  let controller,retry;
+  async function connect(){
+    const current=controller=new AbortController();
+    try{
+      const response=await fetch('/api/page',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({instance:serviceId}),signal:current.signal});
+      if(!response.ok)return;
+      const reader=response.body.getReader();
+      while(!(await reader.read()).done){ /* server tracks the open connection even in hidden tabs */ }
+    }catch(error){if(current.signal.aborted)return;}
+    if(!current.signal.aborted)retry=setTimeout(connect,1000);
+  }
+  window.addEventListener('pagehide',()=>{clearTimeout(retry);controller.abort();});
+  window.addEventListener('pageshow',event=>{if(event.persisted)connect();});
+  window.addEventListener('beforeunload',event=>{
+    if(!$('#active-count').hidden||data.hasPending||document.querySelector('[data-live-lab]')||
+       (picked.size&&!exported)||submittingDrafts.has(draft())||importingDrafts.has(draft())){
+      event.preventDefault();event.returnValue=true;
+    }
+  });
+  connect();
+}
+
 let stateCursor='', syncTail=Promise.resolve(), pendingSync=0;
 const pageSize=3, compared=new Set();
 let currentJob='',shownSource='',scope='',sourceLayer=-1,sourceOnly=false,reviewGroup='',preflight=null,exportPlan=null,exportRule='',exportOutput='',useDefaultExportRule=true,exported=null;
@@ -156,7 +188,7 @@ function note(message,error=false,source='') {
   box.dataset.source=source;box.textContent=message; box.classList.toggle('error',error);
   notificationTimer=setTimeout(()=>{box.textContent='';},error?11000:5000);
 }
-const minimumApiVersion=42;
+const minimumApiVersion=43;
 async function requireCurrentService(){
   if(!stateCursor)await syncTail;
   if(Number(data.apiVersion||0)<minimumApiVersion)throw new Error('请重新启动批量造关工具并刷新页面，以使用新版后台。');
@@ -181,7 +213,12 @@ function sync(force=false) {
   pendingSync++;
   const apply=async()=>{
     try {
-      const next=await api('state'+(stateCursor?'?since='+encodeURIComponent(stateCursor):''));
+      const recent=sessionOnly;
+      const params=new URLSearchParams();
+      if(stateCursor&&stateCursor.startsWith('session-')===recent)params.set('since',stateCursor);
+      if(recent)params.set('session','1');
+      const next=await api('state'+(params.size?'?'+params:''));
+      if(next.hasPending!==undefined)data.hasPending=next.hasPending;
       const settingsChanged=next.settings&&JSON.stringify(next.settings)!==JSON.stringify(data.settings);
       const sourceCount=data.sources.length, jobCount=data.jobs.length;
       let revisionsChanged=false;
@@ -341,13 +378,19 @@ async function refreshTasks(){
 
 function rail(stage) {
   const crop=mode==='D'&&(stage!=='export'||cropDeliveryId)&&(stage!=='review'||jobById(filters.job)?.mode==='D');
-  const keys=crop?['import','config','progress']:['import','config','progress','export'];
-  const labels=crop?['导入模板','确认模板','处理结果与导出']:['导入模板','配置方案','生成候选','验证导出'];
-  const index=stage==='review'||crop&&stage==='export'?2:keys.indexOf(stage);
+  const steps=crop?{import:'导入模板',config:'确认模板',progress:'处理结果与导出'}:
+    {...(mode==='C'?{}:{import:'导入模板'}),config:'配置方案',progress:'生成候选',export:'验证导出'};
+  const current=stage==='review'||crop&&stage==='export'?'progress':stage;
+  const index=Object.keys(steps).indexOf(current);
   const reviewJob=['progress','review','export'].includes(stage)&&jobById(currentJob);
   const batch=reviewJob||jobById(draft().reviewOrigin);
-  const available=stage==='export'||scopedRows(pickedItems(),batch?{mode:batch.mode,jobId:batch.id}:{mode}).some(canExport);
-  return `<nav class="step-rail" aria-label="生成流程">${keys.map((k,i)=>`<button data-step="${k}" class="${i===index?'current':i<index?'done':''}" ${(mode==='C'&&i===0)||(i===2&&!batch)||(i===3&&!available)||(i===1&&!reviewJob&&mode!=='C'&&!draft().sourceIds.size)?'disabled':''}><span>${i<index?'✓':i+1}</span>${labels[i]}</button>`).join('')}</nav>`;
+  const disabled={
+    config:mode!=='C'&&!reviewJob&&!draft().sourceIds.size,
+    progress:!batch,
+    export:stage!=='export'&&(!batch||!scopedRows(pickedItems(),{mode:batch.mode,jobId:batch.id}).some(canExport))
+  };
+  return `<nav class="step-rail" aria-label="生成流程">${Object.entries(steps).map(([key,label],i)=>
+    `<button data-step="${key}" class="${i===index?'current':i<index?'done':''}" ${disabled[key]?'disabled':''} ${key===current?'aria-current="step"':''}><span>${i<index?'✓':i+1}</span>${label}</button>`).join('')}</nav>`;
 }
 function metricLine(m={}) {return `${fmt(m.count)} 张 · A ${fmt(m.a)} / B ${fmt(m.b)} · ${fmt(m.layers)} 层 · ${fmt(m.towerCount)} 塔（${fmt(m.towerRatio)}%）`;}
 import {entries,entryOf,titleOf,controls,packRemodel,readout} from './remodel.js';
@@ -1016,6 +1059,8 @@ function updateReview(){
   const head=jobById(filters.job),sourceId=rows[0]?.sourceId;
   const planJob=head&&(head.mode==='C'||head.sources?.includes(sourceId))?head.id:rows[0]?.jobId;
   const selected=scopedRows(pickedItems(),reviewScope()).filter(canExport);
+  const exportStep=$('.step-rail [data-step="export"]');
+  if(exportStep)exportStep.disabled=!selected.length;
   dest.innerHTML=`<div class="review-toolbar"><strong>${keys.length} 个成品项 · 已选 ${selected.length} 个候选</strong>${rows.length?`<button class="secondary" data-plan-for="${esc(planJob)}" data-source-plan="${esc(rows[0].sourceId)}">查看生成参数</button><button class="secondary" data-restore="${esc(planJob)}" data-source-plan="${esc(rows[0].sourceId)}">修改参数</button>`:''}${compareButton()}<button class="primary" data-action="export-preview" ${!selected.length?'disabled':''}>进入验证导出</button></div>
   ${rows.length?`<div class="group-tabs"></div>`:''}`;
   if(rows.length){
@@ -1172,6 +1217,10 @@ function route(restored=null,initialExportChecks=null) {
   }
   view=delivery?'export':['simulation','rule','import','config','progress','jobs','review','settings'].includes(v)?v:'import';
   if(['import','config'].includes(view)){switchMode(Object.hasOwn(modes,k)?k:'A');if(view==='import'&&mode==='C')view='config';}
+  if(sessionOnly&&view==='jobs'){
+    sessionOnly=false;
+    sync(true);
+  }
   if(view==='progress'){currentJob=k||currentJob;switchMode(jobById(currentJob)?.mode||mode);}
   const position=restored??(view==='review'?reviewPages[k]:null);
   if(view==='review'){
@@ -2528,16 +2577,20 @@ function rememberSession(){
   const plans=Object.fromEntries(Object.entries(drafts).map(([k,d])=>[k,{...d,sourceIds:[...d.sourceIds]}]));
   const exportDraft=view==='export'?currentExportDraft():view==='config'?returnContext?.exportDraft:null;
   try{
-    sessionStorage.setItem('batch-ui-v2',JSON.stringify({version:11,plans,modePages,configViews,reviewPages,mode,sourceMode,importChoice,currentJob,picked:[...picked],autoCropIds:[...autoCropIds],compared:[...compared],filters,reviewGroup,exportDraft,pendingRecreates:[...pendingRecreates],returnContext:view==='config'?returnContext:null}));
+    sessionStorage.setItem('batch-ui-v2',JSON.stringify({version:11,serviceId,sessionOnly,activeLab:document.querySelector('dialog[open] [data-live-lab],#lab-page [data-live-lab]')?.dataset.liveLab,plans,modePages,configViews,reviewPages,mode,sourceMode,importChoice,currentJob,picked:[...picked],autoCropIds:[...autoCropIds],compared:[...compared],filters,reviewGroup,exportDraft,pendingRecreates:[...pendingRecreates],returnContext:view==='config'?returnContext:null}));
     const fallback=submissionFallback();
     if(fallback.pendingSubmission||fallback.submissionDraft)clearSubmissionFallback();
   }catch(error){warnSession('暂存页面状态失败',error);return saveSubmissionFallback();}
   return true;
 }
-let initialExportChecks=null;
+let initialExportChecks=null,activeLab;
 try{
   const memo=JSON.parse(sessionStorage.getItem('batch-ui-v2')||'null');
-  if(memo){
+  if(memo&&(!serviceId||memo.serviceId===serviceId)){
+    if(serviceId){
+      sessionOnly=sessionOnly&&memo.sessionOnly;
+      activeLab=memo.activeLab;
+    }
     if(location.hash==='#review'&&history.state?.exportDraft&&memo.mode==='D'&&memo.currentJob){
       history.replaceState(history.state,'','#review/'+encodeURIComponent(memo.currentJob));
     }
@@ -2590,4 +2643,10 @@ const startupSync=sync(true);
 if(view==='config'&&draft().pendingSubmission)generate(false,true).catch(err=>note(err.message,true));
 if(view==='progress'&&pendingRecreates.has(currentJob))recreateJob(currentJob).catch(err=>note(err.message,true));
 await startupSync;
+if(activeLab){
+  try{
+    const task=await api('lab-tasks',{id:activeLab,detail:true});
+    await lab.show(task.request.items,task.summary.kind,task);
+  }catch(error){note('未能接续模拟，可从任务队列查看。'+error.message,true);}
+}
 setInterval(()=>{const n=$('[data-elapsed]');if(n&&+n.dataset.tick)n.textContent=duration(+n.dataset.elapsed+(Date.now()-Number(n.dataset.tick))/1000);},1000);setInterval(()=>{if(!document.hidden&&!pendingSync)sync();},1800);

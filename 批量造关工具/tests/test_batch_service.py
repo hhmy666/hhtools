@@ -113,6 +113,24 @@ class BatchServiceTests(unittest.TestCase):
         self.assertNotEqual(self.store.control({**body,'submissionId':'e'*32})['id'],first['id'])
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM slots').fetchone()[0],6)
 
+    def test_session_snapshot_and_queue_use_distinct_cursors(self):
+        old = self.store.create_job({'mode':'C','count':1})['id']
+        accept(self.store,self.base)
+        self.assertTrue(self.store.pending_outputs())
+        self.store.db.close()
+        self.store = batch_store.Store(self.root)
+        home = self.store.state(session=True)
+        self.assertEqual(home['jobs'],[])
+        self.assertFalse(self.store.pending_outputs())
+        fresh = self.store.create_job({'mode':'C','count':1})['id']
+        accept(self.store,self.variant)
+        delta = self.store.state(home['cursor'],session=True)
+        self.assertEqual([j['id'] for j in delta['jobs']],[fresh])
+        self.assertEqual(len(delta['jobs'][0]['candidates']),1)
+        full = self.store.state(delta['cursor'])
+        self.assertEqual([j['id'] for j in full['jobs']],[fresh,old])
+        self.assertEqual([j['id'] for j in self.store.state(full['cursor'],session=True)['jobs']],[fresh])
+
     def test_retained_batches_survive_restart_and_export_original_candidates(self):
         first = self.store.create_job({'mode':'C','count':1})['id']
         accept(self.store,self.base)

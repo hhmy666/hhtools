@@ -31,6 +31,7 @@ from repository_paths import SYNC_DIRECTORY_KEYS, discover_directories, reposito
 
 ROOT = Path(__file__).resolve().parents[1]
 # ProcessPoolExecutor lazily starts workers up to the number of runnable slots.
+API_VERSION = 43
 MAX_WORKERS = max(1, (getattr(os, 'process_cpu_count', os.cpu_count)() or 1))
 if os.name == 'nt':
     MAX_WORKERS = min(MAX_WORKERS, 61)
@@ -644,6 +645,11 @@ class Store:
                 status IN ('queued','paused','partial','failed')""",(PREFLIGHT_VERSION,)).fetchall()
             for row in pending:
                 self.check_legacy_job(row)
+
+        # A newly opened page needs this run's jobs, plus any recovered queue.
+        self.session_start = self.db.execute('SELECT coalesce(max(rowid),0) FROM jobs').fetchone()[0]
+        self.db.execute("""CREATE TEMP TABLE resumed AS SELECT id FROM jobs
+                           WHERE status IN ('queued','running','paused')""")
 
     def migrate_candidate_geometry(self):
         # Older profiles used an unconditional UNIQUE(geometry). Preserve IDs and
@@ -1431,13 +1437,23 @@ class Store:
                 WHERE job=? AND id<? ORDER BY id DESC LIMIT ?""",(job,before or 2**63-1,min(250,max(1,limit))))
             return [dict(row) for row in rows]
 
-    def state(self, since=None):
+    def pending_outputs(self):
+        # A batch creates alternatives. Delivering any selected version resolves it.
+        return bool(self.db.execute("""SELECT 1 FROM jobs j WHERE j.rowid>?
+            AND EXISTS (SELECT 1 FROM candidates c WHERE c.job=j.id)
+            AND NOT EXISTS (SELECT 1 FROM candidates c JOIN delivered_content d
+                            ON d.candidate=c.id WHERE c.job=j.id) LIMIT 1""",(self.session_start,)).fetchone())
+
+    def state(self, since=None, *, session=False):
         with self.lock:
             revision = self.revision
+            prefix = 'session-' if session else ''
+            if session:
+                since = since[len(prefix):] if since and since.startswith(prefix) else None
             match = re.fullmatch(r'([a-f0-9]{12}):(\d{1,18}):(\d{1,18}):(\d{1,18})',since or '')
             delta = match is not None and match[1] == self.instance and int(match[2]) <= revision
             if delta and int(match[2]) == revision:
-                return {'cursor':since,'unchanged':True}
+                return {'cursor':prefix+since,'unchanged':True}
             changed = [job for job,v in self.changed_jobs.items() if v > int(match[2])] if delta else []
             if delta and int(match[2]) < self.crop_names_revision:
                 crop_jobs = [row[0] for row in self.db.execute("SELECT id FROM jobs WHERE mode='D'")]
@@ -1450,6 +1466,13 @@ class Store:
             placeholders = ','.join('?'*len(filter_args)) or 'NULL'
             job_filter = f'WHERE id IN ({placeholders})' if delta else ''
             slot_filter = f'WHERE job IN ({placeholders})' if delta else ''
+            candidate_filter = ''
+            if session:
+                scope = f'SELECT id FROM jobs WHERE rowid>{self.session_start} UNION SELECT id FROM resumed'
+                conjunction = ' AND ' if delta else ' WHERE '
+                job_filter += conjunction + f'id IN ({scope})'
+                slot_filter += conjunction + f'job IN ({scope})'
+                candidate_filter = f' AND job IN ({scope})'
             sources = [self.source_summary(row) for row in self.db.execute(
                 'SELECT id,name,metrics,root FROM sources WHERE rowid>? ORDER BY rowid DESC',(source_after,))]
             jobs = {}
@@ -1461,8 +1484,8 @@ class Store:
                                     'error':row['error'],'sources':json.loads(row['ids']),'params':json.loads(row['params']),
                                     'retainedFrom':row['retained_from'],'presetId':row['preset_id'],'presetName':row['preset_name'],
                                     'workers':row['workers'] or 'auto','order':row['seq'],'seed':row['seed'],'seedText':row['seed'],'overrides':json.loads(row['overrides']),'candidates':[],'progress':[],'rejections':[],'done':0}
-            for row in self.db.execute("""SELECT job,id,name,metrics,source,parent FROM candidates
-                    WHERE rowid>? AND id NOT GLOB 'd_*' ORDER BY rowid""",(candidate_after,)):
+            for row in self.db.execute(f"""SELECT job,id,name,metrics,source,parent FROM candidates
+                    WHERE rowid>? {candidate_filter} AND id NOT GLOB 'd_*' ORDER BY rowid""",(candidate_after,)):
                 if jobs[row['job']]['mode'] != 'D':
                     jobs[row['job']]['candidates'].append(self.candidate_summary(row))
             settings = self.get_settings()
@@ -1511,7 +1534,7 @@ class Store:
             max_source,max_candidate = self.db.execute('SELECT (SELECT coalesce(max(rowid),0) FROM sources),'
                 '(SELECT coalesce(max(rowid),0) FROM candidates)').fetchone()
             presets = [dict(row) for row in self.db.execute('SELECT id,name,mode FROM presets ORDER BY rowid DESC')]
-            return {'apiVersion':42,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
+            return {'apiVersion':API_VERSION,'presets':presets,'cursor':f'{prefix}{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
                     'jobs':list(jobs.values()), 'sources':sources, 'settings':settings,
                     'historyCount':history_count, 'schedulerError':self.scheduler_error}
 

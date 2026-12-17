@@ -9,6 +9,24 @@ import level_table
 import board_codec
 
 
+class FailureMetricTests(unittest.TestCase):
+    def test_only_failed_games_with_valid_first_dead_end_count(self):
+        from predictor.scripts.report_metrics import aggregate_report_rows
+        rows = [dict(uid=1, wins=1, dead_end=80), dict(uid=2, wins=0, dead_end=None)]
+        for group in (rows[:1], rows):
+            result = aggregate_report_rows(group)
+            self.assertEqual(result['failure_fuuu_samples'], 0)
+            self.assertIsNone(result['failure_fuuu'])
+            self.assertIsNone(result['failure_dead_end_progress_percent'])
+        rows.append(dict(uid=3, wins=0, dead_end=51))
+        self.assertEqual(aggregate_report_rows(rows)['failure_fuuu'], 1)
+        rows.append(dict(uid=4, wins=0, dead_end=50))
+        result = aggregate_report_rows(rows)
+        self.assertEqual(result['failure_fuuu_samples'], 2)
+        self.assertEqual(result['failure_fuuu'], .5)
+        self.assertEqual(result['failure_dead_end_progress_percent'], 50.5)
+
+
 class LabTests(unittest.TestCase):
     candidate = test_workshop.WorkshopTests.candidate
 

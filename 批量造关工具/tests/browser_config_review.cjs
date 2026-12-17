@@ -39,7 +39,7 @@ async function run(){
           return route.fulfill({status:503,json:{error:'刷新失败'}});
         }
         if(resource==='/api/state')return route.fulfill({json:{
-          apiVersion:42,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
+          apiVersion:43,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
         }});
         if(resource==='/api/import'){
           const {files,ids}=route.request().postDataJSON();
@@ -82,7 +82,16 @@ async function run(){
           '.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css'
         }[path.extname(file)]});
       });
+      const steps=page.locator('.step-rail button');
+      async function checkSteps(keys,active){
+        assert.deepEqual(await steps.evaluateAll(els=>els.map(el=>el.dataset.step)),keys);
+        assert.equal(await page.locator('.step-rail .current').getAttribute('data-step'),active);
+        assert.deepEqual(await steps.locator('span').allTextContents(),keys.map((k,i)=>i<keys.indexOf(active)?'✓':String(i+1)));
+      }
+      const scratch=['config','progress','export'];
       await page.goto('http://batch.test/#review/job_legacy');
+      await page.locator('[data-filter=name]').waitFor();
+      await checkSteps(['import',...scratch],'progress');
       await page.locator('[data-filter=name]').fill('sam');
       await page.locator('[data-review-filters] summary').click();
       await page.locator('[data-filter=minCount]').fill('80');
@@ -290,6 +299,8 @@ async function run(){
         assert.equal(restored.towerDirection,2);
       }
       await page.locator('[data-mode=C]').click();
+      await checkSteps(scratch,'config');
+      assert.deepEqual(await steps.evaluateAll(els=>els.map(el=>el.disabled)),[false,true,true]);
       await page.locator('#policy-towerRatio').selectOption('bounds');
       await page.locator('[data-option=towerRatioMin]').fill('80');
       await page.locator('[data-option=towerRatioMax]').fill('10');
@@ -516,10 +527,19 @@ async function run(){
         await page.goto('http://batch.test/#review/isolatedC');
         assert.equal(await page.locator('[data-filter=job] option[value=isolatedD]').count(),0);
         assert.equal(await page.locator('.view-review .outcomes').count(),0);
-        await page.locator('[data-export-pick=choiceC]').click();
-        await page.locator('[data-action=export-preview]').click();
+        await checkSteps(scratch,'progress');
+        const exportStep=page.locator('.step-rail [data-step=export]');
+        const pickC=page.locator('[data-export-pick=choiceC]');
+        assert.ok(await exportStep.isDisabled());
+        await pickC.click();
+        assert.ok(await exportStep.isEnabled());
+        await pickC.click();
+        assert.ok(await exportStep.isDisabled());
+        await pickC.click();
+        await exportStep.click();
         await page.waitForURL('**/#export/isolatedC');
         await page.locator('#export-files').getByText(/choiceC_m.bytes/).waitFor();
+        await checkSteps(scratch,'export');
         assert.deepEqual(exportIds,['choiceC']);
         assert.equal(await page.locator('[data-export-check=choiceD]').count(),0);
         await page.locator('[data-mode=D]').click();
