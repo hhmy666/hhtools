@@ -26,13 +26,13 @@ export function countFields(p){
     if(used.has(i))return;
     const rx=['x','center'].includes(p.symmetry)?-x:x, ry=['y','center'].includes(p.symmetry)?-y:y;
     const partner=points.findIndex(([a,b])=>a===rx&&b===ry);
-    const indices=partner===i||partner<0?[i]:[i,partner];
+    const indices=p.symmetry==='both'?points.flatMap(([u,v],j)=>Math.abs(u)===Math.abs(x)&&Math.abs(v)===Math.abs(y)?[j]:[]):partner===i||partner<0?[i]:[i,partner];
     indices.forEach(j=>used.add(j));
     fields.push({indices,label:indices.map(j=>labels[j]).join('、')+(indices.length>1?' 各':'')});
   });
   return fields;
 }
-export function layoutFields(p,sel,num,esc,baseArea,lockTowers){
+export function layoutFields(p,sel,num,esc,baseArea,lockTowers,fixedTowers=false){
   const groups=p.normalStyle==='groups',fixed=['corners','sides'].includes(p.groupLayout);
   const regions=p.towerRegions||[],legacy=p.legacyTowerRegion;
   const center=regions.includes('center'),onlyCenter=centerOnly(regions);
@@ -41,20 +41,19 @@ export function layoutFields(p,sel,num,esc,baseArea,lockTowers){
   const directionSelect=(key,label,initial='自动选择')=>sel(key,label,[['',initial],...directions]);
   const centerChoices=[['','自动选择'],...directions];
   if(inherit)centerChoices.push(['inherit','沿用原配置（'+(directionNames[p.towerDirection]??'自动选择')+'）']);
-  return `<fieldset class="tower-region-picker"><legend>塔生成区域</legend>
+  return `${fixedTowers?'':`<fieldset class="tower-region-picker"><legend>塔生成区域</legend>
     <div class="region-grid">${positions.map(([k,label])=>`<button type="button" data-region="${k}" aria-pressed="${regions.includes(k)}">${label}</button>`).join('')}</div>
     <div class="region-caption"><small>${legacy?'历史方案 · 代表塔区域 '+regionText([legacy]):regionText(regions)}</small><button class="inline-action" type="button" data-region="auto">自动选择</button></div>
-    </fieldset>
+    </fieldset>`}
     <div class="fields three-fields">
-    ${onlyCenter&&!legacy?sel('centerTowerDirection','中心塔展开方向',centerChoices):
+    ${fixedTowers?'':onlyCenter&&!legacy?sel('centerTowerDirection','中心塔展开方向',centerChoices):
       center&&!legacy?directionSelect('towerDirection','外围塔展开方向','自动镜像'):
       directionSelect('towerDirection','塔展开方向')}
     ${sel('normalStyle','非塔区域风格',[['auto','自动选择'],['ring','外围一圈'],['groups','分散成 N 组']])}
     ${baseArea}
     </div>
-    ${!legacy && center && !onlyCenter?sel('centerTowerDirection','中心塔展开方向',centerChoices):''}
-    ${!legacy&&!onlyCenter||lockTowers?`<div class="tower-options">
-      ${!legacy&&!onlyCenter?'<small>指定方向作用于每组外围塔的代表塔，对称伙伴按塔位镜像展开。</small>':''}
+    ${!fixedTowers && !legacy && center && !onlyCenter?sel('centerTowerDirection','中心塔展开方向',centerChoices):''}
+    ${!fixedTowers&&(!legacy&&!onlyCenter||lockTowers)?`<div class="tower-options">
       <div class="tower-checks">
       ${!legacy&&!onlyCenter?`<label class="check"><input type="checkbox" id="tower-outside-normal" ${p.towerOutsideNormal?'checked':''} aria-describedby="tower-outside-hint">沿非塔外圈摆塔</label>`:''}
       ${lockTowers}</div>

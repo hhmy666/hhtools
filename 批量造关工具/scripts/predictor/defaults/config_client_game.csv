@@ -1,0 +1,9 @@
+Key,Value
+string,string
+配置项名称,值
+tower_help_random_switch,F
+tower_help_game_progress_param,100|100|100|100
+tower_help_bag_tile_param,100|100|100|100|100|100|100|100|100
+hide_tile_help_type,0
+prop_ingame_extraspace_switch,F
+coreplay_stage_num,6

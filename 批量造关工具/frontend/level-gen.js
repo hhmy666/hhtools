@@ -14,7 +14,7 @@
  */
 
 // ---------- CustomRandom：Marsaglia MWC，逐 bit 复刻 CustomRandom.cs ----------
-class CustomRandom {
+export class CustomRandom {
   mW = 521288629 >>> 0;
   mZ = 362436069 >>> 0; // ConstMz
 

@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "click_weights": [
+    {
+      "bag_bucket": 1,
+      "late": false,
+      "weights": [
+        1,
+        1.6125,
+        4.4817
+      ]
+    },
+    {
+      "bag_bucket": 1,
+      "late": true,
+      "weights": [
+        1,
+        2.3887,
+        2.8816
+      ]
+    },
+    {
+      "bag_bucket": 2,
+      "late": false,
+      "weights": [
+        1,
+        1.3419,
+        1.5569
+      ]
+    },
+    {
+      "bag_bucket": 2,
+      "late": true,
+      "weights": [
+        1,
+        2.531,
+        2.2325
+      ]
+    }
+  ],
+  "cost_residual": {
+    "intercept": 8.669029541057327,
+    "coefficients": {
+      "calibrated_cost": -0.1290493043424465,
+      "naked_win_rate": -280.3893268217761,
+      "assisted_win_rate": 101.14955189052533,
+      "high_pressure_count": 33.7598763983313,
+      "tile_count": 0.904102301951187,
+      "tower_fraction": -17.77209109491475,
+      "dead_end_progress": 141.92897747596012,
+      "a_kinds": -8.273037019894085,
+      "b_kinds": -23.002425729943912
+    }
+  },
+  "training": {
+    "android_replays": 294,
+    "observed_choices": 7914,
+    "cost_groups": 168,
+    "cost_template_families": 104,
+    "click_replay_result": 2550841,
+    "cost_result": 2556982
+  }
+}

@@ -36,7 +36,7 @@ def trend_base_options(areas, trend, layers, min_total, max_total):
 
 
 def ring_total_ceiling(symmetry, minimum, maximum):
-    if symmetry == 'center':
+    if symmetry in ('center','both'):
         maximum -= maximum % 2
         if maximum < minimum:
             raise ValueError('中心对称的环形必须有偶数张非塔牌')
@@ -45,7 +45,7 @@ def ring_total_ceiling(symmetry, minimum, maximum):
 
 def ring_base_options(areas, symmetry, layers=None, total=None, trend='auto'):
     """Keep bottom areas compatible with hollow-ring symmetry and layer budgets."""
-    centered = symmetry == 'center'
+    centered = symmetry in ('center','both')
     per_floor = 2 if centered else 1
     step = 4 * per_floor
     name = '中心对称环形' if centered else '当前环形'
@@ -109,6 +109,8 @@ def _offsets(layout, count):
 
 def _partners(layout, count, symmetry):
     positions = _offsets(layout, count)
+    if symmetry=='both':
+        symmetry='center'
     return [min(range(count), key=lambda j: hypot(positions[j][0]-mx, positions[j][1]-my))
             for mx, my in (geom._mirror(x, y, (0, 0), symmetry) for x, y in positions)]
 
@@ -144,6 +146,8 @@ def check_plan(params, total, layers, locked, width, height, mode='C', source=No
     if total < count*2 or total < layers+2*(count-1):
         raise ValueError('非塔张数不足以让每组堆叠并达到指定非塔层数')
     tiles = params.get('groupTiles')
+    if params.get('symmetry')=='both' and layout=='corners' and total%4:
+        raise ValueError('双轴对称要求四角等量，非塔总张数须为 4 的倍数')
     if not tiles:
         requested = params.get('symmetry', 'auto')
         if requested != 'auto':
@@ -152,6 +156,8 @@ def check_plan(params, total, layers, locked, width, height, mode='C', source=No
                 raise ValueError('成对镜像组需要偶数张非塔牌')
         check_group_capacity(params, layers, width, height, mode, source, total)
         return
+    if params.get('symmetry')=='both' and layout=='corners' and len(set(tiles))!=1:
+        raise ValueError('双轴对称要求四角各组张数相同')
     if sum(tiles) != total:
         raise ValueError(f'每组张数合计 {sum(tiles)}，须等于非塔总张数 {total}')
     if max(tiles) < layers:
@@ -447,8 +453,10 @@ def group_base_options(params, areas, layers, max_total=None):
     # Fixed totals give every compatible symmetry the same upper bound. With
     # automatic totals a single group permits at least as much as paired groups.
     maximum,step=max(domains,key=lambda option:(option[0],-option[1]))
-    if step==2:
-        maximum-=(maximum-count)%2
+    if sym=='both' and layout=='corners':
+        step=4
+    if step>1:
+        maximum-=(maximum-count)%step
     if maximum<count:
         raise ValueError('非塔张数不足以让每组堆叠并达到指定非塔层数')
     low,high=4*count,4*maximum
@@ -463,6 +471,8 @@ def group_base_options(params, areas, layers, max_total=None):
     if area_low>high:
         raise ValueError(f'按各组张数和非塔层数预留上层后，底座最多 {maximum} 张牌，即 {high} 格。'
                          '请减少底座铺牌面积或调整各组张数、层数。')
+    if step==4:
+        raise ValueError('双轴对称要求四角等量，底座面积须为 16 格的倍数')
     raise ValueError(f'镜像组底牌须成对分配，底座面积须在 {low} 至 {high} 格内，从 {low} 格起每次增加 {4*step} 格。')
 
 
@@ -551,7 +561,7 @@ def _grow_stack(budgets, slots, forced, center, axes, sym, old, special_base, rn
             orbit=geom._orbit((x,y),axes,sym) if sym else ((x,y),)
             if orbit[0]!=(x,y) or any(p not in valid for p in orbit):
                 continue
-            if len(orbit)==2 and max(abs(x-orbit[1][0]),abs(y-orbit[1][1]))<2:
+            if any(max(abs(x-u),abs(y-v))<2 for u,v in orbit[1:]):
                 continue
             dx,dy=abs(x-cx),abs(y-cy)
             if ring_size:
@@ -767,7 +777,12 @@ def check_group_capacity(params, layers, width, height, mode='C', source=None, t
 
 def _group_stacks(params,total,layers,axes,sym,slots,required,old,base,trend,rng,special):
     layout,count=_groups(params)
-    partners=_partners(layout,count,sym)
+    if sym=='both' and layout=='corners':
+        if total%4 or (base is not None and base%16) or len(set(params.get('groupTiles') or []))>1:
+            raise ValueError('双轴对称四角组需要四组等量，底层张数和总张数均需为 4 的倍数')
+        params=dict(params,groupTiles=[total//4]*4)
+    partner_axis='center' if sym=='both' else sym
+    partners=_partners(layout,count,partner_axis)
     reps=[i for i,j in enumerate(partners) if i<=j]
     centers=_group_centers(layout,count,axes,rng.choice(GROUP_INSETS),rng.choice(GROUP_INSETS))
     regions=_regions(centers,set.union(*slots))
@@ -783,7 +798,7 @@ def _group_stacks(params,total,layers,axes,sym,slots,required,old,base,trend,rng
         group_slots[i]=[]
         for floor_slots in slots:
             mirrored_slots=floor_slots & regions[j]
-            allowed={p for p in floor_slots & regions[i] if geom._mirror(*p,axes,sym) in mirrored_slots}
+            allowed={p for p in floor_slots & regions[i] if geom._mirror(*p,axes,partner_axis) in mirrored_slots}
             group_slots[i].append(allowed)
         if not params.get('groupTiles') or base is not None:
             floor_caps[i]=[]
@@ -811,7 +826,7 @@ def _group_stacks(params,total,layers,axes,sym,slots,required,old,base,trend,rng
     first=_bases(reps,partners,totals,heights,None if base is None else base//4,rng,limits)
     floor_counts={i:_counts(totals[i],heights[i],first[i],trend,rng) for i in reps}
     for i in reps:
-        if i==partners[i] and sym=='center':
+        if i==partners[i] and sym in ('center','both'):
             floor_counts[i]=_center_counts(floor_counts[i],first[i],trend,True,rng)
     _fit_trend(floor_counts,partners,layers,base,trend,sym)
     normal=set()
@@ -821,16 +836,26 @@ def _group_stacks(params,total,layers,axes,sym,slots,required,old,base,trend,rng
         forced={z:required.get(z,set()) & regions[i] for z in range(heights[i])}
         protected={p[:2] for p in special if p[2]==0}
         if i!=j:
-            protected={p for p in protected if geom._mirror(*p,axes,sym) in protected}
+            protected={p for p in protected if geom._mirror(*p,axes,partner_axis) in protected}
         # Stretch a larger horizontal pile vertically so its budget is also clear in silhouette.
         ratio=1
         if totals[i]>min(totals) and (layout,sym) not in (('row','y'),('column','x')):
             ratio=rng.uniform(1,totals[i]/min(totals))
         aspect=(ratio,1) if layout=='row' else (1,ratio) if layout=='column' else (1,1)
-        stack=_grow_stack(budgets,group_slots[i],forced,centers[i],axes,sym if i==j else None,old,protected,rng,
+        inner=sym if i==j else None
+        if sym=='both':
+            if layout=='corners' and i:
+                continue
+            cx,cy=centers[i]
+            inner='both' if i==j else 'x' if 2*cx==axes[0] else 'y' if 2*cy==axes[1] else None
+            if layout=='corners' and base is not None:
+                budgets=_counts(totals[i],heights[i],base//16,trend,rng)
+        stack=_grow_stack(budgets,group_slots[i],forced,centers[i],axes,inner,old,protected,rng,
                           aspect=aspect)
         normal |= stack
-        if i!=j:
+        if sym=='both':
+            normal.update((*p,z) for x,y,z in stack for p in geom._orbit((x,y),axes,sym))
+        elif i!=j:
             normal.update((*geom._mirror(x,y,axes,sym),z) for x,y,z in stack)
     if layout in ('row','column') and count==3 and totals[1]>=2*max(totals[0],totals[2]):
         axis=int(layout=='row')
@@ -868,7 +893,7 @@ def _ring_bridges(cx, cy, axes, sym, slots, fixed, base, budget, rng):
         bridges = fixed | set(anchors)
         if len(bridges) > budget or not bridges <= slots or bridges & base:
             continue
-        if any(geom._mirror(*p, axes, sym) not in bridges or _adjacent(p, bridges-{p})
+        if any(not set(geom._orbit(p, axes, sym)) <= bridges or _adjacent(p, bridges-{p})
                for p in bridges):
             continue
         covered = sum(_adjacent(p, bridges) for p in base)
@@ -882,7 +907,7 @@ def _vary_ring_counts(budgets, base, trend, sym, rng):
     # Evenly filled floors on a compact rectangle have very few distinct
     # stackings. Transfer a few whole symmetry groups between unlocked floors.
     floors = list(range(int(base is not None), len(budgets)))
-    step = 2 if sym == 'center' else 1
+    step = 2 if sym in ('center','both') else 1
     if len(floors) < 2 or not rng.randrange(4):
         return budgets
     counts = budgets.copy()
@@ -909,7 +934,7 @@ def _ring_stack(total,layers,axes,sym,slots,required,old,base,trend,rng,special)
     hole_y=int(floor(cy))
     opening={(hole_x+i,hole_y+j) for i in (0,1) for j in (0,1)}
     allowed=[{p for p in floor_slots if not geom._cells({p}) & opening} for floor_slots in slots]
-    if sym=='center':
+    if sym in ('center','both'):
         budgets=_paired_ring_counts(total,layers,base,trend)
     else:
         budgets=_counts(total,layers,None if base is None else base//4,trend,rng)
@@ -925,7 +950,7 @@ def _ring_stack(total,layers,axes,sym,slots,required,old,base,trend,rng,special)
             xs=range(x0,x1+1,2)
             ys=range(y0,y1+1,2)
             edge={(x,y) for x in xs for y in (y0,y1)} | {(x,y) for x in (x0,x1) for y in ys}
-            edge|={geom._mirror(*p,axes,sym) for p in edge}
+            edge|={q for p in edge for q in geom._orbit(p,axes,sym)}
             if any(_adjacent(p,edge-{p}) for p in edge) or not edge<=allowed[0]:
                 continue
             if len(edge)>budgets[0]:
@@ -937,7 +962,7 @@ def _ring_stack(total,layers,axes,sym,slots,required,old,base,trend,rng,special)
         # by staggered upper tiles. The independent flood fill checks closure.
         edge={(int(cx)+dx,int(cy)+dy) for dx,dy in COMPACT_RING_BASE}
         if base is None and total>=layers-1+len(edge) and rng.randrange(3):
-            if sym=='center':
+            if sym in ('center','both'):
                 if trend!='decrease' or total<=len(edge)*layers:
                     budgets=_paired_ring_counts(total,layers,MIN_RING_BASE_AREA,trend)
             else:

@@ -1,0 +1,696 @@
+import {seq,parts,cap,recommend,validatePlan,expand,parsePaste,targets} from './calibrate.js';
+import {parseCode,effectiveCode} from './parameters.js';
+import {openPlay} from './play.js';
+import {writeLevels} from './write-levels.js';
+
+const fmt=(n,d=0)=>Number.isFinite(n)?n.toFixed(d):'—';
+const pct=n=>Number.isFinite(n)?fmt(n*100,1)+'%':'—';
+const share=(n,b)=>b?pct(n/b):'—';
+
+function pressure(r){
+  return `<div class="parts"><small>首次满包 ${pct(r.first_full)}</small><small>高压 ${fmt(r.high_pressure_count,1)} 次</small>
+    <small>道具 ${fmt(r.mean_prop_uses,2)} 次</small><small>复活 ${fmt(r.mean_revives,2)} 次</small>
+    <small>扩容消耗 ${fmt(r.mean_unlimited_space_cost)}</small><small>首次无解进度 ${pct(r.firstDead==null?null:r.firstDead/100)}</small></div>
+    <div class="table-wrap"><table><thead><tr><th>进度</th><th>到达局数</th><th>平均占格</th><th>剩一格</th><th>满包</th><th>8 格占比</th><th>道具次数</th></tr></thead>
+    <tbody>${r.bins.map((b,i)=>`<tr><td>${i*20}–${i*20+20}%</td><td>${b.reached||0}</td>
+    <td><span class="meter" style="--v:${b.clicks?b.occupied/b.clicks*12.5:0}%">${fmt(b.occupied/b.clicks,2)}</span></td>
+    <td>${share(b.high,b.clicks)}</td><td>${share(b.full,b.clicks)}</td><td>${share(b.expanded,b.clicks)}</td><td>${b.props||0}</td></tr>`).join('')}</tbody></table></div>
+    <small>按点击后状态统计，容量随扩容变化。失败无解样本 ${r.failure_fuuu_samples} 局 · ${r.model}</small>`;
+}
+
+const metrics=[
+  ['人均消耗','mean_cost'],['裸胜率','naked_win_rate',pct],['时长 · 分钟','mean_duration_seconds',v=>fmt(v/60,2)],
+  ['失败无解进度','failure_dead_end_progress_percent',v=>pct(v==null?null:v/100)],['失败 FUUU','failure_fuuu',pct],
+  ['道具后胜率','assisted_win_rate',pct],['首次满包','first_full',pct],['高压次数','high_pressure_count',v=>fmt(v,2)],
+  ['胜利 FUUU','win_fuuu',pct],['道具次数','mean_prop_uses',v=>fmt(v,2)],['复活次数','mean_revives',v=>fmt(v,2)],
+  ['扩容消耗','mean_unlimited_space_cost'],['生命消耗','mean_life_cost'],['道具消耗','mean_tool_cost'],
+  ['复活消耗','mean_revive_cost'],['平均点击次数','mean_clicks',v=>fmt(v,1)],['失败无解样本','failure_fuuu_samples']
+];
+const names={simulation:'通关模拟',rule:'按规则配置',target:'按目标消耗配置'};
+const title=mode=>mode==='simulation'?names.simulation:'一键配置新参数';
+const identity=x=>JSON.stringify([x.id,x.levelId||'']);
+const active=m=>['queued','running','paused'].includes(m.status);
+const count=x=>x.saved.filter(Boolean).length;
+const label=x=>x.levelId&&x.levelId!==x.name?`关卡 ${x.levelId} · ${x.name}`:x.name;
+const ruleKey='batch-copy-rules-v1';
+const resultStatus=r=>r.goal?(r.matched?'达标':'未达标')+(r.rise?' · 消耗回升':''):'已模拟';
+function reviewSkipped(action,summary,issues,canContinue,esc){
+  if(!issues.length)return true;
+  const dialog=document.createElement('dialog');
+  dialog.className='lab-review';
+  dialog.innerHTML=`<h2>${action}</h2><p>${esc(summary)}</p>
+    <div class="table-wrap"><table><thead><tr><th>本次跳过</th><th>原因</th></tr></thead><tbody>${issues.map(([item,reason])=>`<tr><td>${esc(item)}</td><td>${esc(reason)}</td></tr>`).join('')}</tbody></table></div>
+    <form method="dialog" class="end-actions"><button class="secondary" value="cancel">${canContinue?'取消':'关闭'}</button>
+    ${canContinue?`<button class="primary" value="ok">继续${action}</button>`:''}</form>`;
+  document.body.append(dialog);
+  return new Promise(resolve=>{
+    dialog.onclose=()=>{dialog.remove();resolve(dialog.returnValue==='ok');};
+    dialog.showModal();
+  });
+}
+
+function downloadResults(rows,request){
+  const cell=value=>{
+    let text=String(value??'');
+    if(typeof value==='string'&&/^\s*[=+\-@]/.test(text))text="'"+text;
+    return '"'+text.replaceAll('"','""')+'"';
+  };
+  const matrix=[['模板','关卡 ID','副本','副本参数','A 种类','随机种子','幸运值','B 种类','关位','幸运值策略','每组模拟局数',
+    ...metrics.map(([name])=>name),'目标消耗','结果']];
+  for(const r of rows){
+    const values=metrics.map(([,key,fn])=>{
+      const v=r[key];
+      if(!Number.isFinite(v))return '';
+      if(key==='mean_duration_seconds')return v/60;
+      if(key==='failure_dead_end_progress_percent')return v+'%';
+      return fn===pct?Number((v*100).toFixed(8))+'%':v;
+    });
+    matrix.push([r.name,r.levelId||r.origin,r.slot,r.code,...parts(r.code),request.level,request.strategy,request.trials,
+      ...values,r.goal,resultStatus(r)]);
+  }
+  const csv=matrix.map(row=>row.map(cell).join(',')).join('\r\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob(['\ufeff',csv,'\r\n'],{type:'text/csv;charset=utf-8'}));
+  a.download=`${names[request.kind]}-${new Date().toISOString().replace(/[:.]/g,'-')}.csv`;
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+}
+
+function resultRow(r,i,esc){
+  const what=esc(label(r))+(r.slot?' · 副本'+r.slot:'');
+  if(r.error)return `<tr><td>${what}</td><td colspan="20" class="problem">${esc(r.error)}</td></tr>`;
+  return `<tr><td><button class="inline-action" data-pressure="${i}">${what}</button></td><td>${esc(r.code)}</td>${metrics.map(([,key,fn])=>`<td>${fn?fn(r[key]):fmt(r[key])}</td>`).join('')}<td>${r.goal||'—'}</td><td>${resultStatus(r)}</td></tr>`;
+}
+function resultsTable(state,esc){
+  return `<div class="section-heading"><h3>本次结果 <small>第 ${esc(state.level)} 关 · 策略 ${esc(state.strategy)} · 每组 ${esc(state.trials)} 局</small></h3>
+    <button class="secondary" data-lab="csv">导出 CSV</button></div>
+    <div class="table-wrap"><table><thead><tr><th>模板 · 副本</th><th>副本参数</th>${metrics.map(([k])=>`<th>${k}</th>`).join('')}<th>目标消耗</th><th>结果</th></tr></thead><tbody></tbody></table></div><div class="pressure"></div>`;
+}
+function createItem(item){
+  const codes=recommend(item);
+  const rows=codes.map((code,i)=>({code:effectiveCode(item.saved[i]||code,item.counts),locked:!!item.saved[i],goal:'',ready:!!item.saved[i]}));
+  return {...item,rows,selected:count(item)<10,source:count(item)?'saved':'recommended'};
+}
+function workshop({api,esc,openHost,loadBoard,readImportFiles}){
+  const roots=new Map(), memory=new Map();
+  const opts=(list,value)=>list.map(([id,text])=>`<option value="${esc(id)}" ${String(id)===String(value)?'selected':''}>${esc(text)}</option>`).join('');
+  const button=(act,text,cls='secondary',attr='')=>`<button class="${cls}" data-lab="${act}" ${attr}>${text}</button>`;
+  const close='<button class="secondary" data-action="close-board">关闭</button>';
+  const field=(label,attr,value,type='text')=>`<label>${label}<input type="${type}" ${attr} value="${esc(value)}"></label>`;
+  const select=(label,attr,options,value)=>`<label>${label}<select ${attr}>${opts(options,value)}</select></label>`;
+  function shell(mode){
+    return `<header class="page-heading"><h1>${title(mode)}</h1></header><div id="lab-page"></div>`;
+  }
+  function mount(mode){
+    const dest=document.querySelector('#lab-page');
+    if(roots.has(mode)){dest.append(roots.get(mode));return;}
+    const root=document.createElement('div');
+    roots.set(mode,root);dest.append(root);
+    function start(){
+      root.onclick=root.onchange=root.oninput=null;
+      root.className='';
+      root.removeAttribute('data-chapter');
+      if(root.isConnected)root.closest('.view').querySelector('.page-heading h1').textContent=title(mode);
+      root.innerHTML=`<section class="panel lab-import"><h3>导入模板</h3><div class="method-row">${['输入模板 ID','输入关卡 ID','上传模板文件'].map((t,i)=>`<button data-import-type="${i}">${t}</button>`).join('')}</div>
+        <textarea rows="7"></textarea><label class="lab-drop" hidden>选择或拖入模板文件<input type="file" multiple accept=".bytes"></label>
+        <div class="split-line"><span role="status" class="meta">支持批量导入</span>${button('load','解析模板','primary')}</div></section>`;
+      const text=root.querySelector('textarea'),drop=root.querySelector('.lab-drop'),file=drop.querySelector('input'),status=root.querySelector('[role=status]');
+      const tabs=root.querySelectorAll('[data-import-type]');
+      let choice=0;
+      const drafts=['',''];
+      tabs.forEach((tab,i)=>tab.onclick=()=>{
+        if(choice<2)drafts[choice]=text.value;
+        choice=i;tabs.forEach(t=>t.setAttribute('aria-pressed',String(t===tab)));
+        text.hidden=i===2;drop.hidden=i!==2;
+        text.value=drafts[i]||'';
+        text.placeholder=i===1?'输入关卡 ID，可用空格、逗号或换行分隔':'输入模板 ID，可用空格、逗号或换行分隔';
+        text.setAttribute('aria-label',tab.textContent);
+      });
+      tabs[0].onclick();
+      drop.ondragover=e=>e.preventDefault();
+      drop.ondrop=e=>{e.preventDefault();file.files=e.dataTransfer.files;};
+      root.querySelector('[data-lab=load]').onclick=async e=>{
+        const el=e.currentTarget;el.disabled=true;
+        try{
+          const ids=text.value.split(/[,，、\s]+/).filter(Boolean);
+          if(choice===2?!file.files.length:!ids.length)throw Error('请先填写 ID 或选择文件。');
+          status.textContent='正在读取模板…';
+          const input=choice===2?{files:await readImportFiles([...file.files],[])}:choice?{levels:ids}:{ids};
+          const info=await api('lab-inputs',input);
+          if(!info.items.length)throw Error(info.errors.map(v=>v.name+' · '+v.error).join('，')||'没有可用模板');
+          await editor(root,info,mode,start);
+        }catch(error){status.textContent=error.message;status.className='problem';}
+        finally{el.disabled=false;}
+      };
+    }
+    start();
+  }
+
+  async function show(list,mode='simulation',history=null){
+    if(!list.length)throw Error('请先选择模板。');
+    const info=await api('lab-inputs',{candidates:list.map(x=>({id:x.id,levelId:x.levelId}))});
+    if(!info.items.length)throw Error(info.errors[0]?.error||'没有可用模板。');
+    const {host}=openHost(title(mode));
+    const root=document.createElement('div');host.replaceChildren(root);
+    await editor(root,info,mode,null,history);
+  }
+  async function editor(root,info,mode,back,history){
+    const strategy=await api('strategies',{}).catch(e=>({strategies:{},error:e.message}));
+    const items=info.items.map(createItem);
+    const independent=!!back;
+    const find=s=>root.querySelector(s);
+    const state={level:300,strategy:1,trials:1000,workers:0,rule:'2',tolerance:10,direction:'both',adjust:'1',seeds:'0-31',time:'',win:'',
+      first:'',last:'',gaps:'',curve:'linear',pasteType:'params',custom:[[3,2,1,4],[4,2,1,3]],ruleName:'',...history?.request?.settings};
+    let request=history?.request;
+    let selected=new Set([0]),current=items[0],job=null,results=[],message='',problem=false;
+    for(const x of items){
+      if(mode==='simulation'||items.length===1)x.selected=true;
+      if(!independent&&!history&&memory.has(identity(x))&&JSON.stringify(memory.get(identity(x)).saved)===JSON.stringify(x.saved)){
+        const saved=memory.get(identity(x));
+        x.rows=structuredClone(saved.rows);x.source=saved.source;x.original=saved.original;x.origin=saved.origin;
+      }
+    }
+    current=items.find(x=>x.selected)||current;
+    const checked=()=>items.filter(x=>x.selected);
+    const indices=()=>seq.filter(i=>selected.has(i));
+    const isSim=()=>mode==='simulation',isRule=()=>mode==='rule';
+    const remember=()=>{if(!independent&&!history)for(const x of items)memory.set(identity(x),x);};
+    const settings=(k,t,attr='',type='number')=>field(t,`data-state="${k}" ${attr}`,state[k],type);
+    const choice=(k,t,list)=>select(t,`data-state="${k}"`,list,state[k]);
+    const range=v=>{
+      if(!v)return null;
+      if(!/^\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?$/.test(v.trim()))throw Error('请输入数值或范围，例如 7-9。');
+      const p=v.trim().split('-').map(Number);
+      return [p[0],p.at(-1)];
+    };
+    function feedback(text,bad=false){
+      message=text;problem=bad;
+      const el=find('[role=status]');
+      if(el){el.textContent=text;el.classList.toggle('problem',bad);}
+    }
+    function setCode(x,i,code,ready=true){
+      code=effectiveCode(code,x.counts);
+      const r=x.rows[i];
+      if(r.code!==code){delete r.result;delete r.suggestion;}
+      delete r.failure;
+      r.code=code;r.ready=ready;
+    }
+    const sourceOptions=x=>[['recommended','按牌量推荐'],...(x.levels.length?[['original','原副本参数']]:[]),...(count(x)?[['saved','已保存方案']]:[]),['manual','自定义参数']];
+    function loadSource(x,source){
+      if(source==='original'&&!x.original)throw Error('请先选择原关卡 ID。');
+      const recommended=recommend(x);
+      if(source!=='manual')x.rows.forEach((r,i)=>{
+        if(isRule()&&r.locked)return;
+        const code=source==='original'?x.original[i]:source==='saved'?x.saved[i]||recommended[i]:recommended[i];
+        setCode(x,i,code,source==='original'||source==='saved'&&!!x.saved[i]);
+      });
+      x.source=source;
+    }
+    function fromLevel(){
+      if(!current.levels.length)return '';
+      return `<details class="original-picker" ${current.source==='original'?'open':''}><summary>原关卡参数${current.origin?' · '+esc(current.origin):''}</summary>
+        <div class="run-row"><label>搜索关卡 ID<input type="search" aria-label="搜索原 LevelId" id="original-search"></label><label>原关卡 ID<select id="original"></select></label>${button('inherit','载入参数','secondary','id="inherit"')}</div></details>`;
+    }
+    function bindLevel(){
+      const input=find('#original-search'),el=find('#original');
+      if(!input)return;
+      el.onchange=()=>find('#inherit').disabled=!el.value;
+      input.oninput=()=>{
+        const q=input.value.trim().toLowerCase(),list=current.levels.filter(k=>k.toLowerCase().includes(q));
+        const value=list.find(k=>k.toLowerCase()===q)|| (list.length===1?list[0]:!q?(el.value||current.origin):'');
+        el.innerHTML=opts([...(list.length===1?[]:[['',list.length?'请选择':'没有匹配项']]),...list.map(k=>[k,k])],value);
+        el.disabled=!list.length;el.onchange();
+      };
+      input.onkeydown=e=>{if(e.key==='Enter'||e.key==='ArrowDown'){e.preventDefault();el.focus();}};
+      input.oninput();
+    }
+
+    const savedRules=()=>JSON.parse(localStorage.getItem(ruleKey)||'{}');
+    const customRule=()=>state.custom.map(values=>{
+      const [first,step,delta,floor]=values.map(Number);
+      if(![first,step,delta,floor].every(Number.isInteger)||first<2||first>10||step<1||delta<0||floor<1||floor>19)throw Error('请核对递减起点、间隔、递减量和最低值。');
+      return {first,step,delta,floor};
+    });
+    function controls(){
+      if(isRule())return `<div class="run-row">${choice('rule','推演规则',[['2','每两档递减'],['1','每档递减'],['3','每三档递减'],['early','从副本2开始递减'],['same','保持不变'],['original','沿用原副本梯度'],['custom','自定义'],...Object.keys(savedRules()).map(k=>['user:'+k,k])])}
+        ${button('unlock','重新配置全部副本')}</div>`+
+        (state.rule==='custom'?`<div class="lab-advanced">${state.custom.map((v,k)=>`<div class="lab-grid">${v.map((n,j)=>field((k?'B ':'A ')+['开始递减副本','递减间隔','每次递减','最低值'][j],`data-rule="${k},${j}" min="${[2,1,0,1][j]}"`,n,'number')).join('')}</div>`).join('')}
+        <div class="run-row">${settings('ruleName','规则名称','maxlength="40"','text')}${button('store','保存规则')}</div></div>`:'');
+      const rules=Object.keys(strategy.strategies);
+      const s=strategy.strategies[state.strategy];
+      const auto=isSim()?Math.min(info.auto,Math.max(1,checked().length*indices().length)):info.auto;
+      return `<div class="lab-grid">
+        ${settings('level','关位','min="200" max="10000"')}${choice('strategy','幸运值策略',rules.map(n=>[n,'策略 '+n]))}
+        ${settings('trials','每组模拟局数','id="trials" min="1" max="10000"')}${choice('workers','并行工作进程',[[0,`自动 · 最多 ${auto} 个`],...Array.from({length:info.limit},(_,i)=>[i+1,`${i+1} 个`])])}</div>
+        ${s?`<details><summary>策略详情 · ${strategy.builtin?'内置示例，仅供体验':'本地 CSV'} · ${strategy.enabled?'已启用':'未启用'}</summary>进度 ${esc(s.progress.join(' / '))} · 背包占格 ${esc(s.bag.join(' / '))}</details>`:esc(strategy.error||'')}
+        ${isSim()?'':`<div class="lab-grid">${settings('tolerance','允许偏差（%）','min="0" max="100" step="any"')}${choice('direction','偏差方向',[['both','双向'],['up','仅偏高'],['down','仅偏低']])}${choice('adjust','允许调整 A/B',[['0','不允许调整'],['1','±1'],['2','±2'],['custom','自定义范围']])}${settings('seeds','随机种子','placeholder="0-31"','text')}</div>
+        <details class="lab-advanced"><summary>批量填写目标与附加条件</summary><div class="lab-grid">
+          ${settings('first','副本1目标','min="1"')}${settings('last','副本10目标','min="1"')}${choice('curve','目标曲线',[['linear','均匀递减'],['slow','先慢后快'],['fast','先快后慢']])}${settings('gaps','相邻消耗差值','placeholder="100 或 200,100"','text')}
+          ${settings('win','裸胜率（%）','placeholder="如 5-10"','text')}${settings('time','时长（分钟）','placeholder="如 3-5"','text')}${button('curve','填充目标')}${button('copyGoals','目标应用到勾选模板')}</div></details>`}`;
+    }
+    function openPaste(){
+      const dest=isSim()?indices():seq;
+      if(!dest.length)throw Error('请先选择副本。');
+      const dialog=document.createElement('dialog');
+      dialog.className='lab-paste';
+      dialog.setAttribute('aria-label','批量粘贴');
+      dialog.innerHTML=`<h2>批量粘贴</h2><p>${esc(label(current))} · ${dest.length===10?'全部副本':'副本'+dest.map(i=>i+1).join('、')}</p>
+        ${mode==='target'?choice('pasteType','填入内容',[['params','副本参数'],['goal','目标消耗']]):''}
+        <label><span></span><textarea rows="5" autofocus data-state="paste"></textarea></label>
+        <div role="status"></div>
+        <div class="end-actions"><button class="secondary">取消</button>${button('paste','填入表格','primary')}</div>`;
+      const input=dialog.querySelector('textarea'),type=dialog.querySelector('select');
+      const status=dialog.querySelector('[role=status]'),apply=dialog.querySelector('.primary');
+      const isGoal=()=>type?.value==='goal';
+      function preview(){
+        status.classList.remove('problem');
+        apply.disabled=true;
+        if(!input.value.trim()){status.textContent='多组内容可用空格、逗号或换行分隔。';return;}
+        try{
+          const {values,uncertain}=parsePaste(input.value,isGoal(),dest.length,current.counts);
+          const n=Math.min(dest.length,values.length);
+          const rows=dest.slice(0,n).map((i,j)=>[i,isGoal()?values[j]:effectiveCode(values[j],current.counts)]);
+          const hint=uncertain?'请核对连续数字的拆分。':'';
+          status.innerHTML=`识别 ${values.length} 组，将填入 ${n} 个副本。${hint}<div class="paste-preview">${rows.map(([i,v])=>`<span>副本${i+1}　${esc(v)}</span>`).join('')}</div>`;
+          apply.disabled=false;
+          return rows;
+        }catch(e){status.classList.add('problem');status.textContent=e.message;}
+      }
+      function changeType(){
+        dialog.querySelector('label span').textContent=isGoal()?'目标消耗':'副本参数（A | 随机种子 | 幸运值 | B）';
+        input.placeholder=isGoal()?'2000 1800 1600':'8|0|100|4 7|0|100|4';
+        input.value='';preview();input.focus();
+      }
+      if(type)type.onchange=changeType;
+      input.oninput=preview;
+      dialog.querySelector('.secondary').onclick=()=>dialog.close();
+      dialog.onclose=()=>dialog.remove();
+      apply.onclick=()=>{
+        const rows=preview();
+        if(!rows)return;
+        for(const [i,v] of rows){
+          if(isGoal()){
+            current.rows[i].goal=v;
+            delete current.rows[i].suggestion;
+          }else{
+            setCode(current,i,v);
+            if(isRule())current.rows[i].locked=true;
+          }
+        }
+        if(type)state.pasteType=type.value;
+        if(!isGoal())current.source='manual';
+        dialog.close();
+        feedback(`已填入 ${rows.length} 个副本。`);draw();
+        find('[data-lab=openPaste]').focus({preventScroll:true});
+      };
+      document.body.append(dialog);
+      dialog.showModal();
+      changeType();
+    }
+    function table(){
+      const target=mode==='target',custom=target&&state.adjust==='custom';
+      const list=isSim()?indices():seq;
+      const picker=isSim()?`<div class="slot-choices">${seq.map(i=>`<label><input type="checkbox" data-slot="${i}" ${selected.has(i)?'checked':''}>副本${i+1}</label>`).join('')}</div>`:'';
+      const paste=button('openPaste','批量粘贴','inline-action','aria-haspopup="dialog"');
+      return `<div class="split-line"><strong>${isSim()?`已选 ${list.length} 个副本`:isRule()?'勾选基准，保留其参数':'只搜索已填目标的副本'}</strong>
+        <div class="actions">${isSim()?[['all','全选'],['invert','反选'],['none','清除选择']].map(([k,t])=>button(k,t,'inline-action')).join(''):''}${paste}</div></div>${picker}
+        ${!list.length?'':`<div class="table-wrap"><table class="copy-table"><thead><tr>${isRule()?'<th>基准</th>':''}<th>副本</th>${target?'<th>目标消耗</th>':''}<th>副本参数</th>${['A 种类','B 种类','随机种子','幸运值'].map(t=>`<th>${t}</th>`).join('')}${custom?'<th>A 范围</th><th>B 范围</th>':''}${target?'<th>搜索种子</th>':''}<th>人均消耗</th><th>操作</th></tr></thead><tbody>${list.map(i=>{
+        const r=current.rows[i],values=r.code.split('|');
+        const cell=(key,v,attr='')=>`<td><input aria-label="副本${i+1} ${esc(({code:'副本参数',0:'A 种类',1:'随机种子',2:'幸运值',3:'B 种类',a:'A 范围',b:'B 范围',goal:'目标消耗',seeds:'搜索种子'})[key])}" data-index="${i}" data-cell="${key}" value="${esc(v??'')}" ${attr}></td>`;
+        return `<tr>${isRule()?`<td><input aria-label="副本${i+1} 基准" data-anchor="${i}" type="checkbox" ${r.locked?'checked':''}></td>`:''}<td>副本${i+1}</td>
+          ${target?cell('goal',r.goal,'type="number" min="1"'):''}${cell('code',r.code)}
+          ${[0,3,1,2].map(j=>cell(j,values[j],'inputmode="numeric"')).join('')}
+          ${custom?cell('a',r.a,'placeholder="固定"')+cell('b',r.b,'placeholder="固定"'):''}
+          ${target?cell('seeds',r.seeds,`placeholder="${esc(state.seeds)}"`):''}
+          <td data-cost="${i}">${fmt(r.result?.mean_cost)}${r.result?.rise?' · 回升':''}</td><td>${button('play','试玩','inline-action',`data-row="${i}"`)}
+          ${target&&r.goal?button('retry','单独重算','inline-action',`data-row="${i}"`):''}
+          ${r.suggestion?button('accept',`采用最接近的参数（${fmt(r.suggestion.mean_cost)}）`,'inline-action',`data-row="${i}"`):''}</td></tr>`;
+      }).join('')}</tbody></table></div>`}`;
+    }
+    function updateActions(){
+      const busy=job&&active(job);
+      find('fieldset').disabled=!!busy;
+      const buttons=find('.lab-actions .actions');
+      if(!busy||!find('[data-lab=pause]')){
+        buttons.innerHTML=busy?button('pause',job.status==='paused'?'继续':'暂停')+button('stop','停止'):`${independent?button('write','写入关卡配置'):''}${button('save','保存参数方案')}${button('start',isRule()?'生成参数':isSim()?'开始模拟':'开始搜索','primary','id="run-sim"')}`;
+      }else{
+        find('[data-lab=pause]').textContent=job.status==='paused'?'继续':'暂停';
+      }
+      const progress=job?`${job.message} · ${job.done}/${job.target}${job.kind==='rule'?'':` · 新计算 ${job.computed} 组，复用 ${job.reused} 组`}`:'';
+      const status=find('.lab-actions [role=status]');
+      status.classList.toggle('problem',problem);
+      status.innerHTML=`${busy?`<progress value="${job.done}" max="${job.target}"></progress> `:""}${esc(message||progress)}`;
+    }
+    let shown;
+    function draw(){
+      const x=current,m=x.counts;
+      const sameTemplate=shown===x;
+      shown=x;
+      const originalOpen=sameTemplate&&find('.original-picker')?.open;
+      const listOpen=find('.lab-items')?.open;
+      const listTop=find('.lab-items>div:last-child')?.scrollTop;
+      const offsets=[...root.querySelectorAll('.table-wrap')].map(el=>[el.scrollTop,el.scrollLeft]);
+      root.className='workshop lab'+(back?' panel':'');
+      const tabs=Object.entries(names).map(([k,t])=>button(k,t,'lab-tab',`aria-pressed="${k===mode}"`)).join('');
+      root.innerHTML=`<div class="dialog-heading">${back?`<strong>${items.length} 个模板</strong>`:`<h2>${title(mode)}</h2>`}<div class="actions">${back?button('back','返回导入'):close}</div></div>
+        ${info.errors.length||info.merged.length||info.warning?`<details><summary>合并重复 ${info.merged.length} 份 · 失败 ${info.errors.length} 份${info.warning?' · 关卡配置读取提示':''}</summary>${esc([...info.merged,...info.errors.map(v=>v.name+' · '+v.error),info.warning].join('，'))}</details>`:''}
+        <fieldset>
+        <div class="lab-tabs">${tabs}</div>
+        ${items.length>1?`<details class="lab-items"><summary>已勾选 ${checked().length} / ${items.length} 个模板</summary>
+          <div class="actions">${button('selectAll','全选','inline-action')}${button('incomplete','勾选未配置和部分配置','inline-action')}${button('selectNone','清除选择','inline-action')}</div>
+          <div>${items.map((v,i)=>`<label><input data-item="${i}" type="checkbox" ${v.selected?'checked':''}>${esc(label(v))} · ${count(v)===10?'已配置':count(v)?'部分配置':'未配置'} ${count(v)}/10</label>`).join('')}</div></details>`:''}
+        <div class="run-row">${select('当前模板','id="sim-board"',items.map((v,i)=>[i,label(v)+(v.selected?'':'（未勾选）')]),items.indexOf(x))}${select('参数来源','id="lab-source"',sourceOptions(x),x.source)}${items.length>1?button('sourceAll','来源应用到勾选模板'):''}</div>
+        <small>A ${m.a} 张 / B ${m.b} 张 · ${m.towers} 座塔 · 其他 ${m.other} 张 · 已保存 ${count(x)}/10${x.original?.some(c=>effectiveCode(c,m)!==c)&&x.source==='original'?' · 已按实际牌量调整种类数':''}</small>
+        ${fromLevel()}${controls()}${table()}</fieldset>
+        <div class="lab-actions"><div role="status"></div><div class="actions"></div></div>`;
+      root.append(output);
+      updateActions();
+      if(listOpen){
+        find('.lab-items').open=true;
+        find('.lab-items>div:last-child').scrollTop=listTop;
+      }
+      if(originalOpen&&find('.original-picker'))find('.original-picker').open=true;
+      bindLevel();
+      root.querySelectorAll('.table-wrap').forEach((el,i)=>{
+        if(offsets[i]){el.scrollTop=offsets[i][0];el.scrollLeft=offsets[i][1];}
+      });
+      const source=find('#lab-source');
+      root.dataset.chapter=isSim()?"predict":isRule()?"expand":"search";
+      if(back&&root.isConnected){
+        root.closest('.view').querySelector('.page-heading h1').textContent=title(mode);
+      }
+      source.onchange=()=>{
+        if(source.value==='original'&&!current.original){find('.original-picker').open=true;source.value=current.source;find('#original-search').focus();return;}
+        loadSource(current,source.value);draw();
+      };
+      find('#sim-board').onchange=e=>{current=items[+e.target.value];draw();};
+      remember();
+    }
+
+    function payload(x,only){
+      const fixed=x.rows.map(r=>r.locked||r.ready?r.code:null);
+      let codes=x.rows.map(r=>r.code);
+      if(isRule()){
+        const index=Math.max(0,x.rows.findIndex(r=>r.locked));
+        const rule=state.rule==='custom'?customRule():state.rule;
+        codes=expand(x.rows,index,codes[index],rule,[x.counts.a,x.counts.b].map(n=>[Number(n>0),cap(n)]),0,9,x.original);
+        validatePlan(codes,x.counts,x.original);
+      }
+      const slots=isSim()?indices():isRule()?seq:seq.filter(i=>x.rows[i].goal&&(only==null||only===i));
+      return {id:x.id,name:x.name,origin:x.origin,levelId:x.levelId,fixed,rows:slots.map(i=>{
+        const row={slot:i+1,code:codes[i]},r=x.rows[i];
+        if(mode==='target'){
+          const span=k=>!x.counts[k]?0:state.adjust==='custom'?range(r[k])||0:+state.adjust;
+          Object.assign(row,{goal:+r.goal,tolerance:+state.tolerance,direction:state.direction,seeds:r.seeds||state.seeds,
+            a:span('a'),b:span('b'),win:range(state.win),time:range(state.time)});
+          if(only!=null){row.avoidRise=true;row.previous=x.rows.slice(0,i).reverse().find(p=>p.result)?.result.mean_cost;}
+        }
+        return row;
+      })};
+    }
+    const output=document.createElement('div');
+    output.className='sim-output';
+    const byId=new Map(items.map(x=>[identity(x),x]));
+    function applyResults(data){
+      let html='';
+      for(const row of data.results){
+        const index=results.push(row)-1;
+        if(row.error||row.bins)html+=resultRow(row,index,esc);
+        const x=byId.get(identity(row));
+        if(!x)continue;
+        if(row.error){
+          if(row.slot){
+            const r=x.rows[row.slot-1];
+            r.failure=row.error;
+            delete r.result;
+            const cost=x===current&&find(`[data-cost="${row.slot-1}"]`);
+            if(cost)cost.textContent='—';
+          }
+          continue;
+        }
+        const i=row.slot-1,r=x.rows[i];
+        if(row.matched===false){r.suggestion=row;continue;}
+        setCode(x,i,row.code,!isSim()||r.ready);
+        delete r.suggestion;
+        if(row.bins)r.result=row;
+        if(x===current&&isSim()){
+          const cost=find(`[data-cost="${i}"]`);
+          if(cost)cost.textContent=fmt(row.mean_cost);
+        }
+      }
+      if(!html||job.kind==='rule')return;
+      if(!output.firstChild)output.innerHTML=resultsTable(request,esc);
+      output.querySelector('tbody').insertAdjacentHTML('beforeend',html);
+      if(job.target===1&&results[0].bins)output.querySelector('.pressure').innerHTML=pressure(results[0]);
+    }
+    let timer,revision=0;
+    async function poll(action){
+      clearTimeout(timer);
+      const id=job.id,stamp=++revision,data=await api('lab-tasks',{id,action,after:results.length});
+      if(stamp!==revision||job?.id!==id)return;
+      job=data.summary;
+      applyResults(data);
+      if(!active(job)){
+        const errors=results.filter(v=>v.error);
+        feedback(`${job.message} · ${isRule()?'参数可继续编辑':`新计算 ${job.computed} 组，复用 ${job.reused} 组`}`+
+          (errors.length&&isRule()?' · '+errors.map(r=>r.name+' '+r.error).join('，'):'')+
+          (results.some(r=>r.matched===false)?' · 未达标的参数未自动采用，请核对最接近的结果。':''),!!errors.length);
+        if(isSim())updateActions();
+        else draw();
+      }else{
+        message='';problem=false;updateActions();
+        if(root.isConnected||independent)timer=setTimeout(()=>poll().catch(e=>feedback(e.message,true)),750);
+      }
+    }
+    async function run(only){
+      const work=only==null?checked():[current];
+      if(!work.length)throw Error('请先勾选模板。');
+      const tasks=[],skipped=[];
+      for(const x of work){
+        try{
+          const task=payload(x,only);
+          if(task.rows.length)tasks.push(task);
+        }catch(e){skipped.push([label(x),e.message]);}
+      }
+      if(!await reviewSkipped('生成任务',`可处理 ${tasks.length} 个模板。`,skipped,tasks.length,esc))return;
+      if(!tasks.length)throw Error(isSim()?'请先选择副本。':'请给勾选的模板填写目标消耗。');
+      if(!isRule()&&(!state.trials||!state.level||state.tolerance===''))throw Error('请核对模拟局数、关位和偏差。');
+      const next={kind:mode,items:tasks,workers:+state.workers,level:+state.level,strategy:+state.strategy,trials:+state.trials,settings:{...state}};
+      job=await api('lab-start',next);
+      request=next;
+      for(const task of tasks)for(const {slot} of task.rows)delete byId.get(identity(task)).rows[slot-1].failure;
+      results=[];output.replaceChildren();feedback('');updateActions();await poll();
+    }
+    async function exportCsv(){
+      // Freeze the export while later rows keep arriving.
+      const rows=[],issues=[];
+      const groups=new Map();
+      for(const row of results){
+        const id=identity(row);
+        if(!groups.has(id))groups.set(id,new Map());
+        groups.get(id).set(row.slot,row);
+      }
+      for(const x of request.items){
+        const done=groups.get(identity(x));
+        const name=label(x);
+        if(done?.get(undefined)?.error){
+          issues.push([name,done.get(undefined).error]);continue;
+        }
+        const pending=[];
+        for(const {slot} of x.rows){
+          const row=done?.get(slot);
+          if(!row)pending.push(slot);
+          else if(row.error)issues.push([`${name} · 副本${slot}`,row.error]);
+          else if(row.bins)rows.push({...row,origin:x.origin});
+        }
+        if(pending.length)issues.push([`${name} · 副本${pending.join('、')}`,'尚未完成']);
+      }
+      if(await reviewSkipped('导出 CSV',`将导出已完成的 ${rows.length} 条结果。`,issues,rows.length,esc)){
+        downloadResults(rows,request);
+      }
+    }
+    async function save(){
+      const work=checked();
+      if(!work.length)throw Error('请先勾选模板。');
+      const issues=[];
+      if(isSim()&&!selected.size)throw Error('请先选择副本。');
+      const changes=work.map(x=>{
+        const codes=x.rows.map((r,i)=>{
+          const include=isSim()?selected.has(i):r.ready||r.locked;
+          if(!include)return x.saved[i];
+          if(r.failure){
+            issues.push([`${label(x)} · 副本${i+1}`,r.failure]);
+            return x.saved[i];
+          }
+          return r.code;
+        });
+        return {id:x.id,levelId:x.levelId,origin:x.origin,expected:x.saved,codes};
+      });
+      const {accepted,errors}=await api('lab-save',{items:changes,preview:true});
+      for(const {index,reason} of errors)issues.push([label(work[index]),reason]);
+      if(!await reviewSkipped('保存',`将保存 ${accepted.length} 个模板的有效副本参数。跳过的副本保留原方案。`,issues,accepted.length,esc))return;
+      const items=accepted.map(({index,codes})=>({...changes[index],codes}));
+      await api('lab-save',{items});
+      for(const {index,codes} of accepted){
+        const x=work[index];
+        x.saved=codes;
+        x.rows.forEach((r,i)=>{if(x.saved[i]===r.code)r.ready=r.locked=true;});
+      }
+      feedback(`已保存 ${accepted.length} 个模板的参数方案。`);draw();
+    }
+    root.oninput=e=>{
+      const el=e.target,d=el.dataset;
+      if(d.state){
+        state[d.state]=el.value;
+        if(['level','strategy','trials'].includes(d.state)){
+          for(const x of items)for(const r of x.rows){delete r.result;delete r.suggestion;delete r.failure;}
+          root.querySelectorAll('[data-cost]').forEach(v=>v.textContent='—');
+          results=[];find('.sim-output').replaceChildren();feedback('');
+        }
+      }
+      if(d.rule){const [k,j]=d.rule.split(',');state.custom[k][j]=el.value;}
+      if(d.cell){
+        const i=+d.index,r=current.rows[i],tr=el.closest('tr');
+        if(['goal','seeds','a','b'].includes(d.cell)){
+          r[d.cell]=el.value;delete r.suggestion;
+        }else{
+          const values=[0,1,2,3].map(n=>tr.querySelector(`[data-cell="${n}"]`));
+          const code=tr.querySelector('[data-cell=code]');
+          if(d.cell==='code')values.forEach((v,j)=>v.value=code.value.split('|')[j]??'');
+          else code.value=values.map(v=>v.value).join('|');
+          setCode(current,i,code.value);
+          if(r.code!==code.value){
+            code.value=r.code;
+            values.forEach((v,j)=>v.value=r.code.split('|')[j]);
+          }
+          current.source="manual";find("#lab-source").value="manual";
+          if(isRule()){r.locked=true;tr.querySelector('[data-anchor]').checked=true;}
+          tr.querySelector('[data-cost]').textContent='—';
+        }
+        remember();
+      }
+    };
+    root.onchange=e=>{
+      const d=e.target.dataset;
+      if(d.slot!=null){const i=+d.slot;if(e.target.checked)selected.add(i);else selected.delete(i);}
+      else if(d.item!=null){items[+d.item].selected=e.target.checked;}
+      else if(d.anchor!=null)current.rows[+d.anchor].locked=e.target.checked;
+      else if(['rule','strategy','adjust'].includes(d.state)){
+        if(state.rule.startsWith('user:')){
+          state.ruleName=state.rule.slice(5);state.custom=savedRules()[state.ruleName];state.rule='custom';
+        }
+      }else return;
+      draw();
+    };
+
+    async function act(key,i){
+      switch(key){
+        case 'back':clearTimeout(timer);return back();
+        case 'simulation':case 'rule':case 'target':
+          if(key==='simulation'&&mode!=='simulation'){
+            const has=seq.filter(j=>current.rows[j].ready);
+            if(has.length)selected=new Set(has);
+          }
+          if(isSim()&&key==='rule')for(const v of checked())for(const j of indices())v.rows[j].locked=true;
+          mode=key;job=null;feedback('');break;
+        case 'selectAll':case 'incomplete':case 'selectNone':
+          items.forEach(x=>x.selected=key==='selectAll'||key==='incomplete'&&count(x)<10);break;
+        case 'all':selected=new Set(seq);break;
+        case 'invert':selected=new Set(seq.filter(j=>!selected.has(j)));break;
+        case 'none':selected.clear();break;
+        case 'inherit':{
+          const level=find('#original').value;
+          const {codes,template}=await api('level-read',{level});
+          if(template.trim()!==current.sourceName)throw Error("原关卡关联的模板已更改，请重新载入。");
+          current.original=codes;current.origin=level;loadSource(current,'original');break;
+        }
+        case 'sourceAll':
+          for(const x of checked()){
+            if(!sourceOptions(x).some(([s])=>s===current.source)||current.source==='original'&&!x.original)throw Error(label(x)+' 没有可用来源，请先选择原关卡或方案。');
+          }
+          for(const x of checked()){
+            if(current.source==='manual')current.rows.forEach((r,j)=>{if(!isRule()||!x.rows[j].locked)setCode(x,j,r.code);});
+            loadSource(x,current.source);
+          }
+          break;
+        case 'unlock':for(const v of checked())v.rows.forEach(r=>r.locked=false);break;
+        case 'store':
+          customRule();
+          if(!state.ruleName.trim())throw Error('请填写规则名称。');
+          localStorage.setItem(ruleKey,JSON.stringify({...savedRules(),[state.ruleName.trim()]:state.custom}));
+          feedback('规则已保存到本机浏览器。');break;
+        case 'curve':{
+          const goals=targets(current.rows.map(r=>r.goal),state.first,state.last,state.gaps,state.curve);
+          current.rows.forEach((r,j)=>r.goal=goals[j]);break;
+        }
+        case 'copyGoals':for(const v of checked())v.rows.forEach((r,j)=>r.goal=current.rows[j].goal);break;
+        case 'openPaste':return openPaste();
+        case 'start':return run();
+        case 'save':return save();
+        case 'csv':return exportCsv();
+        case 'write':return write({ids:checked().map(x=>x.id),library:true},checked().map(x=>x.name),checked());
+        case 'pause':return poll(job.status==='paused'?'resume':'pause');
+        case 'stop':return poll('stop');
+        case 'retry':return run(i);
+        case 'accept':{
+          const r=current.rows[i],row=r.suggestion;
+          if(!row)throw Error('目标已改变，请重新搜索。');
+          setCode(current,i,row.code);r.result=row;delete r.suggestion;break;
+        }
+        case 'play':{
+          const board=await loadBoard(current.id),code=current.rows[i].code,level=+state.level;
+          const pool=strategy.pools.filter(p=>p.start<=level).at(-1);
+          return openPlay(board,current.name,null,'A',current.id,{code,level,strategy:+state.strategy,dup:parseCode(board,code),pool,rule:strategy.enabled?strategy.strategies[state.strategy]:null,hidden:strategy.hidden});
+        }
+      }
+      draw();
+    }
+    root.onclick=async e=>{
+      const el=e.target.closest('button');
+      if(!el)return;
+      const d=el.dataset;
+      if(d.pressure!=null){
+        const row=results[+d.pressure];
+        find('.pressure').innerHTML=pressure(row);return;
+      }
+      if(!d.lab)return;
+      el.disabled=true;
+      try{await act(d.lab,+d.row);}
+      catch(error){feedback(error.message,true);}
+      finally{el.disabled=false;}
+    };
+    if(history){
+      job=history.summary;
+      for(const x of items){
+        const req=history.request.items.find(v=>identity(v)===identity(x));
+        if(!req)continue;
+        x.selected=true;
+        x.origin=req.origin||'';
+        if(x.origin&&x.origin!==x.levelId&&x.levels.includes(x.origin))x.original=(await api('level-read',{level:x.origin})).codes;
+        req.fixed.forEach((code,j)=>{if(code){setCode(x,j,code);x.rows[j].locked=true;}});
+        req.rows.forEach(v=>{setCode(x,v.slot-1,v.code);Object.assign(x.rows[v.slot-1],{goal:v.goal||'',seeds:v.seeds||'',a:Array.isArray(v.a)?v.a.join('-'):'',b:Array.isArray(v.b)?v.b.join('-'):''});});
+      }
+      selected=new Set(history.request.items.flatMap(v=>v.rows.map(r=>r.slot-1)));
+      applyResults(history);draw();
+      if(active(job))await poll();
+    }else draw();
+
+  }
+  async function write(query,names,work){
+    if(!query.ids.length)throw Error('请先勾选模板。');
+    if(!work){
+      const info=await api('lab-inputs',{candidates:query.ids.map(id=>({id}))});
+      work=query.ids.map(id=>info.items.find(x=>x.id===id)).map(x=>x&&(memory.get(identity(x))||createItem(x)));
+    }
+    const plans=work.map(x=>{
+      if(!x)return {invalid:'找不到对应模板。'};
+      if(x.rows.some(r=>!r.ready))return {invalid:'请先在一键配置新参数中补齐十个副本。'};
+      try{validatePlan(x.rows.map(r=>r.code),x.counts,x.original);}
+      catch(error){return {invalid:error.message};}
+      return {rows:x.rows};
+    });
+    writeLevels({api,esc,openHost,query,names,plans,levels:work.map(x=>x?.levelId||x?.origin)});
+  }
+  return {shell,mount,show,write};
+}
+export {workshop};

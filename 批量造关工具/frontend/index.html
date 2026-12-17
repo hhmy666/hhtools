@@ -9,6 +9,8 @@
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./board.css">
   <link rel="stylesheet" href="./help.css">
+  <link rel="stylesheet" href="./workshop.css">
+  <link rel="stylesheet" href="./lab.css">
   <script type="module" src="./app.js"></script>
 </head>
 <body>
@@ -19,10 +21,11 @@
   </header>
   <aside class="sidebar">
     <nav aria-label="主要功能">
-      <button data-mode="A"><span data-icon="move"></span><span>局部搬牌</span></button>
-      <button data-mode="B"><span data-icon="layers"></span><span>重排各层与塔</span></button>
+      <button data-mode="A" id="source-entry"><span data-icon="layers"></span><span>基于原模板造关</span></button>
       <button data-mode="C"><span data-icon="plus"></span><span>从零构造</span></button>
       <button data-mode="D"><span data-icon="crop"></span><span>Tile 放大模板修改</span></button>
+      <button data-nav="simulation"><span data-icon="play"></span><span>通关模拟</span></button>
+      <button data-nav="rule"><span data-icon="grid"></span><span>一键配置新参数</span></button>
       <button data-nav="jobs"><span data-icon="queue"></span><span>任务队列</span><small id="active-count" hidden></small></button>
     </nav>
     <button class="settings-nav" data-nav="settings"><span data-icon="settings"></span><span>设置</span></button>

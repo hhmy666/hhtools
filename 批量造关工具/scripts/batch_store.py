@@ -758,16 +758,22 @@ class Store:
             values['output'] = str(self.default_output) if output is None else output['path']
             values['historyPaths'] = [str(self.default_output) if path is None else path
                                       for path in values['historyPaths']]
+            csv = Path.home() / 'ulinkconfig/csv'
+            values.setdefault('csv', str(csv) if (csv / 'config_client_level_fuuu_dup.csv').is_file() else '')
+            root = Path(values['output'])
+            values['modeOutputs'] = {mode:str(root / name if output is None else root) for mode,name in
+                                     [('A','基于原模板造关'),('B','基于原模板造关'),
+                                      ('C','从零构造'),('D','Tile放大模板修改')]}
             return dict(values, maxWorkers=MAX_WORKERS)
 
     def update_settings(self, body):
         with self.export_lock, self.lock, self.db:
             values = self.get_settings()
-            for key in ('repo', 'tileRepo', 'output'):
+            for key in ('repo', 'tileRepo', 'output', 'csv'):
                 if key not in body:
                     continue
                 value = body[key]
-                if key in SYNC_DIRECTORY_KEYS.values() and value == '':
+                if (key in SYNC_DIRECTORY_KEYS.values() or key=='csv') and value == '':
                     values[key] = ''
                     continue
                 if not isinstance(value, str) or not value.strip():
@@ -778,6 +784,8 @@ class Store:
                 path = path.resolve()
                 if key in SYNC_DIRECTORY_KEYS.values():
                     path = repository_directory(key,path)
+                if key == 'csv' and not path.is_dir():
+                    raise ValueError('CSV 配置目录不存在。')
                 if key == 'output' and path.exists() and not path.is_dir():
                     raise ValueError('输出路径需要是目录。')
                 values[key] = str(path)
@@ -796,6 +804,8 @@ class Store:
                     raise ValueError('命名规则需要按 A、B、C、D 模式设置。')
                 values['namingRules'] = {**values['namingRules'],**{m:valid_rule(v) for m,v in rules.items()}}
             self.check_output(values)
+            if 'csv' in body:
+                self.db.execute('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)', ('csv',dump(values['csv'])))
             for key in ('repo','tileRepo','defaultSyncTargets','namingRules'):
                 self.db.execute('UPDATE settings SET value=? WHERE key=?', (dump(values[key]), key))
             if 'output' in body:
@@ -970,17 +980,24 @@ class Store:
             if sid and not sid.startswith('s_'):
                 raise ValueError('请选择已导入的来源快照。')
             effective = overrides.get(sid,{}).get('params',params)
-            problems = [] if mode=='D' else engine.preflight(mode,source,effective)
+            estimate = {}
+            problems = [] if mode=='D' else engine.preflight(mode,source,effective,estimate)
             rows.append({'sourceId':sid,'name':source['template_id'] if source else '从零生成',
                          'count':counts[sid],'errors':problems})
+            if estimate.get('skip'):
+                rows[-1]['skip'] = estimate['skip']
+                target -= counts[sid]
+            elif estimate and 'remodel' in effective:
+                rows[-1]['estimate'] = estimate
         return {'mode':mode,'sources':sources,'target':target,'workers':workers,'params':params,'overrides':overrides,
                 'seed':str(seed),'rows':rows}
 
     @staticmethod
     def plan_summary(plan):
         rows = plan['rows']
-        return {'rows':rows,'valid':all(not r['errors'] for r in rows),
-                'canStart':any(not r['errors'] for r in rows),'target':plan['target']}
+        can_start = any(not r['errors'] and not r.get('skip') for r in rows)
+        return {'rows':rows,'valid':can_start and all(not r['errors'] for r in rows),
+                'canStart':can_start,'target':plan['target']}
 
     def preflight(self, body):
         return self.plan_summary(self.plan_job(body))
@@ -1043,7 +1060,11 @@ class Store:
         """Insert a frozen plan inside the caller's transaction."""
         summary = self.plan_summary(plan)
         if not summary['canStart']:
-            raise ValueError('；'.join(f"{r['name']}：{' / '.join(r['errors'])}" for r in plan['rows'][:6]))
+            raise ValueError('；'.join(f"{r['name']}：{r.get('skip') or ' / '.join(r['errors'])}" for r in plan['rows'][:6]))
+        skipped = {r['sourceId'] for r in plan['rows'] if r.get('skip')}
+        if skipped:
+            plan = dict(plan, sources=[s for s in plan['sources'] if s not in skipped],
+                        overrides={k:v for k,v in plan['overrides'].items() if k not in skipped})
         job,now = uid('j_'),time.time()
         if retained is not None and (not isinstance(retained,str) or not self.db.execute(
                 'SELECT 1 FROM jobs WHERE id=? AND mode=?',(retained,plan['mode'])).fetchone()):
@@ -1056,6 +1077,9 @@ class Store:
         self.log(job,None,f"批次已创建，{len(plan['rows'])} 个来源，共请求 {plan['target']} 个候选。",now)
         slots = []
         for row in plan['rows']:
+            if row.get('skip'):
+                self.log(job,row['sourceId'],row['skip'],now)
+                continue
             error = ' / '.join(row['errors'])
             if error:
                 self.log(job,row['sourceId'],'参数预检未通过：'+error,now)
@@ -1216,7 +1240,10 @@ class Store:
                 started=coalesce(started,?),active_from=coalesce(active_from,?),checkpoint=?,ended=NULL
                 WHERE id=?""", (now,now,now,job['id']))
             custom = json.loads(job['overrides']).get(slot['source'],{})
-            args = (job['mode'],slot['raw'],custom.get('params',json.loads(job['params'])),seed,name)
+            params = custom.get('params',json.loads(job['params']))
+            if job['mode']=='A' and 'remodel' in params:
+                params['_variant'] = slot['position']+attempt-1
+            args = (job['mode'],slot['raw'],params,seed,name)
             self.changed_jobs[job['id']] = self.revision
             return (slot['id'], args)
 
@@ -1484,7 +1511,7 @@ class Store:
             max_source,max_candidate = self.db.execute('SELECT (SELECT coalesce(max(rowid),0) FROM sources),'
                 '(SELECT coalesce(max(rowid),0) FROM candidates)').fetchone()
             presets = [dict(row) for row in self.db.execute('SELECT id,name,mode FROM presets ORDER BY rowid DESC')]
-            return {'apiVersion':41,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
+            return {'apiVersion':42,'presets':presets,'cursor':f'{self.instance}:{revision}:{max_source}:{max_candidate}','delta':delta,
                     'jobs':list(jobs.values()), 'sources':sources, 'settings':settings,
                     'historyCount':history_count, 'schedulerError':self.scheduler_error}
 
@@ -2016,7 +2043,7 @@ class Store:
         # those requests, but always allocate afresh for a confirmed delivery.
         with self.lock:
             settings = settings or self.get_settings()
-            folder = Path(settings['output'])
+            folder = Path(settings['modeOutputs']['D'])
             markers = []
             for path in (folder,folder/MANIFEST_DIR):
                 try:
@@ -2069,6 +2096,9 @@ class Store:
             if not isinstance(output,str) or not Path(output.strip()).expanduser().is_absolute():
                 raise ValueError('本次导出目录需要填写绝对路径。')
             settings['output'] = str(Path(output.strip()).expanduser().resolve())
+        elif body.get('scope'):
+            mode,_ = self.delivery_scope(body)
+            settings['output'] = settings['modeOutputs'].get(mode,settings['output'])
         folder = self.check_output(settings)
         if folder.exists() and not folder.is_dir():
             raise ValueError('本次输出路径需要是目录。')
@@ -2273,6 +2303,9 @@ class Store:
                 result['cropNames'] = names
             if plans:
                 result['previewToken'] = token
+                result['exported'] = all(
+                    prior and not path.is_symlink() and path.is_file() and digest(path.read_bytes())==prior['sha']
+                    for _,_,name,prior in plans for path in (folder/(name+'_m.bytes'),))
             return result
 
     def claim_name(self, candidate, base, name, sha):

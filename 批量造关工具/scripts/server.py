@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import assessment
+import experiment
+import level_table
+import lab
 import concurrent.futures
 from concurrent.futures.process import BrokenProcessPool
 import errno
@@ -29,7 +33,7 @@ from batch_store import MAX_WORKERS, ROOT, PartialCropExport, Store, dump, produ
 from repository_paths import completed_folders, confirmed_folder
 
 def pick_directory(body):
-    labels = {'repo':'选择模板仓库目录','tileRepo':'选择 Tile 仓模板目录','output':'选择模板输出目录','history':'选择历史模板目录'}
+    labels = {'csv':'选择 CSV 配置目录','repo':'选择模板仓库目录','tileRepo':'选择 Tile 仓模板目录','output':'选择模板输出目录','history':'选择历史模板目录'}
     kind = body.get('kind')
     if kind not in labels:
         raise ValueError('未知的目录用途。')
@@ -251,12 +255,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(store.lookup_job_receipt(ident))
             if path == '/api/state':
                 since = parse_qs(target.query).get('since',[None])[0]
+                active = self.server.lab.active_count()
                 with store.lock:
-                    tag = f'"{store.instance}-{store.revision}"'
+                    tag = f'"{store.instance}-{store.revision}-{active}"'
                     if self.headers.get('If-None-Match') == tag:
                         result,status = b'',304
                     else:
                         result,status = store.state(since),200
+                        result['activeSimulations'] = active
                 return self.reply(result,status,etag=tag)
             if path == '/api/logs':
                 query = parse_qs(target.query)
@@ -324,7 +330,12 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError, TypeError) as exc:
                 result = {'errors':[str(exc)],'warnings':[]}
             return self.reply(result)
-        routes = {'/api/settings':store.update_settings, '/api/import':store.import_sources,
+        routes = {'/api/lab-inputs':self.server.lab.inputs, '/api/lab-start':self.server.lab.start,
+                  '/api/lab-tasks':self.server.lab.request, '/api/lab-save':self.server.lab.save,
+                  '/api/level-read':lambda b:level_table.read(store,b),
+                  '/api/level-preview':lambda b:level_table.write(store,b),
+                  '/api/level-apply':lambda b:level_table.write(store,b,True),
+                  '/api/simulate':lambda b:experiment.simulate(store,b), '/api/strategies':lambda b:experiment.options(store), '/api/assess':lambda b:assessment.assess(store,b),'/api/settings':store.update_settings, '/api/import':store.import_sources,
                   '/api/jobs':store.create_job,'/api/preflight':store.preflight,'/api/pick-directory':pick_directory,
                   '/api/presets/save':store.save_preset,'/api/presets/rename':store.rename_preset,
                   '/api/presets/delete':store.delete_preset,'/api/presets/load':store.load_preset,'/api/presets/preflight':store.preflight_presets,
@@ -434,6 +445,7 @@ def main():
             store = Store(data, default_output=ROOT / '输出模板' if not args.data else None)
             server.store = store
             server.verbose = args.verbose
+            server.lab = lab.Lab(store)
             server.scheduler = Scheduler(store)
             try:
                 with info.open('x',encoding='utf-8') as stream:
@@ -449,6 +461,7 @@ def main():
             finally:
                 server.server_close()
                 server.scheduler.close()
+                server.lab.close()
                 try:
                     store.flush_download_receipt()
                 finally:

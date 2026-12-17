@@ -22,8 +22,10 @@ export function createRepositorySync({api, esc, settings, selectionQuery, isUpda
       <div class="fields sync-targets">${syncDestinations.map(t=>`<label class="check"><input type="checkbox" data-sync-target="${t.id}" ${targets().includes(t.id)?'checked':''} ${!settings()[t.setting]?'disabled':''}>
         <span><strong>${t.label}</strong><small>${esc(settings()[t.setting]||'请在设置中选择目录')}</small></span></label>`).join('')}</div>
       <div id="sync-detail" aria-live="polite"></div>
-      <div class="end-actions"><button class="secondary" data-action="sync-preview">预览同步</button><button class="primary" data-action="sync-confirm" aria-describedby="sync-preview-hint" disabled>确认同步</button></div>
-      <p class="hint action-hint" id="sync-preview-hint">请先预览同步，再确认同步。</p>
+      <div class="end-actions"><button class="primary" data-action="sync-preview" aria-haspopup="dialog" disabled>确认同步</button></div>
+      <dialog id="sync-dialog" aria-label="同步预览"><div class="sync-content"></div>
+        <div class="end-actions"><button class="secondary" data-action="cancel-sync">取消</button><button class="primary" data-action="sync-confirm">确认写入</button></div>
+      </dialog>
     </details>`;
   }
   function details(){
@@ -48,7 +50,17 @@ export function createRepositorySync({api, esc, settings, selectionQuery, isUpda
     if(!host)return;
     const detail=host.querySelector('#sync-detail'),detailState=busy||error||receipt||plan;
     if(detail.renderedState!==detailState){
-      detail.innerHTML=details();
+      const dialog=host.querySelector('#sync-dialog');
+      if(plan&&!busy){
+        detail.replaceChildren();
+        dialog.querySelector('.sync-content').innerHTML=details();
+        dialog.oncancel=()=>{plan=null;replace=false;};
+        if(!dialog.open)dialog.showModal();
+      }else{
+        if(dialog.open)dialog.close();
+        dialog.querySelector('.sync-content').replaceChildren();
+        detail.innerHTML=details();
+      }
       detail.renderedState=detailState;
     }
     const canPreview=Boolean(!busy&&targets().length&&selectionQuery().ids.length&&!isUpdating());

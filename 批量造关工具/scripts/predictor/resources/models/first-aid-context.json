@@ -1,0 +1,119 @@
+{
+  "audit": {
+    "eligible": 7390,
+    "config_mismatch": 642,
+    "training": 1411,
+    "heldout": 150,
+    "unverified_dynamic_configuration": 44,
+    "unknown_tower_profile": 120
+  },
+  "training": [
+    {
+      "bag": 4,
+      "match_possible": false,
+      "opportunities": 2306,
+      "502": 21,
+      "515": 11,
+      "506": 24,
+      "503": 14,
+      "508": 2
+    },
+    {
+      "bag": 4,
+      "match_possible": true,
+      "opportunities": 16006,
+      "506": 10,
+      "502": 4,
+      "515": 5,
+      "503": 4
+    },
+    {
+      "bag": 5,
+      "match_possible": false,
+      "opportunities": 1435,
+      "506": 29,
+      "502": 41,
+      "503": 25,
+      "515": 9,
+      "508": 4
+    },
+    {
+      "bag": 5,
+      "match_possible": true,
+      "opportunities": 8395,
+      "506": 6,
+      "502": 11,
+      "515": 5,
+      "503": 3,
+      "508": 1
+    },
+    {
+      "bag": 6,
+      "match_possible": false,
+      "opportunities": 633,
+      "515": 38,
+      "506": 53,
+      "503": 63,
+      "502": 39,
+      "508": 4
+    },
+    {
+      "bag": 6,
+      "match_possible": true,
+      "opportunities": 3484,
+      "503": 10,
+      "506": 6,
+      "515": 5,
+      "502": 7
+    }
+  ],
+  "heldout": [
+    {
+      "bag": 4,
+      "match_possible": false,
+      "opportunities": 232,
+      "515": 1,
+      "506": 4,
+      "503": 2,
+      "502": 1
+    },
+    {
+      "bag": 4,
+      "match_possible": true,
+      "opportunities": 1618,
+      "502": 2,
+      "515": 1,
+      "503": 1
+    },
+    {
+      "bag": 5,
+      "match_possible": false,
+      "opportunities": 140,
+      "506": 3,
+      "515": 3,
+      "502": 4
+    },
+    {
+      "bag": 5,
+      "match_possible": true,
+      "opportunities": 843,
+      "515": 1,
+      "502": 1
+    },
+    {
+      "bag": 6,
+      "match_possible": false,
+      "opportunities": 65,
+      "502": 8,
+      "503": 7
+    },
+    {
+      "bag": 6,
+      "match_possible": true,
+      "opportunities": 357,
+      "503": 2,
+      "506": 1,
+      "502": 1
+    }
+  ]
+}

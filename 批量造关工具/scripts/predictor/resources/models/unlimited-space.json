@@ -1,0 +1,10 @@
+{
+  "probability": 0.2565079365079365,
+  "activation_counts": [402, 2],
+  "source": {
+    "product": "tile01g",
+    "probability_replay_sample": 1575,
+    "probability_expanded_sample": 404,
+    "redash_result": 2550841
+  }
+}

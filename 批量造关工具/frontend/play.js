@@ -1,5 +1,6 @@
 import {boardState, drawBackdrop, projection} from './board-view.js';
 import {tileIcons} from './tile-icons.js';
+import {defaults,parseCode,parameters,towerLuck} from './parameters.js';
 import {generateFaces} from './level-gen.js';
 
 export function fixedFaceIssues(tiles){
@@ -11,7 +12,7 @@ export function fixedFaceIssues(tiles){
     '固定图案 '+id+' 有 '+n+' 张，还差 '+(3-n%3)+' 张成组');
 }
 
-export function createPlaySession(board,mode){
+export function createPlaySession(board,mode,config={dup:parseCode(board,defaults(board))}){
   const sorted=[...board.tiles].sort((a,b)=>a.z-b.z||a.y-b.y||a.x-b.x);
   const a=sorted.filter(t=>t.tile_id===-10).length;
   const b=sorted.filter(t=>t.tile_id===-11).length;
@@ -22,7 +23,8 @@ export function createPlaySession(board,mode){
     if(issues.length)throw Error(issues.join('；'));
   }
   const faces=generateFaces(sorted.map(t=>({tileId:t.tile_id})),
-    {a:Math.min(8,a/3),b:Math.min(4,b/3),seed:1},{list1:[],list2:[]}).tileIds;
+    config.dup,config.pool||{list1:[],list2:[]}).tileIds;
+  const swap=towerLuck(config);
   let remaining={...board,tiles:sorted.map((t,i)=>({...t,face:faces[i],playId:i}))};
   // The bag retains arrival order for undo, independently of its grouped display.
   const bag=[], stage=[];
@@ -50,6 +52,7 @@ export function createPlaySession(board,mode){
     const i=remaining.tiles.findIndex(t=>t.playId===id);
     if(i<0||!geometry()[i].open)return false;
     const tile=remaining.tiles[i];
+    swap(remaining.tiles,geometry(),i,bag,stage,sorted.length);
     detach([tile]);putInBag(tile);
     return true;
   }
@@ -159,7 +162,7 @@ function drawFace(el, id){
   el.append(image);
 }
 
-export function openPlay(board,name,onClose,mode){
+export function openPlay(board,name,onClose,mode,id,initial){
   const dialog=node('dialog',null,'play-dialog');
   dialog.setAttribute('aria-labelledby','play-title');
   const header=node('header',null,'play-heading');
@@ -216,7 +219,10 @@ export function openPlay(board,name,onClose,mode){
   side.append(count,tray,stageLabel,stage,tools,message,reset,hint,scope);
   const layout=node('div',null,'play-layout');
   layout.append(field,side);
-  surface.append(header,subtitle,layout);dialog.append(surface);
+  const settings=node('details',null,'play-settings'),controls=node('div'),apply=node('button','应用并重新试玩');
+  settings.append(node('summary','试玩参数'),controls,apply);
+  apply.className='primary';apply.disabled=true;
+  surface.append(header,subtitle,settings,layout);dialog.append(surface);
   let game;
   const buttons=new Map();
   function paint(focusBoard=false,feedback=''){
@@ -276,8 +282,23 @@ export function openPlay(board,name,onClose,mode){
     message.textContent=feedback?feedback+' · '+status:status;
     if(focusBoard)(field.querySelector('button:enabled')||stage.querySelector('button:enabled')||reset).focus();
   }
+  let config=initial,form;
+  apply.onclick=()=>{
+    try{config=form.read();settings.open=false;restart();}
+    catch(error){message.textContent=error.message;}
+  };
+  for(const button of toolButtons.values())button.disabled=true;
+  reset.disabled=true;
+  fetch('/api/strategies',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(r=>r.json()).then(data=>{
+    if(data.error)throw Error(data.error);
+    form=parameters(controls,board,id,data);
+    if(initial)form.set(initial.code,initial.level,initial.strategy);
+    apply.disabled=false;
+    if(!game){config=form.read();restart();}
+  }).catch(error=>{controls.textContent=error.message;settings.open=true;if(!game)restart();});
   function restart(){
-    try{game=createPlaySession(board,mode);buttons.clear();field.replaceChildren(grid);drawBackdrop(grid,mode);paint();}
+    try{game=createPlaySession(board,mode,config);reset.disabled=false;
+      settings.querySelector('summary').textContent='试玩参数 · '+(config?.code||defaults(board))+(config?' · 策略 '+config.strategy:' · 离线基础发牌');buttons.clear();field.replaceChildren(grid);drawBackdrop(grid,mode);paint();}
     catch(error){
       count.textContent='暂时无法试玩';message.textContent=error.message;
       for(const el of [reset,tray,stageLabel,stage,tools,hint])el.hidden=true;
@@ -315,6 +336,6 @@ export function openPlay(board,name,onClose,mode){
     gridObserver.disconnect();dialog.remove();onClose?.();
   },{once:true});
   back.onclick=close;reset.onclick=restart;
-  document.body.append(dialog);dialog.showModal();syncFullscreen();restart();gridObserver.observe(field);back.focus();
+  document.body.append(dialog);dialog.showModal();syncFullscreen();if(initial)restart();gridObserver.observe(field);back.focus();
   return close;
 }

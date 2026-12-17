@@ -3,11 +3,12 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from functools import lru_cache, partial
 from hashlib import sha256
-from itertools import product
+from itertools import combinations, product
 import math
 import random
 
 import normal_layout
+from layers import allocate, PROFILES
 
 A, B = -10, -11
 METRIC_VERSION = 4
@@ -66,8 +67,18 @@ def _direction(d, sym):
     return VECTORS.index(_mirror(x, y, (0, 0), sym))
 
 
+def _matches_axis(sym, axes):
+    return 'x' in axes and 'y' in axes if sym=='both' else sym in axes
+
+
 def _orbit(p, axes, sym):
+    if sym=='both':
+        return tuple(sorted({p, *(_mirror(*p,axes,s) for s in SYMMETRIES)}))
     return tuple(sorted({p, _mirror(*p, axes, sym)}))
+
+
+def _orbit_overlaps(group):
+    return any(abs(x-u)<2 and abs(y-v)<2 for (x,y),(u,v) in combinations(group,2))
 
 
 def _axes(normal, towers):
@@ -93,6 +104,10 @@ def _region_setting(params):
     outside = params.get('towerOutsideNormal',False)
     if type(outside) is not bool:
         raise ValueError('沿非塔外圈摆塔须为开启或关闭')
+    if params.get('symmetry')=='both' and 'towerRegions' not in params:
+        if params.get('towerRegion') not in (None,'auto'):
+            raise ValueError('双轴对称请使用九宫格设置塔区域')
+        return ()
     if 'towerRegions' not in params:
         if outside:
             raise ValueError('请在塔生成区域选择位置或自动选择，再启用沿非塔外圈摆塔')
@@ -727,7 +742,7 @@ def _editor_structure_warnings(board, crop_projection=False, *, issue_points=Non
 TOWER_SYMMETRY_WARNING = '塔坐标、层高与展开方向未满足塔组对称'
 
 
-def validate(board,source=None,lineage=None,*,check_groups=True,check_tower_depth=True,crop_projection=False):
+def validate(board,source=None,lineage=None,*,check_groups=True,check_tower_depth=True,crop_projection=False,preserve=False):
     """Independent whole-board validation; return human-readable diagnostics."""
     if not isinstance(board, dict) or not isinstance(board.get('tiles'),list) or not board['tiles']:
         return ['模板缺少牌']
@@ -794,8 +809,11 @@ def validate(board,source=None,lineage=None,*,check_groups=True,check_tower_dept
             if any(_hits(rect,bounds(*t)) for t in towers[:i]):
                 errors.append(f'塔 ({x},{y}) 展开与其他塔相交')
                 break
-    if not _normal_symmetries(normal):
+    if not _normal_symmetries(normal) and (not preserve or _normal_symmetries(_parts(source)[0])):
         errors.append('非塔各层占位未满足同一对称方式')
+    if preserve:
+        # Ordinary additions and tower changes keep the source coordinate frame.
+        return errors
     if towers and not _regional_tower_policy(towers,(),None,w,h):
         errors.append(TOWER_SYMMETRY_WARNING)
     x0,y0,x1,y1 = _visual(normal,towers,step=0.2 if crop_projection else 16/85)
@@ -984,9 +1002,10 @@ def _requested_quantities(board,source,params,actual,prior):
     if not independent and not valid_axes:
         errors.append('历史方案要求非塔层与塔共同满足对称')
     if requested_axis!='auto':
-        if requested_axis not in valid_axes:
+        if not _matches_axis(requested_axis,valid_axes):
             errors.append('成品与指定对称方式不符')
-        valid_axes = [axis for axis in valid_axes if axis==requested_axis]
+        if requested_axis!='both':
+            valid_axes = [axis for axis in valid_axes if axis==requested_axis]
     tower_direction,center_direction = _tower_directions(params)
     if independent:
         if not _regional_tower_policy(towers,region,tower_direction,board.get('width',17),board.get('height',19),center_direction):
@@ -1001,6 +1020,10 @@ def _requested_quantities(board,source,params,actual,prior):
         if reason:
             errors.append(reason)
     trend = params.get('layerTrend','auto')
+    if trend in PROFILES:
+        counts=Counter(z for x,y,z in normal)
+        if trend=='custom' and any(v is not None and counts[i]!=v for i,v in enumerate(params.get('layerCounts',[]))):
+            errors.append('自定义非塔层张数与成品不一致')
     if trend in ('increase','decrease'):
         layer_counts = Counter(z for x,y,z in normal)
         sizes = [layer_counts[z] for z in sorted(layer_counts)]
@@ -1027,6 +1050,15 @@ def edit_errors(board):
 
 
 def validate_candidate(mode, board, source=None, measured=None, params=None, lineage=None, *, review=False):
+    if params and 'remodel' in params:
+        import remodel
+        r = remodel.options(mode,source,params)
+        if mode=='A':
+            return remodel.validate(board,source,r,lineage)
+        try:
+            params = remodel.rebuild(source,params,board=board)
+        except ValueError as exc:
+            return [str(exc)]
     stored_settings = params is not None
     params = params or {}
     if measured is not None and measured.get('metricVersion')!=METRIC_VERSION:
@@ -1696,6 +1728,30 @@ def _score(x,y,axes,shape,stretch,w,h):
     return math.hypot(u*stretch,v/stretch)
 
 
+def _balance_dual_floors(budgets,required,base_area,rng):
+    # A locked center (including an obligatory support) makes its floor odd.
+    # Transfer single tiles between flexible floors without moving a fixed base.
+    pinned={i for i,points in required.items() if len(points)%2}
+    if base_area is not None and budgets[0]%2:
+        pinned.add(0)
+    if not any(n%2 and budgets[i-1]%2 for i,n in enumerate(budgets) if i) and all(budgets[i]%2 for i in pinned):
+        return
+    flexible=[i for i in range(len(budgets)) if i or base_area is None]
+    if (sum(budgets)-len(pinned))%2:
+        choices=[i for i in flexible if not pinned.intersection((i-1,i,i+1))]
+        if not choices:
+            raise ValueError('锁定中心牌与双轴对称层张数冲突')
+        pinned.add(rng.choice(choices))
+    wrong=[i for i in flexible if budgets[i]%2!=(i in pinned)]
+    rng.shuffle(wrong)
+    wrong.sort(key=lambda i:budgets[i]-max(1,len(required.get(i,()))))
+    for j,i in zip(wrong[:len(wrong)//2],reversed(wrong)):
+        if budgets[i]<=max(1,len(required.get(i,()))):
+            raise ValueError('锁定牌与双轴对称层张数冲突')
+        budgets[i]-=1
+        budgets[j]+=1
+
+
 def _choose_layer(z,wanted,axes,sym,shape,stretch,rng,available,previous,old,fixed,local):
     phases = [(i,j) for i in range(2) for j in range(2)]
     rng.shuffle(phases)
@@ -1727,7 +1783,7 @@ def _choose_layer(z,wanted,axes,sym,shape,stretch,rng,available,previous,old,fix
             group = _orbit((x,y),axes,sym)
             if group[0]!=(x,y) or any(p not in available or not supported(p) for p in group):
                 continue
-            if len(group)==2 and max(abs(x-group[1][0]),abs(y-group[1][1]))<2:
+            if _orbit_overlaps(group):
                 continue
             old_count = sum(p in old for p in group)
             priority = -_score(x,y,axes,shape,stretch,w,h)+rng.uniform(-.45,.45)
@@ -1741,7 +1797,7 @@ def _choose_layer(z,wanted,axes,sym,shape,stretch,rng,available,previous,old,fix
                 break
             if len(group)>left or any(p in forbidden for p in group):
                 continue
-            if len(group)==1 and left%2==0 and sym=='center':
+            if len(group)==1 and left%2==0 and sym in ('center','both'):
                 continue
             taken.update(group)
             forbidden.update((x+dx,y+dy) for x,y in group for dx,dy in NEIGHBORS)
@@ -1789,7 +1845,7 @@ def _center_by_local_move(normal,towers,axes,sym,available,locked,w,h,rng):
                 target = _orbit((x,y),axes,sym)
                 if len(target)!=len(group) or (x,y)!=target[0] or not all(q in available for q in target):
                     continue
-                if len(target)==2 and max(abs(target[0][i]-target[1][i]) for i in range(2))<2:
+                if _orbit_overlaps(target):
                     continue
                 if any(q in layers[1] or any((q[0]+i,q[1]+j) in base for i,j in NEIGHBORS) for q in target):
                     continue
@@ -1822,12 +1878,12 @@ def _stack_base(normal, axes, sym, available, locked, special, rng):
     remaining = base - removed
     forbidden = {(x+dx,y+dy) for x,y in remaining for dx,dy in NEIGHBORS}
     slots = (available & covered) - next_floor - forbidden
-    options = {1:[], 2:[]}
+    options = defaultdict(list)
     for p in sorted(slots):
         group = _orbit(p,axes,sym)
         if p!=group[0] or not all(q in slots for q in group):
             continue
-        if len(group)==2 and max(abs(p[i]-group[1][i]) for i in range(2))<2:
+        if _orbit_overlaps(group):
             continue
         options[len(group)].append(group)
     # Reserve the scarcer group size first. Use near placements when possible
@@ -1859,7 +1915,7 @@ def _required_support(locked,available,old_layers,axes,sym,rng):
                 orbit = _orbit((x+dx,y+dy),axes,sym)
                 if any(p not in available or p in required[z] for p in orbit):
                     continue
-                if len(orbit)==2 and max(abs(orbit[0][i]-orbit[1][i]) for i in range(2))<2:
+                if _orbit_overlaps(orbit):
                     continue
                 if any((xx+i,yy+j) in required[z-1] for xx,yy in orbit for i,j in NEIGHBORS):
                     continue
@@ -2033,7 +2089,7 @@ def _mutate_local(normal,towers,axes,sym,allowed,locked,rng):
             new = _orbit((original[0]+dx,original[1]+dy),axes,sym)
             if len(new)!=len(group) or new==group or not all(p in allowed for p in new):
                 continue
-            if len(new)==2 and max(abs(new[0][i]-new[1][i]) for i in range(2))<2:
+            if _orbit_overlaps(new):
                 continue
             if any((x+i,y+j) in keep for x,y in new for i,j in NEIGHBORS):
                 continue
@@ -2143,10 +2199,8 @@ def _tune_goals(normal,towers,goals,available,legacy,axes,sym,locked,rng,checkpo
                     continue
                 if any(q not in available and (*q,z) not in legacy for q in new):
                     continue
-                if len(new)==2:
-                    u,v=sorted(new)
-                    if max(abs(u[i]-v[i]) for i in range(2))<2:
-                        continue
+                if _orbit_overlaps(new):
+                    continue
                 if any((u+i,v+j) in remain for u,v in new for i,j in NEIGHBORS):
                     continue
                 if z and any((u,v) in floors[z-1] or not any((u+i,v+j) in floors[z-1] for i,j in NEIGHBORS)
@@ -2789,12 +2843,16 @@ def _plan(mode, source, params, rng, baseline=None):
     base_area = rng.choice(areas) if len(areas)>1 else areas[0]
     trend = params.get('layerTrend') or 'auto'
     region = _region_setting(params)
-    if trend not in ('auto','decrease','increase'):
+    if trend in PROFILES:
+        if grouped or params.get('normalStyle')=='ring':
+            raise ValueError('环形和分组已有独立分层规则，请切回自动布局或使用原有递增、递减趋势')
+        allocate(ordinary,layers,trend,params.get('layerCounts'),base_area)
+    elif trend not in ('auto','decrease','increase'):
         raise ValueError('未知的面积趋势')
     shape = params.get('shape') or 'auto'
     preferred = params.get('symmetry') or 'auto'
     direction,center_direction = _tower_directions(params)
-    if shape not in ('auto','wide','waist','step','wings') or preferred not in ('auto',*SYMMETRIES):
+    if shape not in ('auto','wide','waist','step','wings') or preferred not in ('auto','both',*SYMMETRIES):
         raise ValueError('未知的外形或对称方式')
     return a,b,layers,count,amount,ordinary,w,h,base_area,trend,region,shape,preferred,direction,center_direction,quantity,old
 
@@ -2886,7 +2944,7 @@ def _check_dimension_goals(params,source,goals,locked,regular,anchors,layers,cou
             raise ValueError(f'第 {z+1} 层可见面积 {goal} 超出可用牌量')
         elif z==layers-1 and (goal<=0 or goal%4):
             raise ValueError('非塔顶层可见面积必须是 4 的正倍数')
-        elif z==layers-1 and params.get('normalStyle')=='ring' and params.get('symmetry')=='center' and goal%8:
+        elif z==layers-1 and params.get('normalStyle')=='ring' and params.get('symmetry') in ('center','both') and goal%8:
             raise ValueError('中心对称空心环的非塔顶层成对铺牌，顶层可见面积须为 8 的倍数')
     if base_area is not None and (0,'visible') in goals and goals[0,'visible']>base_area:
         raise ValueError('底层可见面积不能超过底座铺牌面积')
@@ -2976,7 +3034,7 @@ def _check_layout_domain(source,params,old,defaults,dynamic_tiles):
     if ring:
         sym=params.get('symmetry','auto')
         maximum=normal_layout.ring_total_ceiling(sym,min_normal,max_normal)
-        if sym=='center':
+        if sym in ('center','both'):
             fixed_total=(source and params.get('quantityMode')=='preserveTotal'
                          or all(len(_number_options(params,k,defaults[k]))==1 for k in ('a','b')))
             if fixed_total:
@@ -3020,15 +3078,43 @@ def _check_layout_domain(source,params,old,defaults,dynamic_tiles):
     raise ValueError(last)
 
 
-def preflight(mode,source,params):
+def preflight(mode,source,params,estimate=None):
     """Report certain contradictions without running randomized geometry search."""
     try:
         if not isinstance(params,dict) or not isinstance(params.get('rules',{}),dict):
             raise ValueError('生成参数必须为对象')
+        if 'remodel' in params:
+            import remodel
+            r = remodel.options(mode,source,params)
+            if mode=='A':
+                try:
+                    plan = remodel.preview(source,r)
+                except remodel.Satisfied as exc:
+                    if estimate is None:
+                        return [str(exc)]
+                    estimate['skip'] = str(exc)
+                    return []
+                if estimate is not None:
+                    estimate.update(plan)
+                return []
+            params = remodel.rebuild(source,params)
         if not isinstance(params.get('layerTargets',[]),list) or any(
                 not isinstance(t,dict) for t in params.get('layerTargets',[])):
             raise ValueError('逐层目标需要层号与相对目标数组')
         _locked_source(source,params)
+        trend=params.get('layerTrend') or 'auto'
+        if trend not in ('auto','decrease','increase',*PROFILES):
+            raise ValueError('未知的面积趋势')
+        if trend in PROFILES and params.get('normalStyle') in ('groups','ring'):
+            raise ValueError('环形和分组已有独立分层规则，请切回自动布局或使用原有递增、递减趋势')
+        if trend=='custom':
+            values=params.get('layerCounts')
+            if not isinstance(values,list) or not values or len(values)!=params.get('layers'):
+                raise ValueError('自定义分布需要指定非塔层数，并按层填写张数或留空')
+            if any(n is not None and (type(n) is not int or not 1<=n<=4000) for n in values):
+                raise ValueError('每层张数须为正整数，留空自动分配')
+        elif 'layerCounts' in params:
+            raise ValueError('逐层张数仅用于自定义分布')
         _thresholds(params)
         normal_layout.check_options(params)
         original = metrics(source) if source else {}
@@ -3211,6 +3297,8 @@ def preflight(mode,source,params):
             try:
                 plan=_plan(mode,source,candidate,random.Random(0),original)
                 _check_targets(mode,source,candidate,plan)
+                if estimate is not None and mode=='B':
+                    estimate.update(total=plan[4]+plan[5],tower=plan[4],a=plan[0],b=plan[1])
                 return []
             except ValueError as exc:
                 last=str(exc)
@@ -3238,6 +3326,12 @@ def generate(mode, source, params, seed, checkpoint=None):
     if mode=='C':
         source=None
     rng = random.Random(seed)
+    if 'remodel' in params:
+        import remodel
+        r = remodel.options(mode,source,params)
+        if mode=='A':
+            return remodel.generate(source,r,seed,checkpoint,params.get('_variant',0))
+        params = remodel.rebuild(source,params,rng)
     local = mode=='A'
     plan = _plan(mode,source,params,rng)
     _check_targets(mode,source,params,plan)
@@ -3300,7 +3394,7 @@ def generate(mode, source, params, seed, checkpoint=None):
         if checkpoint:
             checkpoint()
         sym = rng.choice([s for s in syms if s in old_syms] or syms) if local else rng.choice(syms)
-        axes = old_axes if local or ((locked or heads) and sym in old_syms) else (w-1,h-1)
+        axes = old_axes if local or ((locked or heads) and _matches_axis(sym,old_syms)) else (w-1,h-1)
         if goals and not locked and not heads and not local and not params.get('lockTowers'):
             axes=list(axes)
             for i,k in enumerate(('width','height')):
@@ -3356,11 +3450,11 @@ def generate(mode, source, params, seed, checkpoint=None):
             if planned_normal:
                 normal = normal_layout.generate(params,ordinary,layers,axes,sym,available,legacy,lock_n,
                                                 old_l,base_area,trend,goals,rng,special)
-            elif local and layers==len(old_l) and ordinary==len(old_n) and sym in old_syms and attempt%3!=2 and base_area is None and trend=='auto' and shape=='auto':
+            elif local and layers==len(old_l) and ordinary==len(old_n) and _matches_axis(sym,old_syms) and attempt%3!=2 and base_area is None and trend=='auto' and shape=='auto':
                 normal = old_n
             else:
                 floor_count = layers
-                compact = params.get('towerOutsideNormal') and base_area is None and not local and attempt%3!=2
+                compact = trend not in PROFILES and params.get('towerOutsideNormal') and base_area is None and not local and attempt%3!=2
                 if compact:
                     phase_counts = Counter((x%2,y%2) for x,y in available)
                     if mode=='C' and not _specified(params,'layers') and attempt>=tries//2:
@@ -3369,7 +3463,7 @@ def generate(mode, source, params, seed, checkpoint=None):
                         phases = sorted(phase_counts.values(),reverse=True)
                         if len(phases)>1:
                             floor_count = min(50, max(layers, math.ceil(ordinary/phases[1])))
-                budgets = _budgets(ordinary,floor_count,{z:len(g) for z,g in old_l.items()},local,rng,base_area,trend)
+                budgets = allocate(ordinary,layers,trend,params.get("layerCounts"),base_area) if trend in PROFILES else _budgets(ordinary,floor_count,{z:len(g) for z,g in old_l.items()},local,rng,base_area,trend)
                 if compact and max(budgets)>max(phase_counts.values(),default=0):
                     budgets = [(ordinary+i)//floor_count for i in range(floor_count)]
                     if trend!='increase':
@@ -3396,6 +3490,11 @@ def generate(mode, source, params, seed, checkpoint=None):
                         source_layer = max(donors,key=lambda i:budgets[i]-len(required.get(i,())))
                         budgets[source_layer]-=1
                         budgets[z]+=1
+                if sym=='both':
+                    if trend=='auto' and not goals:
+                        _balance_dual_floors(budgets,required,base_area,rng)
+                    if any(a%2 and b%2 for a,b in zip(budgets,budgets[1:])):
+                        raise ValueError('双轴对称相邻层不能同时为奇数张，中心牌会重叠')
                 actual_shape = rng.choice(('wide','waist','step','wings','oval')) if shape=='auto' else shape
                 stretch = rng.uniform(.65,1.5)
                 for z,wanted in enumerate(budgets):
@@ -3424,11 +3523,11 @@ def generate(mode, source, params, seed, checkpoint=None):
             if independent:
                 normal,towers = _center_with_regions(normal,towers,w,h,region,direction,lock_n or off_margin,
                                                      locked_towers or heads or params.get('lockTowers'),center_direction)
-                if sym not in _normal_symmetries(normal) or not _regional_tower_policy(towers,region,direction,w,h,center_direction):
+                if not _matches_axis(sym,_normal_symmetries(normal)) or not _regional_tower_policy(towers,region,direction,w,h,center_direction):
                     raise ValueError('居中后的非塔对称或塔位置、选区覆盖、展开方向与目标不兼容')
             else:
                 normal,towers = _center(normal,towers,w,h,locked or heads or params.get('lockTowers') or off_margin)
-                if sym not in _symmetries(normal,towers):
+                if not _matches_axis(sym,_symmetries(normal,towers)):
                     raise ValueError('成组排布与轴或塔方向不兼容')
                 if not _tower_policy(towers,_axes(normal,towers),sym,direction,region,w,h):
                     raise ValueError('居中后的塔组无法满足指定半区与方向')

@@ -91,7 +91,7 @@ async function run(){
     await page.locator('[data-action="export-preview"]').click();
     assert.equal(await page.locator('#export-check-all').isChecked(),true);
     assert.equal(await page.locator('#export-rule').inputValue(),'');
-    assert.equal(await page.locator('#export-dir').inputValue(),(await get('state')).settings.output);
+    assert.equal(await page.locator('#export-dir').inputValue(),path.join((await get('state')).settings.output,'从零构造'));
     await page.goBack();await page.locator('.view-review').waitFor();
     await page.goBack();await check(old.id).waitFor();
     assert.equal(await check(old.id).isChecked(),false);
@@ -440,10 +440,18 @@ print('ZIP 和目录仅含指定新版，两次单独下载：',*expected['names
             await route.fulfill({response});
           });
           const countBefore=(await get('state')).jobs.length;
-          await create(endpoint);await committed;
+          async function receiptStep(promise,step){
+            let timer;
+            const deadline=new Promise((_,reject)=>{
+              timer=setTimeout(()=>reject(Error(endpoint+' '+step+' '+receiptPage.url())),30000);
+            });
+            try{return await Promise.race([promise,deadline]);}
+            finally{clearTimeout(timer);}
+          }
+          await create(endpoint);await receiptStep(committed,'等待提交');
           if(endpoint==='jobs')await receiptPage.locator('[data-option=count]').fill('3');
           await receiptPage.reload();
-          assert.deepEqual((await checking).receipt,receipts[0]);
+          assert.deepEqual((await receiptStep(checking,'等待回执查询')).receipt,receipts[0]);
           const locked=receiptPage.locator(endpoint==='jobs'?'#generate':'[data-control=recreate]');
           await locked.waitFor();
           assert.equal(await locked.isDisabled(),true);

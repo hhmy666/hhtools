@@ -39,7 +39,7 @@ async function run(){
           return route.fulfill({status:503,json:{error:'刷新失败'}});
         }
         if(resource==='/api/state')return route.fulfill({json:{
-          apiVersion:41,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
+          apiVersion:42,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
         }});
         if(resource==='/api/import'){
           const {files,ids}=route.request().postDataJSON();
@@ -57,11 +57,12 @@ async function run(){
           const body=route.request().postDataJSON(),i=jobs.length,id='round'+i;
           if(failNextCreate){failNextCreate=false;failedSubmission=body;return route.fulfill({status:503,json:{error:'本次创建失败'}});}
           submissions.push(body);
-          jobs.unshift({...job,id,status:i===4?'failed':i===1?'partial':'completed',retainedFrom:body.retainedFrom,
+          jobs.unshift({...job,id,mode:body.mode||job.mode,status:i===4?'failed':i===1?'partial':'completed',retainedFrom:body.retainedFrom,
             candidates:i===4?[]:[{id:'n'+i,name:'New'+i,sourceId:'src',metrics}]});
           await waitIfHeld('jobs',body);
           return route.fulfill({json:{id}});
         }
+        if(resource==='/api/assess')return route.fulfill({json:{}});
         if(resource==='/api/board')return route.fulfill({json:{tiles:[],towers:[]}});
         if(resource==='/api/job-receipt')return route.fulfill({json:{receipt:null}});
         if(resource==='/api/export-preview'){
@@ -71,6 +72,7 @@ async function run(){
         }
         if(resource==='/api/preflight'){
           request=route.request().postDataJSON();
+          if(request.params.remodel)return route.fulfill({json:{canStart:true,rows:request.sourceIds.map(sourceId=>({sourceId,errors:[]}))}});
           const invalid=request.mode==='C'&&request.count===9;
           await waitIfHeld('preflight',request);
           return route.fulfill({json:{canStart:!invalid,rows:[{sourceId:invalid?'':'src',errors:invalid?['方案冲突']:[]}]}});
@@ -252,6 +254,21 @@ async function run(){
       await page.waitForFunction(()=>document.querySelector('#help-dialog [aria-current=location]').dataset.section!=='start');
       const term=guide.locator('input');
       await term.fill('悬空');assert.ok(await body.locator('section').count()>0);
+      await term.fill('层间结构');
+      const currentHit=()=>body.locator('mark[aria-current=true]');
+      assert.equal(await currentHit().innerText(),'层间结构');
+      assert.ok(await currentHit().evaluate(el=>el.getBoundingClientRect().top>=el.closest('.guide-body').getBoundingClientRect().top));
+      await guide.locator('#guide-next').click();
+      assert.match(await guide.locator('#guide-counter').innerText(),/^2 /);
+      await guide.locator('#guide-prev').click();
+      assert.match(await guide.locator('#guide-counter').innerText(),/^1 /);
+      await term.press('Enter');await term.press('Shift+Enter');
+      for(const [query,expected] of [['失败fuuu','失败 FUUU'],['１２x１４','12 × 14'],['模板id','模板 ID'],['A种类','A 种类'],['0-15','0-15']]){
+        await term.fill(query);
+        assert.equal(await currentHit().innerText(),expected);
+        assert.ok(await currentHit().isVisible());
+      }
+      await term.fill('<img>');assert.equal(await body.locator('mark,img').count(),0);
       await term.fill('zzzzxxx');assert.match(await body.innerText(),/没有找到/);
       await term.fill('');await guide.locator('[data-section=trouble]').click();assert.equal(await active(),'trouble');
       await guide.locator('#guide-close').click();
@@ -417,13 +434,37 @@ async function run(){
         const row=list.locator('[data-source-row=s_upload45]');
         await row.scrollIntoViewIfNeeded();
         const before=await list.evaluate(el=>el.scrollTop);
-        await row.locator('td').last().click();
-        await page.locator('.source-preview h3').filter({hasText:'upload45'}).waitFor();
+        await row.locator('[data-config-source]').click();
+        await page.locator('.chosen-row').filter({hasText:'upload45'}).waitFor();
+        assert.equal(await page.locator('.source-preview').count(),0);
+        await row.locator('[data-individual]').click();
+        assert.equal(await page.locator('[data-action=single-scope]').getAttribute('aria-pressed'),'true');
+        await page.locator('[data-action=batch-scope]').click();
         assert.equal(await list.evaluate(el=>el.scrollTop),before);
+        if(viewport.width>=1280){
+          assert.equal(await page.locator('.method-row').count(),0);
+          const ends=await page.locator('.source-matrix,#params-panel').evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().bottom));
+          assert.ok(Math.abs(ends[0]-ends[1])<=1,JSON.stringify(ends));
+          await page.locator('[data-remodel=kind]').waitFor();
+        }
         await page.locator('[data-option=count]').fill('17');
         for(const entry of ['B','C','D']){
-          await page.locator('[data-mode='+entry+']').click();
-          await page.locator('[data-mode=A]').click();
+          if(entry==='B'){
+            await page.locator('[data-action=back-entry]').click();
+            const buttons=await page.locator('.method-row button').evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().toJSON()));
+            assert.equal(buttons.length,3);
+            assert.ok(buttons.every(b=>Math.abs(b.width-buttons[0].width)<1 && b.top===buttons[0].top));
+            if(process.env.REVIEW_DIR)await page.screenshot({path:path.join(process.env.REVIEW_DIR,'methods.png')});
+            await page.locator('[data-method=global]').click();
+            await page.locator('[data-action=reuse]').click();
+            await page.waitForURL('**/#config/B');
+            await page.locator('[data-action=back-entry]').click();
+            await page.locator('[data-method=reduce]').click();
+            await page.locator('[data-action=reuse]').click();
+          }else{
+            await page.locator('[data-mode='+entry+']').click();
+            await page.locator('[data-mode=A]').click();
+          }
           await page.waitForURL('**/#config/A');
           assert.equal(await page.locator('[data-option=count]').inputValue(),'17');
           assert.equal(await row.evaluate(el=>el.classList.contains('chosen-row')),true);
@@ -432,9 +473,14 @@ async function run(){
         const payload=page.waitForRequest(r=>r.url().endsWith('/api/preflight'));
         await page.locator('[data-action=preflight]').click();
         assert.deepEqual((await payload).postDataJSON().sourceIds,names.map(name=>'s_'+name));
+        await page.locator('[data-action=back-entry]').click();
+        await page.locator('[data-method=global]').click();
+        await page.locator('[data-action=reuse]').click();
+        await page.locator('[data-advanced] summary').click();
+        assert.equal(await page.locator('[data-option=symmetry] option[value=both]').count(),1);
         const triplets=await page.locator('.three-fields').evaluateAll(groups=>groups.map(group=>
           [...group.querySelectorAll(':scope > label select, :scope > label input, :scope > .base-area-rule select')].map(el=>el.offsetTop)));
-        assert.ok(triplets.length>=3&&triplets.every(group=>group.length===3&&Math.max(...group)-Math.min(...group)<=24));
+        assert.ok(triplets.length>=2&&triplets.every(group=>group.length===3&&Math.max(...group)-Math.min(...group)<=24));
 
         const tower=await page.locator('.base-area-rule').evaluate(el=>{
           const neighbor=el.previousElementSibling;
@@ -445,8 +491,11 @@ async function run(){
         assert.deepEqual(tower[0],tower[1]);assert.equal(tower[2],tower[3]);
         if(viewport.width>=1280){
           const checkboxes=await page.locator('.tower-checks input').evaluateAll(inputs=>inputs.map(input=>input.getBoundingClientRect().top));
-          assert.equal(checkboxes.length,2);assert.equal(checkboxes[0],checkboxes[1]);
+          assert.equal(checkboxes.length,1);
         }
+        await page.locator('[data-action=back-entry]').click();
+        await page.locator('[data-method=reduce]').click();
+        await page.locator('[data-action=reuse]').click();
         const foreignJobs=['C','D'].map(mode=>({...job,id:'isolated'+mode,mode,retainedFrom:null,
           candidates:[{id:'choice'+mode,name:'isolated'+mode,sourceId:mode==='D'?'src':null,metrics},
             ...(mode==='D'?[{id:'duplicateD',name:'duplicateD',sourceId:'src',metrics:{...metrics,deliveredDuplicate:'previousDelivery'}}]:[])]}));

@@ -24,6 +24,7 @@ async function run(){
         editor.showModal();
         launch.onclick=()=>openPlay(draft,'测试候选',()=>launch.focus());
         </script>`});
+      if(url.pathname==='/api/strategies')return route.fulfill({json:{strategies:{1:{progress:[100],bag:[100]}},pools:[{start:0,list1:[],list2:[]}],enabled:false}});
       const ext=path.extname(url.pathname);
       return route.fulfill({contentType:{'.js':'text/javascript','.css':'text/css','.png':'image/png','.woff2':'font/woff2'}[ext],
         body:await fs.readFile(path.join(frontend,url.pathname))});

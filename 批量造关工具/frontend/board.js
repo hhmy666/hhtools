@@ -410,7 +410,7 @@ function changes(board,source){
   }
   return {marked,previous,lines,text:'新增 '+added+' 张，删除 '+deleted+' 张，挪动 '+moved+' 张，换型 '+converted+' 张'};
 }
-export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,neighbors,lockedIndices=[],candidateName,sourceName,metrics,sourceMetrics,onExport,exportSelected=false,detailView=false,startEditing=false,fromSource=false}){
+export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,draftId,neighbors,lockedIndices=[],candidateName,sourceName,metrics,sourceMetrics,onExport,exportSelected=false,detailView=false,startEditing=false,fromSource=false}){
   let draftKey=draftId?'level-maker-draft/'+draftId+(fromSource?'/source':''):null;
   let draft=copy(board),past=[],future=[],selected=null,dirty=false,editing=startEditing,disposed=false,saving=false,revision=0,cursor=null;
   let offset={x:0,y:0},brush=-10,towerDirection=null,savedStep=null;
@@ -587,7 +587,7 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
   const viewButton=button('阵型对比',()=>{detailView=!detailView;selected=null;refresh();});
   if(source&&metrics)bar.append(viewButton);
   const playButton=button('试玩当前候选',()=>{
-    closePlay=openPlay(draft,candidateName,()=>{closePlay=null;playButton.focus();},mode);
+    closePlay=openPlay(draft,candidateName,()=>{closePlay=null;playButton.focus();},mode,draftId);
   });
 
   if(onExport)bar.append(pick);bar.append(editButton,saveButton);
@@ -734,6 +734,12 @@ export function mountBoard(container,{board,source,mode,onSave,onClose,draftId,n
     const facts=element('div',null,'be-facts');
     for(const [label,key,suffix] of [['Tile 总数','count',' 张'],['塔占比','towerRatio','%'],['非塔层数','layers',' 层'],['非塔 A','ordinaryA',' 张'],['非塔 B','ordinaryB',' 张'],['塔内 A','towerA',' 张'],['塔内 B','towerB',' 张'],['开局高亮','highlightCount',' 张']]){
       const cell=element('div');cell.append(element('small',label),element('strong',(sourceMetrics&&sourceMetrics[key]!=null?sourceMetrics[key]+' → ':'')+(metrics[key]??'—')+suffix));facts.append(cell);
+    }
+    if(onAssess&&!fromSource){
+      const assessment=element('div','正在评估阵型…','parts quality-detail');
+      assessment.dataset.assess=draftId;
+      summary.append(assessment);
+      onAssess();
     }
     summary.append(facts);
     if(mode==='D'){
