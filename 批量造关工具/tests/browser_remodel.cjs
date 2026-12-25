@@ -75,6 +75,11 @@ async function run(){
     await click('reuse');
     await page.waitForURL('**/#config/B');
     assert.equal(await field('totalMode').inputValue(),'keep');
+    const structure=page.locator('[data-option=structureMode]');
+    if(!await structure.isVisible())await page.locator('.remodel-advanced summary').click();
+    await structure.selectOption('custom');
+    await page.locator('[data-option=structureGroups]').fill('1,0,0,0,0,0,0,0,0,0,0,0');
+    await structure.selectOption('keep');
     await field('towers').selectOption('remove');
     assert.equal(await page.locator('#policy-towerRatio').count(),0);
     await field('totalMode').selectOption('ab');

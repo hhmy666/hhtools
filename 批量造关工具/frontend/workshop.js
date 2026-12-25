@@ -363,7 +363,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
           <div class="actions">${button('selectAll','全选','inline-action')}${button('incomplete','勾选未配置和部分配置','inline-action')}${button('selectNone','清除选择','inline-action')}</div>
           <div>${items.map((v,i)=>`<label><input data-item="${i}" type="checkbox" ${v.selected?'checked':''}>${esc(label(v))} · ${count(v)===10?'已配置':count(v)?'部分配置':'未配置'} ${count(v)}/10</label>`).join('')}</div></details>`:''}
         <div class="run-row">${select('当前模板','id="sim-board"',items.map((v,i)=>[i,label(v)+(v.selected?'':'（未勾选）')]),items.indexOf(x))}${select('参数来源','id="lab-source"',sourceOptions(x),x.source)}${items.length>1?button('sourceAll','来源应用到勾选模板'):''}</div>
-        <small>A ${m.a} 张 / B ${m.b} 张 · ${m.towers} 座塔 · 其他 ${m.other} 张 · 已保存 ${count(x)}/10${x.original?.some(c=>effectiveCode(c,m)!==c)&&x.source==='original'?' · 已按实际牌量调整种类数':''}</small>
+        <small>A ${m.a} 张 / B ${m.b} 张 · ${m.towers} 座塔 · ${m.structures&&Object.keys(m.structures).length?'结构块 '+Object.entries(m.structures).map(([k,n])=>k+' '+n).join(' / ')+' · ':''}其他 ${m.other-Object.values(m.structures||{}).reduce((a,b)=>a+b,0)} 张 · 已保存 ${count(x)}/10${x.original?.some(c=>effectiveCode(c,m)!==c)&&x.source==='original'?' · 已按实际牌量调整种类数':''}</small>
         ${fromLevel()}${controls()}${table()}</fieldset>
         <div class="lab-actions"><div role="status"></div><div class="actions"></div></div>`;
       root.append(output);

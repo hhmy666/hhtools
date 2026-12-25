@@ -4,7 +4,13 @@ const fonts = '"Inter Local","Source Han Sans SC Local",sans-serif';
 const cache = new WeakMap();
 export const xy = t => t.x+','+t.y;
 export const xyz = t => xy(t)+','+t.z;
-export const labelOf = t => t.tile_id===-10?'A':t.tile_id===-11?'B':String(t.tile_id);
+export const letters='ABCDEFGHIJKLMN';
+export const labelOf = t => letters[-10-t.tile_id] ?? String(t.tile_id);
+export const isStructure = t => t.tile_id<=-12 && t.tile_id>=-23;
+export function outsideFrame(tile,state){
+  const {x,y}=projection(tile,state.tower,'D',state.depth);
+  return isStructure(tile)&&(x<3||x>13||y<3||y>15);
+}
 export const projection = (t,tower,mode,depth=t.z) => {
   const [dx,dy]=dirs[tower?.direction]||[0,0];
   const offset=mode==='D'?depth/5:t.z*16/85;
@@ -255,7 +261,11 @@ export function drawBoard(canvas,board,opt={}){
       tileBorder(g,x,y,side,inset,Math.min(2,unit*.13),lock?'#612d53':'#a45a0a');g.setLineDash([]);
       if(lock){g.fillStyle='#612d53';g.fillRect(x+inset,y+side-inset-Math.min(7,side/4),Math.min(7,side/4),Math.min(7,side/4));}
     }
-    if(opt.brushIndices?.has(i)){
+    if(isStructure(t)){
+      const outside=opt.mode==='D'&&outsideFrame(t,f);
+      tileBorder(g,x,y,side,edge,Math.min(2,unit*.15),outside?'#cc2828':'#612d53');
+    }
+    if(opt.brushIndices?.has(i)||opt.highlightType===t.tile_id){
       g.fillStyle='rgba(78,36,95,.18)';g.fillRect(x+pad,y+pad,side-2*pad,side-2*pad);
       tileBorder(g,x,y,side,Math.max(1,unit*.1),Math.max(1,unit*.11),'#54275e');
     }

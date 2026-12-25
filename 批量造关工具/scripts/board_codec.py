@@ -65,10 +65,10 @@ def content_digest(raw):
 
 
 def _tile_protection(fields, tile_id):
-    """Only plain fixed faces may move or be cropped by mode D."""
+    """Editable letter tiles retain any source attributes."""
     has_attributes = any(f.number not in TILE and
                          (f.number != 5 or int32(fields, 5) != -1) for f in fields)
-    return tile_id not in (-10, -11) or has_attributes, 1000 <= tile_id <= 9999 and not has_attributes
+    return tile_id not in range(-23, -9) or has_attributes, 1000 <= tile_id <= 9999 and not has_attributes
 
 
 def decode(raw):

@@ -16,10 +16,27 @@ def tile(x, y, z, kind, extra=b''):
 
 
 class CropRecordTests(unittest.TestCase):
+    def test_structure_edit_and_frame_checks(self):
+        raw = message(2,b'letters') + b''.join(tile(x,6,0,-12) for x in (2,6,8))
+        source = decode(raw)
+        for params in ({},{'cropStrategy':'pure'}):
+            board,_,metrics = batch_store.produce('D',raw,params,1,'candidate')
+            self.assertTrue(any('C 第 1 层' in e for e in metrics['deliveryErrors']))
+            self.assertEqual(len(board['tiles']),3)
+        board = copy.deepcopy(source)
+        board['tiles'][0]['x']=4
+        board['tiles'][0]['tile_id']=-23
+        with self.assertRaisesRegex(ValueError,'C 有 2 张.*N 有 1 张'):
+            batch_store.verified_bytes('D',board,'edited',source,raw,manual=True)
+        for t in board['tiles']:
+            t['tile_id']=-23
+        result,_ = batch_store.verified_bytes('D',board,'edited',source,raw,manual=True)
+        self.assertTrue(batch_store.same_pieces(board,decode(result)))
+
     def test_fixed_faces_are_classified_from_the_source_record(self):
         examples = [(1000, b'', True), (9999, integer(5, -1), True),
                     (1001, integer(5, 0), False), (1001, message(18, b'opaque'), False),
-                    (10000, b'', False), (999, b'', False), (-12, b'', False)]
+                    (10000, b'', False), (999, b'', False), (-24, b'', False), (-12, message(18, b'opaque'), False)]
         for kind, extra, removable in examples:
             with self.subTest(kind=kind, extra=extra):
                 raw = message(2, b'source') + tile(2, 4, 0, kind, extra)

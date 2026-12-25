@@ -43,7 +43,7 @@ def _xy(record):
 
 
 def _pinned_tile(tile):
-    return tile.get('protected') and not tile.get('cropRemovable')
+    return -23 <= tile['tile_id'] <= -12 or (tile.get('protected') and not tile.get('cropRemovable'))
 
 
 def _groups(board):
@@ -174,7 +174,7 @@ def manual_review(board, target_columns=None, *, reason, pending=True):
     records = []
     for kind, items in [('tile', board['tiles']), ('tower', board['towers'])]:
         for item in items:
-            if not (item.get('protected') and not item.get('cropRemovable')):
+            if not (_pinned_tile(item) if kind=='tile' else item.get('protected')):
                 continue
             record = {key: item[key] for key in ('index','x','y','z','tile_id','direction') if key in item}
             records.append(dict(record, kind=kind))

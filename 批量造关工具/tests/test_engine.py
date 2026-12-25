@@ -19,6 +19,15 @@ def board(points,towers=()):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_structure_group_input(self):
+        for invalid in [None, [], 1, '1,0', '-1', '²', '10000']:
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, '非负整数'):
+                engine.structure_targets({'tiles': []}, dict(structureMode='custom', structureGroups=invalid))
+        for groups in ['1', '，'.join(['1'] * 12)]:
+            targets = engine.structure_targets({'tiles': []}, dict(structureMode='custom', structureGroups=groups))
+            self.assertEqual(list(targets.values()), [3] * 12)
+
+
     def test_center_ring_visible_area_respects_pairs_at_top(self):
         params=dict(a=24,b=0,towerCount=0,towerTiles=0,layers=4,baseArea=24,
                     normalStyle='ring',symmetry='center')

@@ -1,4 +1,4 @@
-import {boardState, drawBackdrop, projection} from './board-view.js';
+import {labelOf,isStructure,boardState, drawBackdrop, projection} from './board-view.js';
 import {tileIcons} from './tile-icons.js';
 import {defaults,parseCode,parameters,towerLuck} from './parameters.js';
 import {generateFaces} from './level-gen.js';
@@ -18,6 +18,9 @@ export function createPlaySession(board,mode,config={dup:parseCode(board,default
   const b=sorted.filter(t=>t.tile_id===-11).length;
   if(!sorted.length)throw new Error('棋盘上还没有牌。');
   if(a%3||b%3)throw new Error('请先将普通和塔内的 A、B 总数分别补足三张一组，再开始试玩。');
+  const groups=new Map();
+  for(const t of sorted)if(isStructure(t))groups.set(labelOf(t),(groups.get(labelOf(t))||0)+1);
+  for(const [letter,count] of groups)if(count%3)throw Error(letter+' 有 '+count+' 张，请补足三张一组再试玩。');
   if(mode==='D'){
     const issues=fixedFaceIssues(sorted);
     if(issues.length)throw Error(issues.join('；'));
@@ -30,7 +33,7 @@ export function createPlaySession(board,mode,config={dup:parseCode(board,default
   const bag=[], stage=[];
   let capacity=7;
   const geometry=()=>boardState(remaining,{mode}).state;
-  const normal=tile=>tile.face>=1000&&tile.face<=9999;
+  const normal=tile=>isStructure(tile)||(tile.face>=1000&&tile.face<=9999);
   function status(){
     if(bag.length>=capacity)return 'full';
     if(remaining.tiles.length||stage.length)return 'playing';
@@ -150,6 +153,11 @@ function node(tag,text,className){
 }
 
 function drawFace(el, id){
+  if(isStructure({tile_id:id})){
+    el.textContent=labelOf({tile_id:id});
+    el.title='结构块 '+el.textContent;
+    return;
+  }
   const icon=tileIcons.get(id);
   if(!icon){el.textContent=String(id);el.title='缺少图案资源 · '+id;return;}
   const [file,label]=icon;
@@ -244,7 +252,7 @@ export function openPlay(board,name,onClose,mode,id,initial){
       }
       const f=state[i],p=projection(t,f.tower,mode,f.depth);
       btn.style.left=p.x/18*100+'%';btn.style.top=p.y/20*100+'%';
-      const description=['图案 '+t.face,'第 '+(t.z+1)+' 层','坐标 '+t.x+'、'+t.y,f.open?'完全无遮盖':'有遮盖'];
+      const description=['图案 '+labelOf({tile_id:t.face}),'第 '+(t.z+1)+' 层','坐标 '+t.x+'、'+t.y,f.open?'完全无遮盖':'有遮盖'];
       if(f.fullyCovered)description.push('全遮盖问题牌');
       if(f.floating)description.push('悬空');
       btn.setAttribute('aria-label',description.join('，'));
@@ -264,7 +272,7 @@ export function openPlay(board,name,onClose,mode,id,initial){
     stage.replaceChildren(...game.stage.map((face,i)=>{
       const button=node('button');
       drawFace(button,face);
-      button.setAttribute('aria-label','将图案 '+face+' 放入背包');
+      button.setAttribute('aria-label','将图案 '+labelOf({tile_id:face})+' 放入背包');
       button.disabled=game.status!=='playing';
       button.onclick=event=>{
         if(!game.takeStage(i))return;

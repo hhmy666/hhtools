@@ -31,7 +31,7 @@ from repository_paths import SYNC_DIRECTORY_KEYS, discover_directories, reposito
 
 ROOT = Path(__file__).resolve().parents[1]
 # ProcessPoolExecutor lazily starts workers up to the number of runnable slots.
-API_VERSION = 43
+API_VERSION = 44
 MAX_WORKERS = max(1, (getattr(os, 'process_cpu_count', os.cpu_count)() or 1))
 if os.name == 'nt':
     MAX_WORKERS = min(MAX_WORKERS, 61)
@@ -126,6 +126,18 @@ def pure_blockers(warnings, source):
 
 def crop_structure_errors(board, target_columns=None, *, strategy=None):
     errors = []
+    heads = {(h['x'], h['y']):h['direction'] for h in board['towers']}
+    ranks = Counter()
+    for t in sorted(board['tiles'], key=lambda t:t['z']):
+        point = t['x'], t['y']
+        depth = ranks[point]
+        ranks[point] += 1
+        letter = engine.STRUCTURES.get(t['tile_id'])
+        if letter:
+            dx,dy = engine.VECTORS[heads[point]] if point in heads else (0,0)
+            x,y = point[0]*5+dx*depth, point[1]*5+dy*depth
+            if not (15 <= x <= 65 and 15 <= y <= 75):
+                errors.append(f'{letter} 第 {t["z"]+1} 层 {point} 超出虚线框，请移回框内')
     stack_sizes = Counter((t['x'],t['y']) for t in board['tiles'])
     for head in board['towers']:
         anchor = (head['x'],head['y'])
@@ -140,7 +152,7 @@ def crop_structure_errors(board, target_columns=None, *, strategy=None):
     return errors
 
 def crop_errors(board, target_columns=None, *, strategy=None):
-    return crop_group_errors(board) + crop_structure_errors(board,target_columns,strategy=strategy)
+    return engine.structure_errors(board) + crop_group_errors(board) + crop_structure_errors(board,target_columns,strategy=strategy)
 
 def centered_crop_board(board, target_columns=None, *, strategy=None):
     errors = crop_structure_errors(board,target_columns,strategy=strategy)
@@ -195,7 +207,7 @@ def review_bytes(mode, board, name, source, source_raw, measured=None, params=No
             errors.extend(sorted(pure_blockers(warnings,source)))
         # Generation still searches for playable groups. Export needs only a complete total.
         grouping = errors if optimize_groups else warnings
-        grouping.extend(engine.edit_errors(reread))
+        grouping.extend(issue for issue in engine.edit_errors(reread) if issue not in errors)
         grouping.extend(fixed_face_warnings(reread))
         return raw,errors,warnings
     if measured and not {'revealDelta','towerA','towerB'}.issubset(measured):
@@ -209,7 +221,15 @@ def review_bytes(mode, board, name, source, source_raw, measured=None, params=No
             warnings = engine.validate(reread,source,board,check_groups=False)
             warnings.append(f'原生成参数无法复验：{exc}')
         return raw,errors,warnings
-    return raw,engine.validate_candidate(mode,reread,source,measured,params=params,lineage=board),[]
+    if params and 'structureMode' in params:
+        actual = Counter(t['tile_id'] for t in reread['tiles'] if t['tile_id'] in engine.STRUCTURES)
+        if actual != engine.structure_targets(source,params):
+            raise ValueError('结构块数量与配置不符')
+        # Recheck the geometry generator's original quantities before the type exchange.
+        original = dict(board,tiles=[dict(t,tile_id=t.get('previousType',t['tile_id'])) for t in board['tiles']])
+        problems = engine.validate_candidate(mode,original,source,params=params)
+        return raw,problems+engine.edit_errors(reread),[]
+    return raw,engine.structure_errors(reread)+engine.validate_candidate(mode,reread,source,measured,params=params,lineage=board),[]
 
 def verified_bytes(mode, board, name, source, source_raw, measured=None, params=None, *, manual=False):
     raw,problems,warnings = review_bytes(mode,board,name,source,source_raw,measured,params,manual=manual)
@@ -836,6 +856,16 @@ class Store:
 
     def candidate_summary(self, row, name=None):
         metrics = json.loads(row['metrics'])
+        if 'structures' not in metrics and metrics.get('count',0)>metrics.get('a',0)+metrics.get('b',0):
+            # Old snapshots stored all non-A/B tiles together.
+            board = json.loads(self.candidate_details(row['id'])['board'])
+            counts = Counter(t['tile_id'] for t in board['tiles'])
+            letters = {letter:counts[k] for k,letter in engine.STRUCTURES.items() if counts[k]}
+            if letters:
+                metrics['structures'] = letters
+                if 'crop' in metrics:
+                    crop = metrics['crop']
+                    metrics['deliveryErrors'] = crop_errors(board,crop.get('targetColumns'),strategy=crop.get('strategy'))
         summary = {'id':row['id'], 'name':name or row['name'], 'sourceId':row['source'], 'parentId':row['parent'],
                    'metrics':metrics}
         if 'crop' in metrics:
@@ -1543,9 +1573,10 @@ class Store:
             row = self.db.execute('SELECT board,job,name,source FROM candidates WHERE id=?',(ident,)).fetchone()
             if row:
                 board = json.loads(row['board'])
-                if ident.startswith('d_'):
+                if row['source'] and (ident.startswith('d_') or any(t['tile_id'] in engine.STRUCTURES for t in board['tiles'])):
                     raw = self.db.execute('SELECT raw FROM sources WHERE id=?',(row['source'],)).fetchone()[0]
                     restore_crop_flags(board,board_codec.decode(raw))
+                if ident.startswith('d_'):
                     board['template_id'] = self.default_crop_names(row['job']).get(ident,row['name'])
                 return board
             row = self.db.execute('SELECT raw FROM sources WHERE id=?',(ident,)).fetchone()
@@ -1658,7 +1689,7 @@ class Store:
         params = effective_params(row)
         raw,errors,warnings = review_bytes(row['mode'],board,name,source,row['raw'],params=params,manual=True)
         save_partial = row['mode']=='D' and not centering and repair_digest is None and (
-            source_save or pending_manual_review(json.loads(row['metrics'])))
+            source_save or pending_manual_review(json.loads(row['metrics'])) or any(t['tile_id'] in engine.STRUCTURES for t in board['tiles']))
         blocking = errors
         if centering:
             blocking = crop_structure_errors(board,params.get('targetColumns'),strategy=params.get('cropStrategy'))

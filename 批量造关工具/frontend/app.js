@@ -104,7 +104,7 @@ let currentJob='',shownSource='',scope='',sourceLayer=-1,sourceOnly=false,review
 let exportRevision=0, exportTimer, exportError='', historyDraft=null, historyReport=null, historyBusy=false;
 const namingHint='可用 {原模板ID}、{模式}、{序号}。每个模板名可用英文字母和数字，最长 180 个字符。遇到已导入或已使用的名称，自动顺延 v2、v3。';
 import {profiles,bars,chart} from './layers.js';
-const newPlan=()=>({count:12,remodel:null,rules:{},symmetry:'auto',shape:'auto',towerDirection:'',centerTowerDirection:'',towerOutsideNormal:false,quantityMode:'combined',layerTrend:'auto',layerCounts:[],towerRegions:[],legacyTowerRegion:null,normalStyle:'auto',groupLayout:'row',groupCount:3,groupTiles:[],groupBudget:'auto',lockTowers:false,towerRatioMin:'',towerRatioMax:'',layerTargets:[],widthDelta:'',heightDelta:'',aMinOutline:'',aMinHighlight:'',aMinReveal:''});
+const newPlan=()=>({count:12,structureMode:'keep',structureGroups:'',remodel:null,rules:{},symmetry:'auto',shape:'auto',towerDirection:'',centerTowerDirection:'',towerOutsideNormal:false,quantityMode:'combined',layerTrend:'auto',layerCounts:[],towerRegions:[],legacyTowerRegion:null,normalStyle:'auto',groupLayout:'row',groupCount:3,groupTiles:[],groupBudget:'auto',lockTowers:false,towerRatioMin:'',towerRatioMax:'',layerTargets:[],widthDelta:'',heightDelta:'',aMinOutline:'',aMinHighlight:'',aMinReveal:''});
 function draft(key=mode) {
   return drafts[key]??={...newPlan(),sourceIds:new Set(),plans:{},locks:{},seed:'',workers:'auto'};
 }
@@ -188,7 +188,7 @@ function note(message,error=false,source='') {
   box.dataset.source=source;box.textContent=message; box.classList.toggle('error',error);
   notificationTimer=setTimeout(()=>{box.textContent='';},error?11000:5000);
 }
-const minimumApiVersion=43;
+const minimumApiVersion=44;
 async function requireCurrentService(){
   if(!stateCursor)await syncTail;
   if(Number(data.apiVersion||0)<minimumApiVersion)throw new Error('请重新启动批量造关工具并刷新页面，以使用新版后台。');
@@ -392,7 +392,10 @@ function rail(stage) {
   return `<nav class="step-rail" aria-label="生成流程">${Object.entries(steps).map(([key,label],i)=>
     `<button data-step="${key}" class="${i===index?'current':i<index?'done':''}" ${disabled[key]?'disabled':''} ${key===current?'aria-current="step"':''}><span>${i<index?'✓':i+1}</span>${label}</button>`).join('')}</nav>`;
 }
-function metricLine(m={}) {return `${fmt(m.count)} 张 · A ${fmt(m.a)} / B ${fmt(m.b)} · ${fmt(m.layers)} 层 · ${fmt(m.towerCount)} 塔（${fmt(m.towerRatio)}%）`;}
+function structureLine(m){
+  return m.structures?' · '+Object.entries(m.structures).map(([k,v])=>k+' '+v).join(' / '):'';
+}
+function metricLine(m={}) {return `${fmt(m.count)} 张 · A ${fmt(m.a)} / B ${fmt(m.b)}${structureLine(m)} · ${fmt(m.layers)} 层 · ${fmt(m.towerCount)} 塔（${fmt(m.towerRatio)}%）`;}
 import {entries,entryOf,titleOf,controls,packRemodel,readout} from './remodel.js';
 
 const jobTitle=job=>titleOf(job?.params?.remodel)||modes[job?.mode||mode]?.name;
@@ -455,7 +458,7 @@ function showEstimates(rows){
     $('[data-ratio]',tr).textContent=v?`${old?.towerRatio}% → ${(v.tower*100/v.total).toFixed(1)}%`:'';
     if(tr.dataset.sourceRow===shownSource){
       const summary=$('#plan-summary');
-      summary.textContent=message||(v?`预计 ${v.total} 张 · A ${v.a} / B ${v.b} · 塔牌 ${v.tower} 张（${(100*v.tower/v.total).toFixed(1)}%）`:'');
+      summary.textContent=message||(v?`预计 ${v.total} 张 · A ${v.a} / B ${v.b}${v.structureCount!=null?` · 结构块 ${v.structureCount} 张`:""} · 塔牌 ${v.tower} 张（${(100*v.tower/v.total).toFixed(1)}%）`:'');
       summary.classList.toggle('error-text',status==='参数冲突');
     }
   }
@@ -649,7 +652,7 @@ function config(){
     const custom=d.plans[s.id],id=esc(s.id),m=s.metrics;
     if(preserving)return `<tr data-source-row="${id}" class="${shownSource===s.id?'chosen-row':''}">
       <td><button class="inline-action" data-config-source="${id}" aria-pressed="${shownSource===s.id}">${esc(s.name)}</button>
-        <small>${m.count} 张 · A ${m.a} / B ${m.b} · ${m.towerCount} 座塔 · 非塔 ${m.layers} 层</small>
+        <small>${m.count} 张 · A ${m.a} / B ${m.b}${structureLine(m)} · ${m.towerCount} 座塔 · 非塔 ${m.layers} 层</small>
         <details data-structure="${id}"><summary>结构明细</summary><p class="hint">读取中…</p></details></td>
       <td>${Number(m.towerRatio).toFixed(1)}%</td>
       <td><span data-plan-owner>${custom?'单独方案':'使用批次默认'}</span> · <span data-source-count="${id}">${esc((custom||d).count)}</span> 个候选
@@ -683,7 +686,9 @@ function config(){
   <label class="field">并行工作进程<select id="batch-workers" aria-describedby="workers-hint">${opts([['auto','自动'],...Array.from({length:data.settings.maxWorkers||1},(_,i)=>[i+1,(i+1)+' 个'])],d.workers)}</select></label></div>
   <small id="workers-hint"></small>
   ${r?form.basic+(global&&r.totalMode==='ab'?'<div class="rules">'+['a','b'].map(k=>ruleRow(k,params[k])).join('')+'</div>':'')+
-    `<details class="remodel-advanced" data-advanced ${d.expanded?'open':''}><summary>高级配置</summary>${form.advanced}`:''}
+    `<details class="remodel-advanced" data-advanced ${d.expanded?'open':''}><summary>高级配置</summary>${form.advanced}
+    ${sel('structureMode','结构块',[['keep','保留原位'],['shuffle','随阵型重排'],['custom','指定组数并重排']])}
+    <div data-structure-groups ${p.structureMode==='custom'?'':'hidden'}><label class="field">C 到 N 各自组数（每组 3 张）<input data-option="structureGroups" value="${esc(p.structureGroups)}" placeholder="1,1,1,0,0,0,0,0,0,0,0,0"></label><small>填 1 个数统一设置全部 12 种，或依次填 12 个组数。保持预计总量，先扣 A 再扣 B，减少的结构块补回 A。</small></div>`:''}
   ${preserving?'':`<h4>数量与塔</h4>${mode!=='C'&&!global?sel('quantityMode','数量模式',[['combined','塔与普通牌同时调'],['ordinaryOnly','只增删普通 A/B'],['preserveTotal','总量守恒改塔']]):''}
   <div class="rules">${(global?['layers',...(fixedTowers?[]:[...(r.towers==='count'?[]:['towerCount']),'towerTiles','towerRatio'])]:['a','b','layers','towerCount','towerTiles','towerRatio']).map(k=>ruleRow(k,params[k])).join('')}</div>
   <h4>阵型与逐层面积</h4><div class="fields three-fields">
@@ -736,7 +741,9 @@ function updateSummary() {
 }
 function pack(d=activePlan()) {
   const remodel=d.remodel&&packRemodel(d.remodel);
-  if(remodel&&remodel.kind!=='global')return {remodel};
+  const structures=remodel&&d.structureMode&&d.structureMode!=='keep'
+    ?{structureMode:d.structureMode,structureGroups:d.structureGroups}:{};
+  if(remodel&&remodel.kind!=='global')return {remodel,...structures};
   const fixedTowers=remodel&&['locked','remove'].includes(remodel.towers);
   if(remodel){
     const rules={...d.rules};
@@ -803,7 +810,7 @@ function pack(d=activePlan()) {
     result.layerCounts=Array.from({length:result.layers},(_,i)=>d.layerCounts?.[i]??null);
     if(result.layerCounts[0]!=null&&getRule('baseArea',d).mode==='auto')result.baseArea=result.layerCounts[0]*4;
   }
-  if(remodel)result.remodel=remodel;
+  if(remodel)Object.assign(result,{remodel},structures);
   return result;
 }
 function historyResult(){
@@ -2467,6 +2474,7 @@ document.addEventListener('change',e=>{
   else if(ds.option){
     const p=ds.option==='seed'?draft():activePlan();
     p[ds.option]=el.value;clearPreflight();
+    if(ds.option==='structureMode')$('[data-structure-groups]').hidden=el.value!=='custom';
     if(['groupCount','groupLayout','normalStyle','groupBudget','symmetry'].includes(ds.option)){
       if(['corners','sides'].includes(p.groupLayout))p.groupCount=4;
       if(ds.option==='normalStyle'&&p.normalStyle!=='auto'&&p.legacyTowerRegion){

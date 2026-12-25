@@ -6,6 +6,16 @@ const tile=(x,y,z,index)=>({x,y,z,index,tile_id:-10});
 const board=(tiles,towers=[])=>({width:17,height:19,tiles,towers});
 const select=(...indices)=>new Set(indices);
 
+test('结构块和普通牌可以混选移动，同字母的未选牌留在原位',()=>{
+  const b=board([{...tile(2,5,0,0),tile_id:-12},tile(3,5,1,1),{...tile(10,9,0,2),tile_id:-12}]);
+  for(const mode of ['A','B','D']){
+    const selected=brushHits(b,{x:3.5,y:5.5},{mode});
+    assert.deepEqual(selected,select(0,1));
+    const moved=brushTransform(b,selected,{dx:1,dy:0},mode);
+    assert.deepEqual(moved.tiles.map(t=>[t.x,t.tile_id]),[[3,-12],[4,-10],[10,-12]]);
+  }
+});
+
 test('按指针穿过遮盖牌，并遵循逐层显示范围和牌面右下开边界',()=>{
   const b=board([tile(2,2,0,90),tile(3,3,1,99),tile(2,2,2,10)]);
   const p={x:3.5,y:3.5};

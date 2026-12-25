@@ -1,4 +1,4 @@
-import {boardState, cropDimensions, cropFrame, drawBoard, eventPoint, invalidate, labelOf, projection, tileAt, xy, xyz} from './board-view.js';
+import {letters,isStructure,outsideFrame,boardState, cropDimensions, cropFrame, drawBoard, eventPoint, invalidate, labelOf, projection, tileAt, xy, xyz} from './board-view.js';
 import { boardIssueGroups, renderIssueControls } from './board-issues.js';
 import {createMagicBrush} from './magic-brush.js';
 import {openPlay} from './play.js';
@@ -144,7 +144,7 @@ export function cropValidationIssues(metrics){
     for(const record of manual.protectedRecords){
       const location='('+record.x+', '+record.y+')';
       details.push(record.kind==='tower'?'受保护塔头 · '+location:
-        '受保护牌 · 牌型 ID '+record.tile_id+' · 第 '+(record.z+1)+' 层 '+location);
+        (isStructure(record)?'结构块 '+labelOf(record):'受保护牌 · 牌型 ID '+record.tile_id)+' · 第 '+(record.z+1)+' 层 '+location);
     }
   }
   if(metrics?.deliveryEligibilityError)details.push(metrics.deliveryEligibilityError);
@@ -172,7 +172,7 @@ function counts(board){
 }
 function protectedTile(t,mode){
   if(mode==='D'&&t.cropRemovable===true)return false;
-  return t.protected||![-10,-11].includes(t.tile_id);
+  return t.protected||(!isStructure(t)&&![-10,-11].includes(t.tile_id));
 }
 // Tower membership is encoded by shared source anchors. Keep that identity
 // throughout the rotation, even while checking a trial position for collisions.
@@ -197,7 +197,7 @@ function facePoint(tile,direction,depth,step){
           y:tile.y+(direction===2?shift:direction===0?-shift:0)};
 }
 export function newTower(board,point,direction,brush,mode){
-  if(![0,1,2,3].includes(direction)||![-10,-11].includes(brush))throw Error('请选择塔底座方向和 A/B 笔刷。');
+  if(![0,1,2,3].includes(direction)||!letters[-10-brush])throw Error('请选择塔底座方向和牌型笔刷。');
   const {x,y}=point;
   if(board.tiles.some(t=>t.x===x&&t.y===y))throw Error('这里已有牌，请把塔底座放在空位。');
   const [plan]=towerPlan(board,{x,y},direction,2,'none');
@@ -439,6 +439,10 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
           else delete t.cropRemovable;
         }
       }
+      for(const t of recovered.tiles){
+        const original=source?.tiles[t.index];
+        if(original&&isStructure(original))t.protected=original.protected;
+      }
       draft=recovered;dirty=editing=true;
       if([previous.offset?.x,previous.offset?.y].every(Number.isInteger))offset=previous.offset;
     }
@@ -541,7 +545,7 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
   async function save(){
     if(saving||!dirty)return false;
     const c=counts(draft);
-    const manualDraft=fromSource||metrics?.crop?.manualReview?.pending;
+    const manualDraft=fromSource||draft.tiles.some(isStructure)||metrics?.crop?.manualReview?.pending;
     if(!c.total){report('未保存，草稿上没有牌。请至少放置一组三张牌。','error');return false;}
     if(mode!=='D'&&[c.A,c.B].some(n=>n%3)){
       report('未保存，草稿已保留。A '+c.A+' 张（还差 '+missingGroup(c.A)+' 张），B '+c.B+' 张（还差 '+missingGroup(c.B)+' 张）。A、B 各自需要三张成组。','error');
@@ -595,7 +599,9 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
   const tools=element('div',null,'be-tools'),instructions=element('p',null,'be-msg be-brush-hint');
   editPanel.append(tools,instructions);
   function chooseBrush(id){magic.off();towerDirection=null;brush=id;erase.checked=false;cursor=null;selected=null;refresh();}
-  const brushes=[-10,-11].map(id=>button('',()=>chooseBrush(id)));
+  const brushes=Array.from(letters,(_,i)=>button('',()=>chooseBrush(-10-i)));
+  const structures=element('div',null,'be-structures');
+  structures.append(...brushes.slice(2));
   const [eraseWrap,erase]=toggle('删除',false,()=>{magic.off();towerDirection=null;cursor=null;refresh();});
   const baseTools=element('div',null,'be-tower-bases');
   baseTools.setAttribute('role','group');baseTools.setAttribute('aria-label','塔底座');
@@ -663,7 +669,7 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
     const xs=view.map(t=>t.x),ys=view.map(t=>t.y);
     shift(Math.round((draft.width-1-Math.min(...xs)-Math.max(...xs))/2),Math.round((draft.height-1-Math.min(...ys)-Math.max(...ys))/2));
   });
-  tools.append(mirror,center,...brushes,baseTools,eraseWrap,undo,redo,undoSaved);
+  tools.append(mirror,center,...brushes.slice(0,2),baseTools,eraseWrap,undo,redo,undoSaved);
   const magicToggle=button('神奇画笔',()=>{
     magic.toggle();selected=null;cursor=null;towerDirection=null;erase.checked=false;refresh();
   });
@@ -671,7 +677,18 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
   const clearSelection=button('清空选区',()=>{magic.clear();refresh();});
   const selectionSize=element('span',null,'be-label');
   const selectionTools=element('div',null,'be-magic-tools');
-  selectionTools.append(magicToggle,selectionSize,dragToggle,clearSelection);tools.append(selectionTools);
+  selectionTools.append(magicToggle,selectionSize,dragToggle,clearSelection);tools.append(selectionTools,structures);
+  let outside=[];
+  const locate=button('定位越界',()=>{
+    const i=outside.find(i=>i>(selected?.targets[0]?.index??-1))??outside[0];
+    if(i===undefined)return;
+    magic.clear();
+    slider.value=draft.tiles[i].z;
+    selected={targets:[{view:current,index:i}]};
+    inspect(draft,i,current.label);
+    refresh();
+  });
+  issues.after(locate);
   function clearLayer(above){
     const z=+slider.value;if(z<0)return;
     const remove=t=>above?t.z>z:t.z===z,n=draft.tiles.filter(remove).length;
@@ -689,7 +706,7 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
       if(disposed||checkedRevision!==revision)return;
       const problem=j.error||j.errors?.join(' · ')||(!r.ok?'阵型检查失败（'+r.status+'）':'');
       const warnings=j.warnings||[];
-      const result=problem&&j.canSaveDraft?'可保存人工草稿。导出前还需处理：'+problem:problem||(mode==='D'?'总牌数已成组，可保存。':'A、B 均已成组，可保存。');
+      const result=problem&&j.canSaveDraft?'可保存人工草稿。导出前还需处理：'+problem:problem||(mode==='D'?'总牌数已成组，可保存。':draft.tiles.some(isStructure)?'各牌型均已成组，可保存。':'A、B 均已成组，可保存。');
       report(result,problem&&!j.canSaveDraft?'error':problem||warnings.length?'info':'success',warnings);
     }catch(e){if(!disposed&&checkedRevision===revision)report(e.message,'error');}
   });
@@ -710,7 +727,12 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
   });
   function brushStatus(){
     const n=magic.indices.size;
-    selectionSize.textContent='已选 '+n+' 张';
+    const selectedTypes={};
+    for(const i of magic.indices){
+      const t=draft.tiles[i];
+      if(t&&isStructure(t))selectedTypes[labelOf(t)]=(selectedTypes[labelOf(t)]||0)+1;
+    }
+    selectionSize.textContent='已选 '+n+' 张'+Object.entries(selectedTypes).map(([k,v])=>' · '+k+' '+v).join('');
     clearSelection.disabled=dragToggle.disabled=!n;
     for(const control of [...arrows,rotateLeft,rotateRight])control.disabled=magic.active&&!n;
     if(magic.active)instructions.textContent=magic.problem||(magic.moving?
@@ -785,7 +807,7 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
       }
     }
     if(original&&!original.canvas.parentElement.hidden)draw(original,source,diff.previous,selectionFor(original));
-    draw(current,magic.preview||draft,diff.marked,{...selectionFor(current),brushIndices:magic.indices,editing,cursor:editing?cursor:null,outline:outline.checked?source:null});
+    draw(current,magic.preview||draft,diff.marked,{...selectionFor(current),brushIndices:magic.indices,highlightType:editing&&!magic.active&&brush<=-12?brush:null,editing,cursor:editing?cursor:null,outline:outline.checked?source:null});
   }
   function selectionFor(view){
     const target=selected?.targets.find(t=>t.view===view);
@@ -813,11 +835,18 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
   function setLevel(z){magic.clear();cursor=null;slider.value=Math.max(-1,Math.min(+slider.max,z));selected=null;refresh();}
   function refresh(){
     const c=counts(draft);
+    structures.hidden=!editing;
+    if(mode==='D'){
+      const state=boardState(draft,{mode}).state;
+      outside=draft.tiles.flatMap((t,i)=>outsideFrame(t,state[i])?[i]:[]);
+      locate.textContent='定位越界（'+outside.length+'）';
+    }
+    locate.hidden=!outside.length;
     for(const [i,b] of brushes.entries()){
-      const type=i?'B':'A',n=c[type],left=missingGroup(n);
+      const type=letters[i],n=c[type]??draft.tiles.filter(t=>t.tile_id===-10-i).length,left=missingGroup(n);
       b.textContent=type+' '+n+' ('+left+')';b.setAttribute('aria-label',type+' 笔刷，共 '+n+' 张，还差 '+left+' 张成组');
       b.title=left?`现有 ${n} 张 ${type} 牌，再加 ${left} 张即可三张成组。`:`${type} 牌共 ${n} 张，已成组。`;
-      b.setAttribute('aria-pressed',String(!magic.active&&!erase.checked&&towerDirection===null&&brush===(i?-11:-10)));
+      b.setAttribute('aria-pressed',String(!magic.active&&!erase.checked&&towerDirection===null&&brush===-10-i));
       b.classList.toggle('be-incomplete',Boolean(left));
     }
     slider.max=Math.max(0,...draft.tiles.map(t=>t.z),...(source?.tiles||[]).map(t=>t.z))+(editing?1:0);
@@ -854,7 +883,7 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
       b.title=label;b.setAttribute('aria-label',label);
       b.setAttribute('aria-pressed',String(towerDirection===d));
     });
-    instructions.textContent=towerDirection!==null?'点击空位放置两张'+(brush===-10?' A':' B')+' 牌的塔，点 A / B 笔刷可继续叠牌。':erase.checked?'单击删除，Q / E 切换 A / B 笔刷。':(z<0?'左键向上叠牌':'左键放牌或改型')+'，Shift + 左键改型，右键删除，Q / E 切换 A / B。';
+    instructions.textContent=towerDirection!==null?'点击空位放置两张'+labelOf({tile_id:brush})+' 牌的塔，点牌型笔刷可继续叠牌。':erase.checked?'单击删除，Q / E 切换 A / B 笔刷。':(z<0?'左键向上叠牌':'左键放牌或改型')+'，Shift + 左键改型，右键删除，Q / E 切换 A / B。';
     brushStatus();
     editPanel.inert=saving;panel.inert=saving;
     const detail=detailView&&!editing;
@@ -961,7 +990,7 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
     if(!at||(remove&&+slider.value>=0&&at.z!==+slider.value)){cursor=null;paint();return;}
     const tower=draft.towers.find(k=>xy(k)===xy(at));
     const depth=mode==='D'&&tower?draft.tiles.filter(v=>xy(v)===xy(at)&&v.z<at.z).length:at.z;
-    cursor={...projection(at,tower,mode,depth),anchorX:at.x,anchorY:at.y,remove,label:action==='base'?'塔底座 '+['↑','←','↓','→'][towerDirection]:(remove?'删除':(convert?'改为 ':'')+(brush===-10?'A':'B'))+' · 第 '+(at.z+1)+' 层'};
+    cursor={...projection(at,tower,mode,depth),anchorX:at.x,anchorY:at.y,remove,label:action==='base'?'塔底座 '+['↑','←','↓','→'][towerDirection]:(remove?'删除':(convert?'改为 ':'')+labelOf({tile_id:brush}))+' · 第 '+(at.z+1)+' 层'};
     drawBoard(canvas,draft,{...options(),...selectionFor(current),editing,cursor,changed:mark.checked?diff.marked:null,lockedIndices,outline:outline.checked?source:null});
   }
   canvas.onpointermove=e=>{if(magic.active)magic.move(e);else pointer(e);};

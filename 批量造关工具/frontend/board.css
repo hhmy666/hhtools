@@ -21,6 +21,10 @@
 .be-edit{padding:10px 12px 4px;background:#f8f5f7;border-radius:8px}.be-tools,.be-fields{flex-wrap:nowrap;overflow-x:auto;gap:5px;align-items:center}
 .be-tools>*,.be-fields>*{flex-shrink:0;white-space:nowrap}.be-tools button,.be-fields button{padding:5px 8px;line-height:1.35}
 .be-tools{flex-wrap:wrap;overflow:visible}
+.be-tools .be-structures{flex:1 1 730px;min-width:0}
+.be-structures:not([hidden]){display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,57px),1fr));gap:3px}
+.be-tools .be-structures button{padding-inline:1px;font-size:12px;letter-spacing:-.25px}
+@media(min-width:1050px){.be-structures:not([hidden]){grid-template-columns:repeat(12,minmax(0,1fr))}}
 .be-tools select{width:auto;max-width:9em;padding:4px 5px}
 .be-tower-bases{display:inline-flex;align-items:center;gap:2px}
 .be-tower-bases button{padding-inline:6px;color:#865918}

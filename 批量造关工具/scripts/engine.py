@@ -683,6 +683,9 @@ def metrics(board, source=None):
                                         max(1,visible.get(z,0),old_visible.get(z,0)) >= .15
                                         for z in set(visible) | set(old_visible)))
     result['protectedTiles'] = sum(bool(_is_protected(t)) for t in board['tiles'])
+    structures = {letter: counts[k] for k,letter in STRUCTURES.items() if counts[k]}
+    if structures:
+        result['structures'] = structures
     result['movableTiles'] = count - result['protectedTiles']
     result.update(_record_changes(board,source))
     return result
@@ -1043,9 +1046,18 @@ def locked_tile_errors(board,source,params,lineage):
                 or t['tile_id']!=records[index]['tile_id'] or _xy(records[index]) in towers)]
 
 
+STRUCTURES = { -12-i: letter for i, letter in enumerate('CDEFGHIJKLMN') }
+
+
+def structure_errors(board):
+    counts = Counter(t['tile_id'] for t in board['tiles'])
+    return [f'{letter} 有 {counts[k]} 张，还差 {-counts[k]%3} 张成组'
+            for k,letter in STRUCTURES.items() if counts[k]%3]
+
+
 def edit_errors(board):
     counts = Counter(t['tile_id'] for t in board['tiles'])
-    return [f'{label} 有 {counts[marker]} 张，还差 {-counts[marker]%3} 张成组'
+    return structure_errors(board) + [f'{label} 有 {counts[marker]} 张，还差 {-counts[marker]%3} 张成组'
             for label,marker in [('A',A),('B',B)] if counts[marker]%3]
 
 
@@ -2006,7 +2018,7 @@ def _assign(normal,towers,source,a,b,rng,w,h,ordinary_only=False,locked=None):
                     or original[0] in locked or not _safe(p)):
                 i,t = original
                 row = dict(x=p[0],y=p[1],z=p[2],tile_id=t['tile_id'],index=i)
-                if _is_protected(t):
+                if t.get('protected'):
                     row['protected']=True
                 rows.append(row)
                 used.add(i)
@@ -3078,7 +3090,103 @@ def _check_layout_domain(source,params,old,defaults,dynamic_tiles):
     raise ValueError(last)
 
 
+def structure_targets(source, params):
+    current = Counter(t['tile_id'] for t in source['tiles'] if t['tile_id'] in STRUCTURES)
+    if params['structureMode']=='shuffle':
+        return current
+    if params['structureMode']!='custom':
+        raise ValueError('请选择结构块处理方式')
+    groups = params.get('structureGroups')
+    values = groups.replace('，', ',').split(',') if isinstance(groups, str) else []
+    if len(values) not in (1, len(STRUCTURES)) or any(
+        not v.strip().isdecimal() or len(v.strip()) > 4 for v in values
+    ):
+        raise ValueError('请填写统一组数，或按 C 到 N 顺序用逗号分隔 12 个非负整数组数')
+    if len(values) == 1:
+        values *= len(STRUCTURES)
+    return Counter({k:int(v)*3 for k,v in zip(STRUCTURES, values)})
+
+
+def structure_budget(targets, current, a, b):
+    # Spend whole groups of A first, then B. Return surplus to A.
+    difference = sum(targets.values())-current
+    if difference%3 or difference>a+b:
+        raise ValueError('结构块组数与可用 A/B 张数冲突，请调整组数')
+    return a-min(difference,a), b-max(0,difference-a)
+
+
+def assign_structures(board, source, params, seed):
+    targets = structure_targets(source,params)
+    rng = random.Random(seed)
+    locked = set(params.get('lockedIndices',[]))
+    anchors = {_xy(h) for h in board['towers']}
+    available = {k:[] for k in (A,B,*STRUCTURES)}
+    for t in board['tiles']:
+        k = t['tile_id']
+        if k not in available:
+            continue
+        if t.get('protected') or t.get('index') in locked or _xy(t) in anchors:
+            if k in targets:
+                targets[k] -= 1
+            elif k in STRUCTURES:
+                raise ValueError('塔内或带特殊属性的结构块需保留')
+        else:
+            available[k].append(t)
+    if any(n<0 for n in targets.values()):
+        raise ValueError('指定组数少于必须保留的结构块')
+    pool = [t for k in STRUCTURES for t in available[k]]
+    difference = sum(targets.values())-len(pool)
+    for k in (A,B):
+        choices = available[k]
+        amount = min(max(difference,0),len(choices)//3*3)
+        if amount:
+            rng.shuffle(choices)
+        pool.extend(choices[:amount])
+        del choices[:amount]
+        difference -= amount
+    if difference>0:
+        raise ValueError('可调整的非塔 A/B 牌不足，请减少结构块组数或解除锁定')
+    # Only exchange faces at the old and new structure positions.
+    # All other A/B assignments keep their original location.
+    types = list(targets.elements())
+    rng.shuffle(types)
+    positions = pool + available[A] + available[B]
+    selected = rng.sample(range(len(positions)),len(types))
+    changes = {i:kind for i,kind in zip(selected,types)}
+    displaced = [positions[i]['tile_id'] for i in selected if i>=len(pool)]
+    displaced.extend([A]*(-difference))
+    for i in range(len(pool)):
+        if i not in changes:
+            changes[i] = displaced.pop()
+    for i,kind in changes.items():
+        tile = positions[i]
+        if tile['tile_id']!=kind:
+            tile['previousType'] = tile['tile_id']
+            tile['tile_id'] = kind
+    board.pop('_metrics',None)
+
+
 def preflight(mode,source,params,estimate=None):
+    if not isinstance(params,dict) or 'structureMode' not in params:
+        return _preflight(mode,source,params,estimate)
+    if mode not in ('A','B') or not source:
+        return ['结构块配置需要原模板']
+    plan = estimate if estimate is not None else {}
+    errors = _preflight(mode,source,params,plan)
+    if errors or 'skip' in plan:
+        return errors
+    try:
+        targets = structure_targets(source,params)
+        current = sum(t['tile_id'] in STRUCTURES for t in source['tiles'])
+        if 'a' in plan:
+            plan['a'],plan['b'] = structure_budget(targets,current,plan['a'],plan['b'])
+            plan['structureCount'] = sum(targets.values())
+        return []
+    except ValueError as exc:
+        return [str(exc)]
+
+
+def _preflight(mode,source,params,estimate=None):
     """Report certain contradictions without running randomized geometry search."""
     try:
         if not isinstance(params,dict) or not isinstance(params.get('rules',{}),dict):
@@ -3323,6 +3431,13 @@ def preflight(mode,source,params,estimate=None):
 
 
 def generate(mode, source, params, seed, checkpoint=None):
+    board = _generate(mode,source,params,seed,checkpoint)
+    if 'structureMode' in params:
+        assign_structures(board,source,params,seed)
+    return board
+
+
+def _generate(mode, source, params, seed, checkpoint=None):
     if mode=='C':
         source=None
     rng = random.Random(seed)

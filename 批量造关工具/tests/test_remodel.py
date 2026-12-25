@@ -37,6 +37,22 @@ class RemodelTests(unittest.TestCase):
         self.assertEqual((m['a'] % 3, m['b'] % 3), (0, 0))
         return board, m
 
+    def test_structure_exchange_keeps_geometry_and_total(self):
+        for mode,method in [('B',dict(kind='global',towers='remove')),
+                            ('A',dict(kind='append',addA=6,addB=0))]:
+            params = dict(remodel=method)
+            original = engine.generate(mode,self.source,params,37)
+            params.update(structureMode='custom',structureGroups='1,0,0,0,0,0,0,0,0,0,0,2')
+            estimate = {}
+            self.assertEqual(engine.preflight(mode,self.source,params,estimate),[])
+            board = engine.generate(mode,self.source,params,37)
+            self.assertEqual(engine.fingerprint(original),engine.fingerprint(board))
+            raw,_ = verified_bytes(mode,board,'changed',self.source,self.raw,params=params)
+            measured = engine.metrics(board_codec.decode(raw))
+            self.assertEqual(measured['structures'],{'C':3,'N':6})
+            self.assertEqual(measured['count'],len(original['tiles']))
+            self.assertEqual(measured['a'],estimate['a'])
+
     def test_fill(self):
         for fill, value in [('all', 0), ('none', 0), ('count', 6), ('percent', 50), ('total', 93)]:
             with self.subTest(fill=fill):

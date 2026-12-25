@@ -17,6 +17,7 @@ import time
 import uuid
 
 import board_codec
+from engine import STRUCTURES
 import experiment
 import level_table
 from batch_store import MAX_WORKERS
@@ -58,7 +59,10 @@ def snapshot(store, ident):
 def summary(board):
     ids = [t['tile_id'] for t in board['tiles']]
     a, b = ids.count(-10), ids.count(-11)
-    return dict(a=a, b=b, towers=len(board['towers']), other=len(ids)-a-b)
+    result = dict(a=a, b=b, towers=len(board['towers']), other=len(ids)-a-b)
+    if result['other']:
+        result['structures'] = {letter:ids.count(k) for k,letter in STRUCTURES.items() if k in ids}
+    return result
 
 
 def official(store, ident):

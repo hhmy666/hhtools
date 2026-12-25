@@ -43,7 +43,7 @@ async function run(){
       const url = new URL(route.request().url());
       if(url.pathname==='/api/strategies')return route.fulfill({json:{strategies:{1:{progress:[100],bag:[100]}},pools:[{start:0,list1:[],list2:[]}],enabled:false}});
       if(url.pathname==='/api/assess')return route.fulfill({json:{}});
-      if(url.pathname==='/api/state') return route.fulfill({json:{apiVersion:43,cursor:'1',
+      if(url.pathname==='/api/state') return route.fulfill({json:{apiVersion:44,cursor:'1',
         ...(url.searchParams.get('since')==='1'?{unchanged:true}:{sources:[source],jobs:[job,cropJob],settings:{maxWorkers:2}})}});
       if(url.pathname==='/api/board'){
         const id=url.searchParams.get('id');
@@ -145,6 +145,15 @@ async function run(){
       await clickButton('检查阵型');
       return (await payload).postDataJSON().board;
     }
+    const letters=modal.locator('.be-structures button');
+    assert.equal(await letters.count(),12);
+    assert.ok(await letters.evaluateAll(nodes=>new Set(nodes.map(n=>n.offsetTop)).size===1 &&
+      nodes.every(n=>n.scrollWidth<=n.clientWidth+1)));
+    await letters.first().click();
+    await at(3,5);
+    assert.equal((await current()).tiles.at(-1).tile_id,-12);
+    assert.equal(await letters.first().textContent(),'C 1 (2)');
+    await clickButton('撤销');
     await canvas.press('e');await at(3,5);
     assert.match(await modal.locator('.be-summary').innerText(),/原模板 8 张 → 候选 6 张 → 草稿 7 张/);
     const countsBox=await modal.locator('.be-summary').boundingBox();
