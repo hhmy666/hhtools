@@ -38,19 +38,38 @@ async function run(){
     }
     assert.ok(Math.abs((await field('fill').boundingBox()).width-(await field('kind').boundingBox()).width)<2);
     assert.ok(await page.locator('#workers-hint').innerText().then(s=>/并行 [1-9]/.test(s)));
-    for(const [width,height] of [[1910,970],[1280,800],[1366,900]]){
+    for(const [width,height] of [[1910,970],[1280,800],[1440,820],[1366,900]]){
       await page.setViewportSize({width,height});
       const [left,right]=await Promise.all([field('kind').boundingBox(),field('fill').boundingBox()]);
       assert.deepEqual([left.y,left.width,left.height],[right.y,right.width,right.height]);
+      assert.equal(await page.locator('#params-panel [data-advanced]').count(),0);
+      const structure=await page.locator('[data-option=structureMode]').boundingBox();
+      const seed=await page.locator('[data-option=seed]').boundingBox();
+      assert.deepEqual([structure.x,structure.width,structure.height],[left.x,left.width,left.height]);
+      assert.deepEqual([seed.x,seed.width,seed.height,seed.y],[right.x,right.width,right.height,structure.y]);
       const layout=await page.evaluate(()=>{
         const rect=s=>document.querySelector(s).getBoundingClientRect();
         const header=rect('.plan-filter'),tabs=rect('.scope-tabs'),list=document.querySelector('.config-source-list');
-        return [Math.abs(header.y+header.height/2-tabs.y-tabs.height/2),list.scrollWidth-list.clientWidth,
+        const panel=document.querySelector('#params-panel');
+        return [panel.scrollHeight-panel.clientHeight,Math.abs(header.y+header.height/2-tabs.y-tabs.height/2),list.scrollWidth-list.clientWidth,
           document.documentElement.scrollHeight-innerHeight,rect('.submit-strip').bottom-innerHeight];
       });
       assert.ok(layout.every(delta=>delta<=1),JSON.stringify({width,height,layout}));
     }
     await shot('defaults');
+    const seed=page.locator('[data-option=seed]');
+    await seed.fill('42');
+    const structure=page.locator('[data-option=structureMode]');
+    await structure.selectOption('custom');
+    await page.locator('[data-option=structureGroups]').fill('1,0,0,0,0,0,0,0,0,0,0,0');
+    const check=page.waitForRequest(r=>r.url().endsWith('/api/preflight')&&r.postDataJSON().params.structureGroups?.startsWith('1,'));
+    await click('preflight');
+    const payload=(await check).postDataJSON();
+    assert.equal(payload.seed,'42');
+    assert.equal(payload.params.structureMode,'custom');
+    await structure.selectOption('keep');
+    assert.ok(await page.locator('[data-structure-groups]').isHidden());
+    await seed.fill('');
     await page.locator('.saved-plans summary').click();
     await shot('preset');
     await page.locator('.saved-plans summary').click();
@@ -87,8 +106,7 @@ async function run(){
     await click('reuse');
     await page.waitForURL('**/#config/B');
     assert.equal(await field('totalMode').inputValue(),'keep');
-    const structure=page.locator('[data-option=structureMode]');
-    if(!await structure.isVisible())await page.locator('.remodel-advanced summary').click();
+    assert.ok(await structure.isVisible());
     await structure.selectOption('custom');
     await page.locator('[data-option=structureGroups]').fill('1,0,0,0,0,0,0,0,0,0,0,0');
     await structure.selectOption('keep');

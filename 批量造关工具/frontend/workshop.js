@@ -91,7 +91,7 @@ function createItem(item){
   const rows=codes.map((code,i)=>({code:effectiveCode(item.saved[i]||code,item.counts),locked:!!item.saved[i],goal:'',ready:!!item.saved[i]}));
   return {...item,rows,selected:count(item)<10,source:count(item)?'saved':'recommended'};
 }
-function workshop({api,esc,openHost,loadBoard,readImportFiles}){
+function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
   const roots=new Map(), memory=new Map();
   const opts=(list,value)=>list.map(([id,text])=>`<option value="${esc(id)}" ${String(id)===String(value)?'selected':''}>${esc(text)}</option>`).join('');
   const button=(act,text,cls='secondary',attr='')=>`<button class="${cls}" data-lab="${act}" ${attr}>${text}</button>`;
@@ -103,14 +103,19 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
   }
   function mount(entry){
     const dest=document.querySelector('#lab-page');
-    if(roots.has(entry)){dest.append(roots.get(entry));return;}
+    if(roots.has(entry)){
+      const {page,root}=roots.get(entry);
+      root.querySelector('.source-path').outerHTML=importUI.path();
+      dest.append(page);return;
+    }
     const page=document.createElement('div');
-    roots.set(entry,page);dest.append(page);
+    dest.append(page);
     page.innerHTML=`<nav class="step-rail" aria-label="${title(entry)}流程">
       ${['import','setup','result'].map(key=>`<button data-lab-step="${key}"><span></span></button>`).join('')}
       </nav><header class="page-heading"><h1></h1></header><div class="lab-body"></div>`;
     const body=page.querySelector('.lab-body'),steps=[...page.querySelectorAll('[data-lab-step]')];
     const root=document.createElement('div');
+    roots.set(entry,{page,root});
     let form,kind=entry,ready=false,loading=false,stepIndex=0;
     function stage(index){
       stepIndex=index;
@@ -138,31 +143,59 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
     }
     steps.forEach((step,i)=>step.onclick=()=>visit(i));
     function start(){
-      root.innerHTML=`<section class="panel lab-import"><div class="method-row">${['输入模板 ID','输入关卡 ID','上传模板文件'].map((t,i)=>`<button data-import-type="${i}">${t}</button>`).join('')}</div>
-        <textarea rows="7"></textarea><label class="lab-drop" hidden>选择或拖入模板文件<input type="file" multiple accept=".bytes"></label>
-        <div class="split-line"><span role="status" class="meta">支持批量导入</span>${button('load','解析模板','primary')}</div></section>`;
-      const text=root.querySelector('textarea'),drop=root.querySelector('.lab-drop'),file=drop.querySelector('input'),status=root.querySelector('[role=status]');
-      const tabs=root.querySelectorAll('[data-import-type]');
+      root.className='import-shell';
+      root.innerHTML=`<section class="panel lab-import"><div class="segments">${['输入模板 ID','输入关卡 ID','上传模板文件'].map((t,i)=>`<button data-import-type="${i}">${t}</button>`).join('')}</div>
+        <label class="field"><span></span><textarea rows="6" spellcheck="false"></textarea></label>
+        <div class="split-line hint"><span></span><span></span></div>
+        ${importUI.upload('hidden')}<p class="hint break" hidden></p>
+        ${importUI.parse('data-lab="load"',true)}
+        ${importUI.path()}<p class="error-note" role="status" hidden></p></section>`;
+      const text=root.querySelector('textarea'),drop=root.querySelector('.upload'),file=drop.querySelector('input'),status=root.querySelector('[role=status]');
+      const tabs=root.querySelectorAll('[data-import-type]'),parse=root.querySelector('[data-lab=load]');
+      const hint=root.querySelector('.split-line'),names=root.querySelector('p.hint');
       let choice=0;
       const drafts=['',''];
+      const ids=()=>text.value.split(/[,，、\s]+/).filter(Boolean);
+      function refresh(){
+        const count=choice===2?file.files.length:ids().length;
+        parse.disabled=loading||!count;
+        hint.firstElementChild.textContent='已输入 '+count+' 项';
+        names.hidden=choice!==2||!count;
+        names.textContent=[...file.files].map(f=>f.name).join('、');
+        status.hidden=true;
+      }
       tabs.forEach((tab,i)=>tab.onclick=()=>{
         if(choice<2)drafts[choice]=text.value;
-        choice=i;tabs.forEach(t=>t.setAttribute('aria-pressed',String(t===tab)));
-        text.hidden=i===2;drop.hidden=i!==2;
+        choice=i;tabs.forEach(t=>{
+          t.setAttribute('aria-pressed',String(t===tab));
+          t.classList.toggle('selected',t===tab);
+        });
+        text.parentElement.hidden=hint.hidden=i===2;drop.hidden=i!==2;
+        text.parentElement.firstElementChild.textContent=i===1?'关卡 ID':'模板 ID';
         text.value=drafts[i]||'';
         text.placeholder=i===1?'输入关卡 ID，可用空格、逗号或换行分隔':'输入模板 ID，可用空格、逗号或换行分隔';
         text.setAttribute('aria-label',tab.textContent);
+        hint.lastElementChild.textContent=i===1?'按关卡 ID 查找模板':'精确查找 模板ID_m.bytes';
+        refresh();
       });
       tabs[0].onclick();
-      drop.ondragover=e=>e.preventDefault();
-      drop.ondrop=e=>{e.preventDefault();file.files=e.dataTransfer.files;};
-      root.querySelector('[data-lab=load]').onclick=async e=>{
-        const el=e.currentTarget;el.disabled=true;loading=true;stage(0);
+      text.oninput=file.onchange=refresh;
+      drop.ondragover=e=>{e.preventDefault();drop.classList.add('dragging');};
+      drop.ondragleave=()=>drop.classList.remove('dragging');
+      drop.ondrop=e=>{
+        e.preventDefault();drop.classList.remove('dragging');
+        if(!loading&&e.dataTransfer.files.length){file.files=e.dataTransfer.files;refresh();}
+      };
+      function setLoading(value){
+        loading=value;
+        for(const el of [...tabs,text,file,parse])el.disabled=value;
+        parse.innerHTML=value?'正在解析模板…':importUI.caption;
+        stage(0);
+      }
+      parse.onclick=async()=>{
+        status.hidden=true;setLoading(true);
         try{
-          const ids=text.value.split(/[,，、\s]+/).filter(Boolean);
-          if(choice===2?!file.files.length:!ids.length)throw Error('请先填写 ID 或选择文件。');
-          status.textContent='正在读取模板…';
-          const input=choice===2?{files:await readImportFiles([...file.files],[])}:choice?{levels:ids}:{ids};
+          const input=choice===2?{files:await readImportFiles([...file.files],[])}:choice?{levels:ids()}:{ids:ids()};
           const info=await api('lab-inputs',input);
           if(!info.items.length)throw Error(info.errors.map(v=>v.name+' · '+v.error).join('，')||'没有可用模板');
           const next=document.createElement('div');
@@ -176,10 +209,9 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
             }
           });
           form=next;kind=entry;ready=false;
-          status.className='meta';status.textContent='支持批量导入';
-          loading=false;visit(1);
-        }catch(error){status.textContent=error.message;status.className='problem';}
-        finally{el.disabled=false;if(loading){loading=false;stage(0);}}
+        }catch(error){status.textContent=error.message;status.hidden=false;return;}
+        finally{setLoading(false);}
+        visit(1);
       };
     }
     start();body.append(root);stage(0);

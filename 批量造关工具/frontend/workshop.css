@@ -111,16 +111,17 @@
  .preserve-work .plan-filter{min-height:var(--plan-heading);padding-block:6px}
  .preserve-work #params-panel{min-height:0;max-height:max(540px,100dvh - 332px);padding:0 16px 12px;gap:8px}
  .preserve-work .scope-tabs{height:40px;margin-block:calc((var(--plan-heading) - 40px)/2)}
- .preserve-work .remodel-fields{gap:9px 14px;align-items:end}
- .preserve-work .remodel-fields :is(input,select){height:37px}
+ .preserve-work .remodel-fields{gap:7px 14px;align-items:end}
+ .preserve-work .field{gap:4px}
+ .preserve-work #params-panel :is(input,select){height:37px}
  .preserve-work .remodel-advanced{margin-top:4px;padding-top:9px}
 }
-@media(min-width:751px) and (max-height:940px){
+@media(min-width:751px) and (max-height:960px){
  .view-config:has(.preserve-work) .remodel-tools .import-summary{padding-block:7px}
  .view-config:has(.preserve-work) .step-rail{margin-bottom:4px}
  .preserve-work .remodel-fields{row-gap:6px}
  .preserve-work .field{gap:3px}
- .preserve-work .remodel-fields :is(input,select){height:34px;padding-block:5px}
+ .preserve-work #params-panel :is(input,select){height:34px;padding-block:5px}
  .preserve-work #params-panel{gap:6px;padding-bottom:8px}
  .preserve-work+.submit-strip{margin-top:8px;padding-block:8px}
 }
@@ -139,6 +140,8 @@
  .view-config:has(.preserve-work,.scratch-work)>.page-heading{margin-bottom:5px}
  .preserve-work #params-panel{gap:5px}
  .preserve-work .remodel-fields{row-gap:5px}
+ .preserve-work .field{gap:2px}
+ .preserve-work #params-panel :is(input,select){height:32px}
 }
 @media(min-width:1100px) and (max-height:950px){
  body:has(.view-config) .workspace:has(.scratch-work,.preserve-work){padding-bottom:4px}

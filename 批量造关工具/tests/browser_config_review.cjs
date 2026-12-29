@@ -260,6 +260,8 @@ async function run(){
       const guide=page.locator('#help-dialog'),body=guide.locator('.guide-body');
       const active=()=>guide.locator('[aria-current=location]').getAttribute('data-section');
       assert.equal(await active(),'settings');
+      assert.equal(await guide.locator('.guide-head p, [data-chapter] h3 + p').count(),0);
+      assert.equal(await body.locator('h3 + dl').count(),await guide.locator('nav [data-section]').count());
       await guide.locator('[data-section=start]').click();
       await body.hover();
       await page.mouse.wheel(0,1000);

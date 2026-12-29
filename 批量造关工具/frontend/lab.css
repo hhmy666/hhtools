@@ -1,18 +1,16 @@
 #lab-page .page-heading{justify-content:center;text-align:center;margin:0 auto 20px}
 #lab-page .lab-start .page-heading{margin:40px auto 26px}
-#lab-page .lab-import .method-row{margin:0}
+#lab-page .import-shell{margin-top:0}
 #lab-page :is(.sim-output,.copy-table){scroll-margin-top:calc(var(--top) + 60px)}
-.lab-import{max-width:840px;margin-inline:auto;display:grid;gap:18px}
-.lab-import textarea,.lab-paste textarea{resize:vertical;min-width:0;width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;font:inherit}
-.lab-import .method-row,.lab-tabs{display:flex;align-items:center;gap:4px;padding:4px;background:#f6f2f5;border-radius:10px;flex-wrap:wrap}
-.lab-import .method-row button,.lab-tabs button{flex:1;background:transparent;border:none;border-radius:7px;min-height:36px;color:var(--muted);padding:6px 12px;white-space:nowrap}
-.lab-import button[aria-pressed=true],.lab-tabs button[aria-pressed=true]{color:#522045;background:white;box-shadow:0 1px 5px #491f401a;font-weight:600}
-.lab-drop:not([hidden]){display:grid;gap:12px;border:1px dashed #cdbac9;padding:30px;text-align:center;border-radius:8px}
-.lab .split-line,.lab-import .split-line,.lab-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:8px}
+.lab-paste textarea{resize:vertical;min-width:0;width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;font:inherit}
+.lab-tabs{display:flex;align-items:center;gap:4px;padding:4px;background:#f6f2f5;border-radius:10px;flex-wrap:wrap}
+.lab-tabs button{flex:1;background:transparent;border:none;border-radius:7px;min-height:36px;color:var(--muted);padding:6px 12px;white-space:nowrap}
+.lab-tabs button[aria-pressed=true]{color:#522045;background:white;box-shadow:0 1px 5px #491f401a;font-weight:600}
+.lab .split-line,.lab-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:8px}
 .lab{min-width:0;max-width:100%;background:#fff;font-size:14px}
 .lab .dialog-heading,.lab .lab-tabs,.lab .split-line{margin-bottom:12px}
 .lab .split-line{margin-top:16px}
-.lab .actions,.lab-import .actions{flex-wrap:wrap}
+.lab .actions{flex-wrap:wrap}
 .lab .lab-grid{display:grid;gap:12px;align-items:end;grid-template-columns:repeat(4,minmax(0,1fr));margin:12px 0}
 .lab :is(label,input,select),.lab fieldset{min-width:0;max-width:100%}
 .lab fieldset{width:100%}

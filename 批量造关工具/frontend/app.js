@@ -519,15 +519,21 @@ function requestEstimates(){
   },280);
 }
 
+const importUI={
+  upload:(zone,input='')=>`<label class="upload" ${zone}>${icon('upload')}<strong>选择或拖入模板文件</strong><small>支持同时导入多个 _m.bytes</small><input type="file" ${input} class="sr" multiple accept=".bytes"></label>`,
+  caption:`解析模板 ${icon('arrow')}`,
+  parse:(attrs,disabled)=>`<button class="secondary full" ${attrs} ${disabled?'disabled':''}>${importUI.caption}</button>`,
+  path:()=>`<div class="source-path"><span data-icon="file">${icon('file')}</span><div><strong>导入时只读源模板</strong><small class="break">${esc(data.settings.repo||'使用模板 ID 前请先指定仓库目录')}</small></div><button class="inline-action" data-nav="settings">配置路径</button></div>`
+};
 function importPage(){
   const files=importTab==='files';
   return rail('import')+`<div class="import-shell">${heading(mode==='D'?modes.D.name:'导入关卡模板',mode==='D'?modes.D.intro+' 可批量输入模板 ID 或上传文件。':'')}
     ${mode==='D'?'':methods()}
     <section class="panel" id="source-panel"><div class="segments"><button data-import-tab="ids" aria-pressed="${!files}" class="${!files?'selected':''}">输入模板 ID</button><button data-import-tab="files" aria-pressed="${files}" class="${files?'selected':''}">上传模板文件</button></div>
-    ${files?`<label class="upload" id="drop-zone">${icon('upload')}<strong>选择或拖入模板文件</strong><small>支持同时导入多个 _m.bytes</small><input type="file" id="source-files" class="sr" multiple accept=".bytes"></label>${uploadFiles.length?`<p class="hint break">${uploadFiles.map(f=>esc(f.name)).join('、')}</p>`:''}`:
+    ${files?`${importUI.upload('id="drop-zone"','id="source-files"')}${uploadFiles.length?`<p class="hint break">${uploadFiles.map(f=>esc(f.name)).join('、')}</p>`:''}`:
     `<label class="field">模板 ID<textarea id="source-ids" rows="6" placeholder="每行一个模板 ID，例如：&#10;hr0029&#10;model17&#10;model35" spellcheck="false">${esc(idInput)}</textarea></label><div class="split-line hint"><span id="ids-count">已输入 ${idInput.trim()?idInput.trim().split(/[\s,，;；]+/).length:0} 项</span><span>精确查找 模板ID_m.bytes</span></div>`}
-    <button class="secondary full" data-action="import" id="import-button" ${(files?!uploadFiles.length:!idInput.trim())?'disabled':''}>解析模板 ${icon('arrow')}</button>
-    <div class="source-path"><span data-icon="file">${icon('file')}</span><div><strong>导入时只读源模板</strong><small class="break">${esc(data.settings.repo||'使用模板 ID 前请先指定仓库目录')}</small></div><button class="inline-action" data-nav="settings">配置路径</button></div>
+    ${importUI.parse('data-action="import" id="import-button"',files?!uploadFiles.length:!idInput.trim())}
+    ${importUI.path()}
     ${importIssue?`<p class="error-note">${esc(importIssue)}</p>`:''}</section>
     </div>`;
 }
@@ -671,6 +677,7 @@ function config(){
   const num=(k,name,placeholder='自动',bounds='step="1"')=>`<label class="field">${name}<input type="number" ${bounds} data-option="${k}" value="${esc(p[k])}" placeholder="${esc(placeholder)}"></label>`;
   const r=p.remodel,global=r?.kind==='global',preserving=r&&!global;
   const form=r&&controls(r,esc,opts),fixedTowers=global&&['locked','remove'].includes(r.towers);
+  const showAdvanced=global||Boolean(form?.advanced);
   const displayRow=s=>{
     const custom=d.plans[s.id],id=esc(s.id),m=s.metrics;
     if(preserving)return `<tr data-source-row="${id}" class="${shownSource===s.id?'chosen-row':''}">
@@ -710,9 +717,9 @@ function config(){
   <label class="field">并行工作进程<select id="batch-workers" aria-describedby="workers-hint">${opts([['auto','自动'],...Array.from({length:data.settings.maxWorkers||1},(_,i)=>[i+1,(i+1)+' 个'])],d.workers)}</select></label></div>
   <small id="workers-hint"></small>
   ${r?form.basic+(global&&r.totalMode==='ab'?'<div class="rules">'+['a','b'].map(k=>ruleRow(k,params[k])).join('')+'</div>':'')+
-    `<details class="remodel-advanced" data-advanced ${d.expanded?'open':''}><summary>高级配置</summary>${form.advanced}
-    ${sel('structureMode','结构块',[['keep','保留原位'],['shuffle','随阵型重排'],['custom','指定组数并重排']])}
-    <div data-structure-groups ${p.structureMode==='custom'?'':'hidden'}><label class="field">C 到 N 各自组数（每组 3 张）<input data-option="structureGroups" value="${esc(p.structureGroups)}" placeholder="1,1,1,0,0,0,0,0,0,0,0,0"></label><small>填 1 个数统一设置全部 12 种，或依次填 12 个组数。保持预计总量，先扣 A 再扣 B，减少的结构块补回 A。</small></div>`:''}
+    `<div class="remodel-fields">${sel('structureMode','结构块',[['keep','保留原位'],['shuffle','随阵型重排'],['custom','指定组数并重排']])}${seedField}</div>
+    <div data-structure-groups ${p.structureMode==='custom'?'':'hidden'}><label class="field">C 到 N 各自组数（每组 3 张）<input data-option="structureGroups" value="${esc(p.structureGroups)}" placeholder="1,1,1,0,0,0,0,0,0,0,0,0"></label><small>填 1 个数统一设置全部 12 种，或依次填 12 个组数。保持预计总量，先扣 A 再扣 B，减少的结构块补回 A。</small></div>`+
+    (showAdvanced?`<details class="remodel-advanced" data-advanced ${d.expanded?'open':''}><summary>高级配置</summary>${form.advanced}`:''):''}
   ${preserving?'':`<h4>数量与塔</h4>${mode!=='C'&&!global?sel('quantityMode','数量模式',[['combined','塔与普通牌同时调'],['ordinaryOnly','只增删普通 A/B'],['preserveTotal','总量守恒改塔']]):''}
   <div class="rules">${(global?['layers',...(fixedTowers?[]:[...(r.towers==='count'?[]:['towerCount']),'towerTiles','towerRatio'])]:['a','b','layers','towerCount','towerTiles','towerRatio']).map(k=>ruleRow(k,params[k])).join('')}</div>
   ${mode==='C'?`${seedField}</div><div class="scratch-column">`:''}
@@ -727,7 +734,7 @@ function config(){
     <button class="secondary" data-action="add-target">${icon('plus')} 添加层目标</button>`:''}
   ${mode==='A'?`<h4>局部搬牌验收</h4><div class="fields three-fields">${num('aMinOutline','最低轮廓变化（%）','默认 15','min="0" max="100" step="any"')}${num('aMinHighlight','最少高亮变化（张）','默认 4','min="0" step="1"')}${num('aMinReveal','后续揭露变化（%）','默认 5','min="0" max="100" step="any"')}</div>`:''}
   `}
-  ${mode==='C'?'</div>':seedField}${r?'</details>':''}</section></div>
+  ${mode==='C'?'</div>':r?'':seedField}${showAdvanced?'</details>':''}</section></div>
   <div class="submit-strip panel"><div><strong>${mode==='C'?'从零构造':sources.length+' 个模板'} · <span id="target-count">${expected()} 个</span>候选</strong>${r?'<small id="plan-counts">正在检查清单…</small>':mode==='C'?'<small data-preflight-status="" role="status">已配置</small>':'<small>提交前检查各模板的参数冲突</small>'}</div><div class="actions"><button class="secondary" data-action="preflight">检查参数</button><button class="primary" data-action="generate" id="generate" ${canGenerate()?'':'disabled'}>确认清单并生成 ${icon('arrow')}</button></div></div>`;
 }
 function expected() {const d=draft();if(mode==='D')return cropSourceIds().length;return mode==='C'?Number(d.count)||0:[...d.sourceIds].reduce((n,id)=>n+Number(d.plans[id]?.count??d.count),0);}
@@ -955,7 +962,7 @@ document.addEventListener('keydown',event=>{
 });
 document.addEventListener('scroll',positionWarnings,true);window.addEventListener('resize',positionWarnings);
 import {assessor} from './assessment.js';
-const lab=workshop({api,esc,openHost,loadBoard,readImportFiles});
+const lab=workshop({api,esc,openHost,loadBoard,readImportFiles,importUI});
 const assess=assessor({api,esc,openHost,loadBoard});
 function candidate(c){
   const m=c.metrics||{},seq=jobById(c.jobId)?.candidates.findIndex(x=>x.id===c.id)+1;
@@ -1362,7 +1369,7 @@ function paintImportButton(){
   const busy=importingDrafts.has(draft());
   for(const el of $$('[data-method],[data-action=reuse]'))el.disabled=busy;
   button.disabled=busy||(importTab==='files'?!uploadFiles.length:!idInput.trim());
-  button.innerHTML=busy?'正在解析模板…':'解析模板 '+icon('arrow');
+  button.innerHTML=busy?'正在解析模板…':importUI.caption;
 }
 async function importSources(){
   const entry=selectedEntry();

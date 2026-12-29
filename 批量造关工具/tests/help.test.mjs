@@ -6,14 +6,14 @@ import {profiles} from '../frontend/layers.js';
 import {expand} from '../frontend/calibrate.js';
 
 const chapters=groups.flatMap(([,items])=>items);
-const rows=key=>chapters.find(([id])=>id===key)[3];
+const rows=key=>chapters.find(([id])=>id===key)[2];
 const normalize=s=>s.replace(/[\s/]/g,'').replace(/（[^）]*）|%/g,'');
 const manual=normalize(chapters.flat(Infinity).join('\n'));
 
 test('说明目录可唯一定位，每个名词都有解释',()=>{
   assert.equal(new Set(chapters.map(c=>c[0])).size,chapters.length);
-  for(const [key,title,summary,entries] of chapters){
-    assert.ok(key&&title&&summary&&entries.length);
+  for(const [key,title,entries] of chapters){
+    assert.ok(key&&title&&Array.isArray(entries)&&entries.length);
     for(const [term,copy] of entries)assert.ok(term&&copy.length>10,term);
   }
   assert.doesNotMatch(manual,/\bD(?:10|[1-9])\b|点击D编号/);
