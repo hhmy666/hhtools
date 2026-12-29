@@ -1,4 +1,6 @@
+from contextlib import ExitStack
 import json
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +14,16 @@ import launcher
 
 
 class WorkbenchTests(unittest.TestCase):
+    def test_reload_can_queue_parallel_asset_connections(self):
+        # Hold the accept loop while two pages open their scripts and styles.
+        with server.LocalServer(('127.0.0.1', 0), server.Handler) as httpd, ExitStack() as stack:
+            for _ in range(12):
+                stack.enter_context(socket.create_connection(httpd.server_address, timeout=1))
+            httpd.socket.settimeout(1)
+            for _ in range(12):
+                connection, _ = httpd.get_request()
+                connection.close()
+
     def test_mac_launch_requires_confirmed_absence(self):
         url = 'http://127.0.0.1:56689/'
         with patch.object(sys, 'platform', 'darwin'), patch.object(launcher.subprocess, 'run') as invoke, \

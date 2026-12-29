@@ -215,7 +215,14 @@ body:has(.view-config) .workspace { padding-bottom:22px }
 .plan-editor {display:grid;align-content:start;gap:11px;max-height:calc(100dvh - 230px);min-height:310px;overflow-y:auto;scrollbar-color:#b9adb4 #f6f3f5;scrollbar-width:thin}.plan-editor .panel-title {margin:0}.plan-editor h4 {padding-top:10px;border-top:1px solid var(--line)}.plan-editor .rules {margin:0}.plan-editor .rule {grid-template-columns:minmax(65px,.8fr) minmax(78px,1fr) minmax(90px,1.15fr);gap:5px}.plan-editor .rule input,.plan-editor .rule select {padding:7px 5px}
 .layer-target {padding:10px;border:1px solid var(--line);border-radius:8px}
 .submit-strip {position:sticky;bottom:8px;z-index:2;justify-content:space-between;margin-top:12px;padding:12px 16px;box-shadow:0 3px 14px #2b202512}.submit-strip div {min-width:0}.submit-strip small {margin-top:3px}
-.new-board-info {display:grid;justify-items:center;text-align:center;align-content:center;gap:7px;min-height:200px;background:#faf8f8;color:var(--muted)}.new-board-info>span {color:var(--violet)}
+.scratch-work {display:block}
+.scratch-work+.submit-strip [data-preflight-status]:not(.error-text) {display:none}
+.scratch-column {min-width:0;display:grid;align-content:start;gap:11px}
+.scratch-column h4:first-child {border:0;padding:0}
+@media(min-width:1100px){
+  .scratch-work .plan-editor {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .scratch-column+.scratch-column {border-left:1px solid var(--line);padding-left:24px}
+}
 .big-progress {width:100%;height:9px;margin:12px 0 6px;display:block}.progress-hero{padding:24px;background:linear-gradient(110deg,white 55%,#f4edf1)}.progress-hero .page-heading {margin-bottom:23px}
 .progress-kpis,.phase-rail {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 0}.progress-kpis>div {display:grid;align-content:center;justify-items:start;gap:4px;padding:12px;border:1px solid var(--line);border-radius:9px;background:#ffffffb8;min-width:0;overflow-wrap:anywhere}.phase-rail {grid-template-columns:repeat(4,1fr);border-top:1px solid var(--line);padding-top:16px;margin-bottom:0}.phase-rail div {display:grid;gap:7px;justify-items:center;text-align:center;color:var(--muted);font-size:12px}.phase-rail span {display:grid;place-items:center;width:25px;height:25px;border-radius:50%;background:#ebe7e9}.phase-rail .done span,.phase-rail .active span {color:white;background:#603950}
 .progress-grid,.settings-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:14px 0}
@@ -332,6 +339,13 @@ button.warning-tag {border:0;cursor:help;line-height:inherit;font-weight:inherit
 .preset-chip:hover,.preset-chip:has(input:checked) {background:#f2e9ee;color:var(--violet);border-color:#d6c1ce}
 .preset-batch {align-items:center;margin-top:5px}
 .preset-panel>.hint {margin-top:5px}
+.preset-panel[data-preset-panel=C] {display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;padding:10px 16px}
+.preset-panel[data-preset-panel=C] :is(h3,.preset-batch) {margin:0}
+.preset-panel[data-preset-panel=C] :is(.preset-name-label,.hint) {display:none}
+.preset-panel[data-preset-panel=C] .preset-toolbar {flex:1 1 310px;min-width:0;align-items:center}
+.preset-panel[data-preset-panel=C] .preset-list {flex-wrap:nowrap}
+.preset-panel[data-preset-panel=C] .preset-chip {flex:none}
+.preset-panel[data-preset-panel=C] .preset-report {flex-basis:100%}
 #board-dialog:has(.preset-dialog) {overflow:hidden}
 .preset-dialog {display:flex;flex-direction:column;max-height:calc(85dvh - 42px)}
 .preset-dialog h2 {min-width:0;overflow-wrap:anywhere}

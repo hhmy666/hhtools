@@ -47,11 +47,15 @@ async function run(){
     const card=find('.candidate'),height=(await card.boundingBox()).height;
     await card.locator('[data-assess]').evaluate(el=>el.replaceChildren());
     assert.equal((await card.boundingBox()).height,height);
+    await click('.candidate-notes summary');
     await click('.card-actions [data-detail]');
     await page.locator('.quality-parts').waitFor();
     assert.equal(await page.locator('.quality-parts span').count(),5);
     await snap('details');
     await click('#board-dialog .be-close');
+    await page.waitForFunction(()=>!document.querySelector('#board-dialog').open);
+    assert.ok(await find('.candidate-notes').evaluate(el=>el.open));
+    await click('.candidate-notes summary');
     await click('[data-sim=batch]');
     async function checkHelp(){
       assert.equal(await page.locator('[data-action=help]').count(),1);
@@ -151,6 +155,26 @@ async function run(){
     await click('#run-sim');
     await page.locator('.lab [role=status]').filter({hasText:'复用 1 组'}).waitFor();
     await snap('target');
+    // A settings change rebuilds the form. Keep each scroll container and focus independent.
+    await click('.lab-advanced summary');
+    await page.setViewportSize({width:810,height:610});
+    const offsetsForForm=()=>page.evaluate(()=>{
+      const table=document.querySelector('.lab fieldset>.table-wrap');
+      return [table.scrollLeft,table.scrollTop,document.querySelector('#board-dialog').scrollTop];
+    });
+    await page.evaluate(()=>{
+      document.querySelector('.lab fieldset>.table-wrap').scrollTo(80,70);
+      document.querySelector('#board-dialog').scrollTop=108;
+    });
+    const beforeChange=await offsetsForForm();
+    assert.ok(beforeChange.every(v=>v>0),String(beforeChange));
+    await find('[data-state=adjust]').evaluate(el=>{
+      el.focus({preventScroll:true});
+      el.value='1';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    assert.deepEqual(await offsetsForForm(),beforeChange);
+    assert.ok(await page.evaluate(()=>document.activeElement.dataset.state==='adjust'&&document.querySelector('.lab-advanced').open));
+    await click('.lab-advanced summary');
     await page.setViewportSize({width:390,height:844});
     assert.ok(await find('#board-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     await snap('mobile-tune');
@@ -187,6 +211,18 @@ await click('.workshop [data-action=close-board]');
     // Imported A-only template with an unused B field in the source CSV.
     await fs.writeFile(target,(await fs.readFile(target,'utf8')).replace(/(\d+\|\d+\|\d+\|)0/g,(_,prefix)=>prefix+'4'));
     await click('[data-nav=simulation]');
+    const checkStep=async(key,name)=>{
+      const active=page.locator('#lab-page [aria-current=step]');
+      await active.waitFor();
+      assert.equal(await active.getAttribute('data-lab-step'),key);
+      assert.equal(await find('#lab-page h1').innerText(),name);
+      const centers=await page.locator('#lab-page :is(h1,.step-rail,.lab-import)').evaluateAll(els=>els.map(el=>{
+        const {x,width}=el.getBoundingClientRect();return x+width/2;
+      }));
+      assert.ok(Math.max(...centers)-Math.min(...centers)<1);
+    };
+    await checkStep('import','通关模拟');
+    assert.ok(await find('[data-lab-step=setup]').isDisabled());
     await snap('import-sim');
     await click('[data-import-type="1"]');
     await find('#lab-page textarea').fill(id+' '+id+' missing');
@@ -226,7 +262,23 @@ await click('.workshop [data-action=close-board]');
     assert.equal(await find('[data-index="2"][data-cell=code]').inputValue(),'7|2|100|0');
     await click('#run-sim');
     await page.waitForFunction(()=>document.querySelectorAll('.sim-output tbody button').length===2);
+    await checkStep('result','通关模拟');
+    await click('[data-lab-step=import]');
+    assert.equal(await find('#lab-page textarea').inputValue(),id+' '+id+' missing');
+    await click('[data-lab-step=setup]');
+    await checkStep('setup','通关模拟');
+    assert.equal(await find('#trials').inputValue(),'2');
+    await click('[data-lab-step=result]');
+    await checkStep('result','通关模拟');
+    assert.equal(await page.locator('.sim-output [data-pressure]').count(),2);
     await snap('independent');
+    // Clearing all slots removes only the form table, not the independently scrolled results.
+    const resultWrap=await find('.sim-output>.table-wrap').elementHandle();
+    const resultLeft=await resultWrap.evaluate(el=>el.scrollLeft=250);
+    await click('[data-lab=none]');
+    assert.equal(await resultWrap.evaluate(el=>el.isConnected&&el.scrollLeft),resultLeft);
+    await click('[data-slot="0"]');await click('[data-slot="2"]');
+    assert.equal(await resultWrap.evaluate(el=>el.isConnected&&el.scrollLeft),resultLeft);
     await click('[data-slot="3"]');
     await find('[data-index="3"][data-cell=code]').fill('8||100|0');
     await click('#run-sim');
@@ -248,12 +300,18 @@ await click('.workshop [data-action=close-board]');
     await click('.lab-review .primary');
     await page.getByText(/已保存 2\/10/).waitFor();
     await click('[data-nav=rule]');
+    await checkStep('import','一键配置新参数');
     await click('[data-import-type="1"]');
     await find('#lab-page textarea').fill(id);
     await click('[data-lab=load]');
     await page.getByText(/已保存 2\/10/).waitFor();
     await click('#run-sim');
     await page.locator('.lab [role=status]').filter({hasText:'参数可继续编辑'}).waitFor();
+    assert.equal(await find('[data-index="2"][data-cell=code]').inputValue(),'7|2|100|0');
+    await checkStep('result','一键配置新参数');
+    await click('[data-lab-step=setup]');
+    await checkStep('setup','一键配置新参数');
+    await click('[data-lab-step=result]');
     assert.equal(await find('[data-index="2"][data-cell=code]').inputValue(),'7|2|100|0');
     await snap('independent-rule');
     await click('[data-lab=write]');

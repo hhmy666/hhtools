@@ -21,14 +21,14 @@ export function assessor({api,esc,openHost,loadBoard}){
   }
   function paint(repo){
     clearTimeout(timer);
+    const pending=[];
+    for(const node of document.querySelectorAll('[data-assess]')){
+      const cached=cache.get(node.dataset.assess);
+      if(cached&&cached.repo===repo&&Date.now()-cached.time<60000)show(node,cached.item);
+      else pending.push(node);
+    }
+    if(!pending.length)return;
     timer=setTimeout(async()=>{
-      const nodes=Array.from(document.querySelectorAll('[data-assess]'));
-      const pending=[];
-      for(const node of nodes){
-        const cached=cache.get(node.dataset.assess);
-        if(cached&&cached.repo===repo&&Date.now()-cached.time<60000)show(node,cached.item);
-        else pending.push(node);
-      }
       while(pending.length){
         const group=pending.splice(0,20).filter(n=>n.isConnected);
         if(!group.length)continue;

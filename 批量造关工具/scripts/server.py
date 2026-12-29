@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import signal
 import shutil
+import socket
 import subprocess
 import sqlite3
 import sys
@@ -192,6 +193,8 @@ class Scheduler:
         self.thread.join()
 
 class LocalServer(ThreadingHTTPServer):
+    # Reloads open scripts and styles in parallel before the accept loop catches up.
+    request_queue_size = socket.SOMAXCONN
     daemon_threads = False
     allow_reuse_address = True
     desktop = False

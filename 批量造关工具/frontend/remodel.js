@@ -74,6 +74,7 @@ function fields(r){
   }else{
     field('kind','调整方式',kind,operations);
     if(kind==='reduce'){
+      field('fill','移出塔牌后','all',{all:'全部补回',none:'不补牌',count:'指定补回张数',percent:'按比例补回',total:'指定最终总量'});
       const refill=r.fill!=='none';
       if(refill){mix(true);position(false);}
       ratio();
@@ -81,7 +82,6 @@ function fields(r){
       const manual=(r.retention??(r.heights?'manual':'auto'))==='manual';
       field('retention','塔保留方式',manual?'manual':'auto',{auto:'按占比自动分配',manual:'逐塔指定张数'});
       if(manual)field('heights','逐塔保留张数','');
-      field('fill','移出塔牌后','all',{all:'全部补回',none:'不补牌',count:'指定补回张数',percent:'按比例补回',total:'指定最终总量'});
       if(['count','percent','total'].includes(r.fill)){
         field('value',{count:'补回张数',percent:'补回比例（%）',total:'最终总量（张）'}[r.fill],{count:6,percent:50,total:90}[r.fill]);
       }

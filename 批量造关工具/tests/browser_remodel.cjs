@@ -32,12 +32,24 @@ async function run(){
     await page.locator('#source-files').setInputFiles(['hr0029','ntxkd021','hr0029'].map(id=>path.join(fixtures,id+'_m.bytes')));
     await page.locator('#import-button').click();
     await page.locator('[data-status="已满足"]').waitFor();
-    for(const [a,b] of [['mix','side'],['low','high'],['maxLayers','minLayers'],['perLayer','retention']]){
+    for(const [a,b] of [['kind','fill'],['mix','side'],['low','high'],['maxLayers','minLayers'],['perLayer','retention']]){
       const left=await field(a).boundingBox(),right=await field(b).boundingBox();
       assert.ok(Math.abs(left.y-right.y)<2 && left.x<right.x,a+' / '+b);
     }
     assert.ok(Math.abs((await field('fill').boundingBox()).width-(await field('kind').boundingBox()).width)<2);
     assert.ok(await page.locator('#workers-hint').innerText().then(s=>/并行 [1-9]/.test(s)));
+    for(const [width,height] of [[1910,970],[1280,800],[1366,900]]){
+      await page.setViewportSize({width,height});
+      const [left,right]=await Promise.all([field('kind').boundingBox(),field('fill').boundingBox()]);
+      assert.deepEqual([left.y,left.width,left.height],[right.y,right.width,right.height]);
+      const layout=await page.evaluate(()=>{
+        const rect=s=>document.querySelector(s).getBoundingClientRect();
+        const header=rect('.plan-filter'),tabs=rect('.scope-tabs'),list=document.querySelector('.config-source-list');
+        return [Math.abs(header.y+header.height/2-tabs.y-tabs.height/2),list.scrollWidth-list.clientWidth,
+          document.documentElement.scrollHeight-innerHeight,rect('.submit-strip').bottom-innerHeight];
+      });
+      assert.ok(layout.every(delta=>delta<=1),JSON.stringify({width,height,layout}));
+    }
     await shot('defaults');
     await page.locator('.saved-plans summary').click();
     await shot('preset');

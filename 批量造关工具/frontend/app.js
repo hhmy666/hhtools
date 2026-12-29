@@ -118,6 +118,7 @@ const presetPanel=createPresetPanel({
   }
 });
 const importDrafts={}, configViews={}, modePages={}, reviewPages={};
+const configList=()=>$('.config-source-list,.table-wrap:has(.crop-source-table)');
 function reviewPosition(){
   return {filters:{...filters},page:currentPage,group:reviewGroup,
     expanded:Boolean($('[data-review-filters]')?.open),scroll:window.scrollY};
@@ -134,11 +135,11 @@ function rememberModePage(){
   modePages[mode]={hash:location.hash,state:history.state};
 }
 function captureConfigScroll(){
-  const panel=$('#params-panel'),list=$('.config-source-list'),presets=$('.preset-list');
+  const panel=$('#params-panel'),list=configList(),presets=$('.preset-list');
   if($('.view-config')?.dataset.configMode!==mode)return;
   const state=configViews[mode]??={};
   if(panel)state.paramsTop=panel.scrollTop;
-  if(list)state.listTop=list.scrollTop;
+  if(list){state.listTop=list.scrollTop;state.listLeft=list.scrollLeft;}
   if(presets)state.presetTop=presets.scrollTop;
   state.pageTop=window.scrollY;
 }
@@ -188,7 +189,7 @@ function note(message,error=false,source='') {
   box.dataset.source=source;box.textContent=message; box.classList.toggle('error',error);
   notificationTimer=setTimeout(()=>{box.textContent='';},error?11000:5000);
 }
-const minimumApiVersion=44;
+const minimumApiVersion=45;
 async function requireCurrentService(){
   if(!stateCursor)await syncTail;
   if(Number(data.apiVersion||0)<minimumApiVersion)throw new Error('请重新启动批量造关工具并刷新页面，以使用新版后台。');
@@ -308,8 +309,13 @@ function sync(force=false) {
 function empty(title,body='',glyph='box') {return `<div class="empty"><span class="empty-icon">${icon(glyph)}</span><strong>${esc(title)}</strong>${body?`<span>${esc(body)}</span>`:''}</div>`;}
 function heading(title,body,action='') {return `<header class="page-heading"><div><h1>${esc(title)}</h1><p>${esc(body)}</p></div>${action}</header>`;}
 function reviewAction(job,primary=false) {return (job.candidates?.length||(job.retainedFrom&&reviewCandidates(job.retainedFrom).length))?`<button class="${primary?'primary':'inline-action'}" data-job-results="${esc(job.id)}">查看候选</button>`:'';}
+function queueHeader(type,name,progress){
+  return `<table class="queue-table"><colgroup><col><col><col><col><col><col></colgroup>
+    <thead><tr><th>${type}</th><th>${name}</th><th>提交时间</th><th>${progress}</th><th>状态</th><th>操作</th></tr></thead>`;
+}
+const submittedAt=seconds=>seconds?new Date(seconds*1000).toLocaleString():'—';
 function jobTable(jobs){
-  return `<div class="job-layout"><table><thead><tr><th>批次</th><th>生成方式</th><th>状态</th><th>候选</th><th>操作</th></tr></thead><tbody>${jobs.map(j=>`<tr><td title="${esc(j.id)}">${esc(j.presetName||shortId(j.id))}${j.presetName?'<small>'+esc(shortId(j.id))+'</small>':''}</td><td>${esc(jobTitle(j))}</td><td>${statusTag(j.status)}</td><td>${esc(j.done)} / ${esc(j.target)}</td><td><div class="actions"><button class="inline-action" data-progress="${esc(j.id)}">任务详情</button>${reviewAction(j)}</div></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="job-layout">${queueHeader('生成方式','批次','候选')}<tbody>${jobs.map(j=>`<tr><td>${esc(jobTitle(j))}</td><td title="${esc(j.id)}">${esc(j.presetName||shortId(j.id))}${j.presetName?'<small>'+esc(shortId(j.id))+'</small>':''}</td><td>${submittedAt(j.createdAt)}</td><td>${esc(j.done)} / ${esc(j.target)}</td><td>${statusTag(j.status)}</td><td><div class="actions"><button class="inline-action" data-progress="${esc(j.id)}">任务详情</button>${reviewAction(j)}</div></td></tr>`).join('')}</tbody></table></div>`;
 }
 const duration=seconds=>Number.isFinite(seconds)?[Math.floor(seconds/60),Math.floor(seconds%60)].map(n=>String(n).padStart(2,'0')).join(':'):'—';
 const localTime=seconds=>seconds?new Date(seconds*1000).toLocaleTimeString('zh-CN',{hour12:false}):'—';
@@ -348,31 +354,48 @@ async function allLogs(){
   }catch(err){dialogError(err);}finally{btn.disabled=false;}}
   $('#more-log',host).onclick=more;await more();
 }
-let taskFilter='',queueTimer;
+let taskFilter='',queueTimer,taskRows=null,taskRequest=0;
 function jobsPage(){
   const jobs=data.jobs.filter(j=>!queueStatus||j.status===queueStatus);
   const generate=!taskFilter||taskFilter==='generate';
   return heading('任务队列','')+
     `<div class="section-heading"><div class="lab-tabs">${[['','全部'],['generate','造关'],['simulation','通关模拟'],['rule','按规则配置'],['target','按目标消耗配置']].map(([key,title])=>`<button data-queue-filter="${key}" aria-pressed="${key===taskFilter}">${title}</button>`).join('')}</div>
     <select style="width:auto" id="queue-status" aria-label="按任务状态筛选">${opts([['','全部状态'],...Object.entries(statuses)],queueStatus)}</select></div>
-    ${taskFilter==='generate'?'':'<div id="lab-jobs"></div>'}
+    ${taskFilter==='generate'?'':`<div id="lab-jobs">${taskTable(taskRows)}</div>`}
     ${generate?`<h3>生成批次 <span class="meta">${jobs.length} 项</span></h3><section class="panel">${jobs.length?jobTable(jobs):empty('没有匹配的任务',queueStatus?'可更换状态筛选。':'从左侧选择生成方式后可创建任务。','queue')}</section>`:''}`;
 }
+function taskTable(jobs){
+  if(!jobs)return '';
+  const types={simulation:'通关模拟',rule:'按规则配置',target:'按目标消耗配置'};
+  const rows=jobs.filter(j=>(!taskFilter||taskFilter===j.kind)&&(!queueStatus||queueStatus===j.status));
+  return rows.length?`<section class="panel"><div class="table-wrap">${queueHeader('任务类型','模板','进度')}<tbody>${rows.map(j=>{
+    const action=(key,t)=>`<button class="inline-action" data-lab-job="${esc(j.id)}" data-op="${key}">${t}</button>`;
+    return `<tr><td>${types[j.kind]}</td><td>${esc(j.name)}${j.templates>1?' 等 '+j.templates+' 份':''}</td><td>${submittedAt(j.created)}</td><td>${j.done} / ${j.target}</td><td>${j.status==='running'?'计算中':statusTag(j.status)}</td><td><div class="actions">${action('view','查看详情')}${['queued','running','paused'].includes(j.status)?(j.status==='paused'?action('resume','继续'):action('pause','暂停'))+action('stop','停止'):''}</div></td></tr>`;
+  }).join('')}</tbody></table></div></section>`:taskFilter&&jobs?'<p>没有匹配的任务</p>':'';
+}
 async function refreshTasks(){
+  const request=++taskRequest;
   clearTimeout(queueTimer);
   const dest=$('#lab-jobs');
   if(!dest)return;
   try{
     const {jobs}=await api('lab-tasks',{});
-    if(!dest.isConnected)return;
-    const types={simulation:'通关模拟',rule:'按规则配置',target:'按目标消耗配置'};
-    const rows=jobs.filter(j=>(!taskFilter||taskFilter===j.kind)&&(!queueStatus||queueStatus===j.status));
-    dest.innerHTML=rows.length?`<section class="panel table-wrap"><table><thead><tr><th>任务类型</th><th>模板</th><th>提交时间</th><th>进度</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows.map(j=>{
-      const action=(key,t)=>`<button class="inline-action" data-lab-job="${esc(j.id)}" data-op="${key}">${t}</button>`;
-      return `<tr><td>${types[j.kind]}</td><td>${esc(j.name)}${j.templates>1?' 等 '+j.templates+' 份':''}</td><td>${new Date(j.created*1000).toLocaleString()}</td><td>${j.done} / ${j.target}</td><td>${j.status==='running'?'计算中':statusTag(j.status)}</td><td><div class="actions">${action('view','查看详情')}${['queued','running','paused'].includes(j.status)?(j.status==='paused'?action('resume','继续'):action('pause','暂停'))+action('stop','停止'):''}</div></td></tr>`;
-    }).join('')}</tbody></table></section>`:taskFilter?'<p>没有匹配的任务</p>':'';
+    if(!dest.isConnected||request!==taskRequest)return;
+    const markup=taskTable(jobs);
+    if(taskTable(taskRows)!==markup||dest.dataset.error){
+      const restore=keepRegions(['#lab-jobs .table-wrap']),focus=keepControls(dest);
+      delete dest.dataset.error;
+      dest.innerHTML=markup;
+      restore();focus?.();
+    }
+    taskRows=jobs;
     if(jobs.some(j=>['queued','running','paused'].includes(j.status)))queueTimer=setTimeout(refreshTasks,1500);
-  }catch(e){dest.textContent=e.message;}
+  }catch(e){
+    if(request!==taskRequest||!dest.isConnected)return;
+    if(taskRows)note(e.message,true);
+    else {dest.dataset.error='1';dest.textContent=e.message;}
+    queueTimer=setTimeout(refreshTasks,4000);
+  }
 }
 
 
@@ -498,7 +521,7 @@ function requestEstimates(){
 
 function importPage(){
   const files=importTab==='files';
-  return rail('import')+`<div class="import-shell">${heading(mode==='D'?modes.D.name:'导入关卡模板',mode==='D'?modes.D.intro+' 可批量输入模板 ID 或上传文件。':'从模板仓库按 ID 查找，或上传本地模板文件。')}
+  return rail('import')+`<div class="import-shell">${heading(mode==='D'?modes.D.name:'导入关卡模板',mode==='D'?modes.D.intro+' 可批量输入模板 ID 或上传文件。':'')}
     ${mode==='D'?'':methods()}
     <section class="panel" id="source-panel"><div class="segments"><button data-import-tab="ids" aria-pressed="${!files}" class="${!files?'selected':''}">输入模板 ID</button><button data-import-tab="files" aria-pressed="${files}" class="${files?'selected':''}">上传模板文件</button></div>
     ${files?`<label class="upload" id="drop-zone">${icon('upload')}<strong>选择或拖入模板文件</strong><small>支持同时导入多个 _m.bytes</small><input type="file" id="source-files" class="sr" multiple accept=".bytes"></label>${uploadFiles.length?`<p class="hint break">${uploadFiles.map(f=>esc(f.name)).join('、')}</p>`:''}`:
@@ -636,11 +659,11 @@ function config(){
     const back=returnContext?'<button class="secondary" data-action="return-candidates">返回审查</button>':'';
     return rail('config')+heading(modes.D.name,'整副牌最多占 12 × 14 个间隔，普通牌占 2 × 2 个间隔，塔每叠一张向外延伸 0.2 个间隔。原本成排的塔优先保留在非塔区同一侧，可旋转、收紧间距或少量削顶。',back)+
       imported+`<section class="panel"><div class="split-line crop-source-heading"><h3>待处理模板 · ${sources.length} 个</h3>
-      <label class="search-field">${icon('search')}<input type="search" id="source-search" aria-label="搜索模板 ID" placeholder="搜索模板 ID（含已合并）" value="${esc(configViews.D?.sourceSearch)}"></label>
+      <label class="search-field">${icon('search')}<input type="search" id="source-search" aria-label="搜索模板 ID" placeholder="搜索模板 ID" value="${esc(configViews.D?.sourceSearch)}"></label>
       <button class="inline-action" data-action="back-entry">重新选择模板</button></div>
       <small id="source-search-result" role="status"></small>
       ${cropSourceTable(sources,new Set(cropSourceIds()),d.importReceipt?.merges||[])}
-      </section><div class="submit-strip panel"><div><strong>已选 <span id="process-count">${expected()}</span> 个模板</strong><small id="pure-crop-hint">纯削先裁掉虚线框外的牌，再局部对齐和修补。</small></div><div class="actions"><button class="secondary" data-action="pure-crop" id="pure-crop" aria-describedby="pure-crop-hint" ${canGenerate()?'':'disabled'}>去纯削</button><button class="primary" data-action="generate" id="generate" ${canGenerate()?'':'disabled'}>一键处理 ${icon('arrow')}</button></div></div>`;
+      </section><div class="submit-strip panel"><div><strong>已选 <span id="process-count">${expected()}</span> 个模板</strong><small id="pure-crop-hint">纯削先裁掉虚线框外的牌，再局部对齐和修补。一键处理会尝试旋转阵型、调整塔的位置和朝向，尽量少删牌。</small></div><div class="actions"><button class="secondary" data-action="pure-crop" id="pure-crop" aria-describedby="pure-crop-hint" ${canGenerate()?'':'disabled'}>去纯削</button><button class="primary" data-action="generate" id="generate" aria-describedby="pure-crop-hint" ${canGenerate()?'':'disabled'}>一键处理 ${icon('arrow')}</button></div></div>`;
   }
   if(stateCursor&&!sources.some(s=>s.id===shownSource))shownSource=sources[0]?.id||'';
   const src=sourceById(shownSource),m=src?.metrics||{},locks=d.locks[shownSource]||[];
@@ -663,20 +686,21 @@ function config(){
     <td><button class="inline-action" data-config-source="${esc(s.id)}" aria-pressed="${shownSource===s.id}">${esc(s.name)}</button><small data-plan-owner>${r?(custom?'单独方案':'统一方案'):esc(metricLine(s.metrics))}</small></td>
     <td>${r?'<span data-estimate>—</span><small data-ratio></small>':custom?'单独方案':'统一方案'}</td>
     <td data-source-count="${esc(s.id)}">${esc((custom||d).count)}</td><td data-preflight-status="${esc(s.id)}">${r?'计算中…':'已配置'}</td></tr>`;};
-  return rail('config')+heading(r?entries[entryOf(d.remodel)][0]:'配置成品方案',r?'':modes[mode].name+' · 先设置批次统一方案，再按需调整单个模板。',returnContext?`<button class="secondary" data-action="return-candidates">返回${returnContext.view==='export'?'验证导出':'候选列表'}</button>`:`<button class="secondary" data-action="back-entry">${mode==='C'?'重新配置':'返回导入'}</button>`)+
+  const seedField=`<label class="field">批次随机种子<input type="text" maxlength="120" data-option="seed" placeholder="自动生成" value="${esc(d.seed)}"></label>`;
+  return rail('config')+heading(r?entries[entryOf(d.remodel)][0]:'配置成品方案',r||mode==='C'?'':modes[mode].name+' · 先设置批次统一方案，再按需调整单个模板。',returnContext?`<button class="secondary" data-action="return-candidates">返回${returnContext.view==='export'?'验证导出':'候选列表'}</button>`:`<button class="secondary" data-action="back-entry">${mode==='C'?'重新配置':'返回导入'}</button>`)+
   `${r?`<div class="remodel-tools">${imported}
-    <details class="saved-plans" ${$('.saved-plans')?.open?'open':''}><summary>自定义配置</summary>${presetPanel.html()}</details></div>`:`${imported}<section class="panel batch-line"><small>批次统一方案</small><strong>${esc(compactPlan(d))}</strong><button class="inline-action" data-action="batch-scope">${icon('settings')} 编辑统一方案</button></section>
+    <details class="saved-plans" ${$('.saved-plans')?.open?'open':''}><summary>自定义配置</summary>${presetPanel.html()}</details></div>`:mode==='C'?presetPanel.html():`${imported}<section class="panel batch-line"><small>批次统一方案</small><strong>${esc(compactPlan(d))}</strong><button class="inline-action" data-action="batch-scope">${icon('settings')} 编辑统一方案</button></section>
   ${presetPanel.html()}`}
-  <div class="config-work ${preserving?'remodel-work preserve-work':r?'remodel-work':''}"><div class="panel source-matrix"><div class="panel-title plan-filter"><h3>${preserving?'模板清单':'生成清单'} <small>${mode==='C'?'从零构造':sources.length+' 个模板'}</small></h3>${r?`<select id="plan-filter" aria-label="按处理状态筛选">${opts([['','全部状态'],...['可处理','已满足','参数冲突'].map(k=>[k,k])],d.planFilter||'')}</select>`:''}</div>
-  <div class="table-wrap config-source-list"><table><thead><tr><th>模板</th>${preserving?'<th>原塔占比</th><th>当前方案</th><th>操作</th>':`<th>${r?'预计总量 / 塔占比':'成品方案'}</th><th>目标候选</th><th>状态</th>`}</tr></thead><tbody>${mode==='C'?`<tr><td>新建模板</td><td>从零构造</td><td data-source-count="">${esc(d.count)}</td><td data-preflight-status="">已配置</td></tr>`:sources.map(displayRow).join('')}</tbody></table></div>
+  <div class="config-work ${mode==='C'?'scratch-work':preserving?'remodel-work preserve-work':r?'remodel-work':''}">${mode==='C'?'':`<div class="panel source-matrix"><div class="panel-title plan-filter"><h3>${preserving?'模板清单':'生成清单'} <small>${sources.length} 个模板</small></h3>${r?`<select id="plan-filter" aria-label="按处理状态筛选">${opts([['','全部状态'],...['可处理','已满足','参数冲突'].map(k=>[k,k])],d.planFilter||'')}</select>`:''}</div>
+  <div class="table-wrap config-source-list"><table><thead><tr><th>模板</th>${preserving?'<th>原塔占比</th><th>当前方案</th><th>操作</th>':`<th>${r?'预计总量 / 塔占比':'成品方案'}</th><th>目标候选</th><th>状态</th>`}</tr></thead><tbody>${sources.map(displayRow).join('')}</tbody></table></div>
   ${r?'<div id="plan-empty" hidden>没有符合条件的模板</div>':''}
-  ${preserving?'<p id="plan-summary" role="status"></p>':mode!=='C'&&src?`<div class="source-preview">${r?'<p id="plan-summary" role="status"></p>':''}<h3>原模板 <span class="break">${esc(src.name)}</span></h3><p class="hint">${esc(metricLine(m))}</p>
+  ${preserving?'<p id="plan-summary" role="status"></p>':src?`<div class="source-preview">${r?'<p id="plan-summary" role="status"></p>':''}<h3>原模板 <span class="break">${esc(src.name)}</span></h3><p class="hint">${esc(metricLine(m))}</p>
   <p class="hint" id="source-composition"></p><div class="board-controls"><label>显示方式<select id="source-display">${opts([['all','显示至当前层'],['only','仅看当前层']],sourceOnly?'only':'all')}</select></label><div><span class="hint">当前层</span><div class="actions"><button class="secondary" data-source-shift="-1">上一层</button><input id="source-z" type="range" min="0" max="${Math.max((m.layers||1)-1,0)}" value="${sourceLayer<0?Math.max((m.layers||1)-1,0):sourceLayer}" aria-label="源模板显示层"><small id="source-z-label"></small><button class="secondary" data-source-shift="1">下一层</button></div></div></div>
   ${mode==='B'?`<p class="hint">点击棋盘上的普通牌锁定位置，再次点击解锁。 <b id="lock-count">已锁 ${locks.length} 张</b> <button class="inline-action" data-action="clear-locks">清除锁定</button></p>`:''}
   <div class="config-canvas"><canvas id="source-canvas" tabindex="0" aria-label="原模板 ${esc(src.name)}，可按层查看"></canvas></div></div>`:
-  `<div class="new-board-info"><span>${icon('layers')}</span><h3>从零构造新模板</h3><p>根据右侧设置生成底座、各层与塔。</p></div>`}</div>
+  ''}</div>`}
   <section class="panel plan-editor" id="params-panel">
-  ${r&&src?`<div class="segments scope-tabs" role="group" aria-label="编辑范围">
+  ${mode==='C'?'<div class="scratch-column">':r&&src?`<div class="segments scope-tabs" role="group" aria-label="编辑范围">
     <button data-action="batch-scope" aria-pressed="${!scope}" class="${!scope?'selected':''}">统一方案（${sources.filter(s=>!d.plans[s.id]).length}）</button>
     <button data-action="single-scope" aria-pressed="${!!scope}" class="${scope?'selected':''}" title="仅 ${esc(src.name)}">仅 ${esc(src.name)}</button></div>
     <button class="inline-action" data-action="inherit" ${scope&&d.plans[scope]?'':'hidden'}>恢复使用统一方案</button>`:`
@@ -691,6 +715,7 @@ function config(){
     <div data-structure-groups ${p.structureMode==='custom'?'':'hidden'}><label class="field">C 到 N 各自组数（每组 3 张）<input data-option="structureGroups" value="${esc(p.structureGroups)}" placeholder="1,1,1,0,0,0,0,0,0,0,0,0"></label><small>填 1 个数统一设置全部 12 种，或依次填 12 个组数。保持预计总量，先扣 A 再扣 B，减少的结构块补回 A。</small></div>`:''}
   ${preserving?'':`<h4>数量与塔</h4>${mode!=='C'&&!global?sel('quantityMode','数量模式',[['combined','塔与普通牌同时调'],['ordinaryOnly','只增删普通 A/B'],['preserveTotal','总量守恒改塔']]):''}
   <div class="rules">${(global?['layers',...(fixedTowers?[]:[...(r.towers==='count'?[]:['towerCount']),'towerTiles','towerRatio'])]:['a','b','layers','towerCount','towerTiles','towerRatio']).map(k=>ruleRow(k,params[k])).join('')}</div>
+  ${mode==='C'?`${seedField}</div><div class="scratch-column">`:''}
   <h4>阵型与逐层面积</h4><div class="fields three-fields">
   ${sel('symmetry','非塔对称方式',[['auto','自动选择'],['x','左右对称'],['y','上下对称'],['center','中心对称'],['both','双轴对称']])}
   ${(!p.normalStyle||p.normalStyle==='auto')?sel('shape','外轮廓风格',[['auto','自动选择'],['wide','宽底'],['waist','收腰'],['step','阶梯'],['wings','分翼']]):''}
@@ -702,8 +727,8 @@ function config(){
     <button class="secondary" data-action="add-target">${icon('plus')} 添加层目标</button>`:''}
   ${mode==='A'?`<h4>局部搬牌验收</h4><div class="fields three-fields">${num('aMinOutline','最低轮廓变化（%）','默认 15','min="0" max="100" step="any"')}${num('aMinHighlight','最少高亮变化（张）','默认 4','min="0" step="1"')}${num('aMinReveal','后续揭露变化（%）','默认 5','min="0" max="100" step="any"')}</div>`:''}
   `}
-  <label class="field">批次随机种子<input type="text" maxlength="120" data-option="seed" placeholder="自动生成" value="${esc(d.seed)}"></label>${r?'</details>':''}</section></div>
-  <div class="submit-strip panel"><div><strong>${mode==='C'?'从零构造':sources.length+' 个模板'} · <span id="target-count">${expected()} 个</span>候选</strong>${r?'<small id="plan-counts">正在检查清单…</small>':'<small>提交前检查各模板的参数冲突</small>'}</div><div class="actions"><button class="secondary" data-action="preflight">检查参数</button><button class="primary" data-action="generate" id="generate" ${canGenerate()?'':'disabled'}>确认清单并生成 ${icon('arrow')}</button></div></div>`;
+  ${mode==='C'?'</div>':seedField}${r?'</details>':''}</section></div>
+  <div class="submit-strip panel"><div><strong>${mode==='C'?'从零构造':sources.length+' 个模板'} · <span id="target-count">${expected()} 个</span>候选</strong>${r?'<small id="plan-counts">正在检查清单…</small>':mode==='C'?'<small data-preflight-status="" role="status">已配置</small>':'<small>提交前检查各模板的参数冲突</small>'}</div><div class="actions"><button class="secondary" data-action="preflight">检查参数</button><button class="primary" data-action="generate" id="generate" ${canGenerate()?'':'disabled'}>确认清单并生成 ${icon('arrow')}</button></div></div>`;
 }
 function expected() {const d=draft();if(mode==='D')return cropSourceIds().length;return mode==='C'?Number(d.count)||0:[...d.sourceIds].reduce((n,id)=>n+Number(d.plans[id]?.count??d.count),0);}
 function canGenerate(){
@@ -1053,13 +1078,17 @@ function outcomeTable(list,cropReview=false){
     const planLabel=plan?`<small class="crop-plan" data-crop-plan="${plan.number}">${labels[plan.number-1]}${plan.recommended?' · 推荐':''}</small>`:'';
     const check=`<td><input type="checkbox" data-export-check="${esc(c.id)}" aria-label="选择 ${esc(c.name)}" ${exportChecked.has(c.id)?'checked':''} ${!canSelect(c)?'disabled':''}></td>`;
     const compareAction=cropReview?`<button class="table-action" data-compare-pick="${esc(c.id)}">${compared.has(c.id)?'移出对比':'加入对比'}</button>`:'';
-    return `<tr data-board-mode="${esc(c.mode)}">${check}<td class="wrap-cell"><strong>${esc(s?.name||'从零构造')}</strong><small ${view==='export'?`data-export-name="${esc(c.id)}" data-candidate-name="${esc(c.name)}"`:''}>${esc(c.name)}</small>${planLabel}<div class="parts" data-assess="${esc(c.id)}"></div>${plan?.manual&&m.crop?.edited?'<small>推荐已失效，请核对勾选。</small>':''}${duplicateLabel?`<small data-batch-duplicate>本批重复 · ${esc(duplicateLabel)}</small>`:''}</td><td>总牌 ${diff(o,m,'count')} 张<small>塔内 ${diff(o,m,'towerTiles')} 张 · ${delta(o,m,'towerRatio',1)}%</small></td><td>普通 A ${diff(o,m,'ordinaryA')} / B ${diff(o,m,'ordinaryB')}<small>塔内 A ${diff(o,m,'towerA')} / B ${diff(o,m,'towerB')}</small></td>
+    return `<tr data-board-mode="${esc(c.mode)}" ${cropReview?`data-crop-slot="${esc(c.sourceId)}/${c.cropSlot??0}"`:''}>${check}<td class="wrap-cell"><strong>${esc(s?.name||'从零构造')}</strong><small ${view==='export'?`data-export-name="${esc(c.id)}" data-candidate-name="${esc(c.name)}"`:''}>${esc(c.name)}</small>${planLabel}<div class="parts" data-assess="${esc(c.id)}"></div>${plan?.manual&&m.crop?.edited?'<small>推荐已失效，请核对勾选。</small>':''}${duplicateLabel?`<small data-batch-duplicate>本批重复 · ${esc(duplicateLabel)}</small>`:''}</td><td>总牌 ${diff(o,m,'count')} 张<small>塔内 ${diff(o,m,'towerTiles')} 张 · ${delta(o,m,'towerRatio',1)}%</small></td><td>普通 A ${diff(o,m,'ordinaryA')} / B ${diff(o,m,'ordinaryB')}<small>塔内 A ${diff(o,m,'towerA')} / B ${diff(o,m,'towerB')}</small></td>
     <td class="outcome-changes">${c.mode==='D'?validationTag(c):''}${m.crop?`<small data-crop-summary>${esc(cropSummary(m.crop))}</small>`:s?`新增 ${delta(m,'addedTiles')} · 删除 ${delta(m,'removedTiles')} · 移动 ${delta(m,'movedTiles')} 张`:'从零构造'}<small>非塔层 ${diff(o,m,'layers')} · 换型 ${delta(m,'convertedTiles')} 张</small>${c.mode==='D'?'':validationTag(c)}</td>
     <td><div class="tiny-pair">${s?`<button data-preview="${esc(s.id)}"><small>原模板</small><canvas data-thumb="${esc(s.id)}"></canvas></button>`:''}<button data-edit="${esc(c.id)}"><small>新模板</small><canvas data-thumb="${esc(c.id)}"></canvas></button></div></td><td><button class="table-action" data-edit="${esc(c.id)}" data-edit-now>去编辑</button><button class="table-action" data-sim="${esc(c.id)}">通关模拟</button><button class="table-action" data-configure="${esc(c.id)}">配置参数</button>${compareAction}${c.mode==='D'?'':`<button class="table-action" data-restore="${esc(c.jobId)}" data-source-plan="${esc(c.sourceId)}">修改参数并重建</button>`}<button class="table-action" data-download="${esc(c.id)}" ${canExport(c)?'':'disabled'}>单文件下载</button>${cropReview&&s?`<button class="table-action" data-edit="${esc(c.id)}" data-edit-source>在原模板基础上编辑</button>`:''}</td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
-function updateReview(){
+function expandedCandidates(){
+  return $$('.candidate-notes[open]').map(n=>n.closest('.candidate').querySelector('[data-edit]').dataset.edit);
+}
+function updateReview(expanded=expandedCandidates()){
   const dest=$('#review-content');if(!dest)return;
+  const restoreFocus=keepControls(dest);
   const list=filtered();
   const {groups,keys,rows}=groupInfo(list),idx=keys.indexOf(reviewGroup),pages=Math.max(1,Math.ceil(rows.length/pageSize));currentPage=Math.min(currentPage,pages);
   const chunk=rows.slice((currentPage-1)*pageSize,currentPage*pageSize);
@@ -1075,7 +1104,13 @@ function updateReview(){
     dest.insertAdjacentHTML('beforeend',`<div class="candidate-grid">${chunk.map(candidate).join('')}</div><div class="pager"><button class="secondary" data-page="-1" ${currentPage===1?'disabled':''}>上一组</button><small>第 ${currentPage} / ${pages} 组</small><button class="secondary" data-page="1" ${currentPage===pages?'disabled':''}>下一组</button></div>
     <div class="split-line panel group-pager"><button class="secondary" data-group-shift="-1" ${idx===0?'disabled':''}>上一成品项</button><strong>当前成品项 ${idx+1} / ${keys.length}</strong><button class="secondary" data-group-shift="1" ${idx===keys.length-1?'disabled':''}>下一成品项</button></div>`);
   }else if(!list.length)dest.insertAdjacentHTML('beforeend',`<section class="panel">${empty('没有匹配的候选','可调整筛选条件，或前往任务队列查看失败原因。','grid')}<div class="centered actions"><button class="secondary" data-nav="jobs">查看任务队列</button></div></section>`);
+  for(const id of expanded){
+    const details=$('[data-edit="'+CSS.escape(id)+'"]',dest)?.closest('.candidate')?.querySelector('.candidate-notes');
+    if(details)details.open=true;
+  }
   watchThumbs();
+  restoreFocus?.();
+  restoreListOrigin();
 }
 let thumbObserver;
 function watchThumbs(){
@@ -1095,28 +1130,71 @@ function watchThumbs(){
   };
   if(!('IntersectionObserver' in window)){ $$('[data-thumb]').forEach(paint);return; }
   thumbObserver=new IntersectionObserver(entries=>{for(const entry of entries) if(entry.isIntersecting){thumbObserver.unobserve(entry.target);paint(entry.target);}}, {rootMargin:'120px'});
-  $$('[data-thumb]').forEach(c=>thumbObserver.observe(c));
+  $$('[data-thumb]').forEach(c=>cache.has(c.dataset.thumb)?paint(c):thumbObserver.observe(c));
 }
 
+// Capture each scrollable region separately. A job update must not reset its
+// siblings, and closed or removed sections must not exchange scroll positions.
+function keepRegions(selectors){
+  const regions=[];
+  for(const selector of selectors){
+    const node=$(selector);
+    if(node)regions.push({selector,top:node.scrollTop,left:node.scrollLeft,open:node.open});
+  }
+  return ()=>{
+    for(const {selector,top,left,open} of regions){
+      const node=$(selector);
+      if(!node)continue;
+      if(open!==undefined)node.open=open;
+      node.scrollLeft=left;
+      node.scrollTop=top;
+    }
+  };
+}
+function keepControls(root){
+  const focus=document.activeElement;
+  if(!root?.contains(focus))return;
+  const attributes=[...focus.attributes].filter(a=>a.name==='id'||a.name.startsWith('data-'));
+  const selector=attributes.map(a=>'['+a.name+'="'+CSS.escape(a.value)+'"]').join('');
+  if(!selector)return;
+  const start=focus.selectionStart,end=focus.selectionEnd;
+  const index=$$(selector,$('#workspace')).indexOf(focus);
+  return ()=>{
+    const target=$$(selector,$('#workspace'))[index];
+    if(!target||document.querySelector('dialog[open]'))return;
+    target.focus({preventScroll:true});
+    if(start!=null)target.setSelectionRange(start,end);
+  };
+}
+const viewRegions={
+  jobs:['.view-jobs .lab-tabs','.job-layout','#lab-jobs .table-wrap'],
+  progress:['.progress-grid .log-list'],
+  export:['.outcomes','.view-export .advanced','#export-files'],
+  config:['.view-config .import-summary details:first-of-type','.view-config .import-summary details:nth-of-type(2)',
+    '.view-config .import-summary details:first-of-type ul','.view-config .import-summary details:nth-of-type(2) ul'],
+  review:['[data-review-filters]']
+};
+let renderedHash;
 function render() {
+  const same=renderedHash===location.hash?$('.view-'+view):null;
+  const restoreRegions=same&&viewRegions[view]?keepRegions(viewRegions[view]):null;
+  const restoreFocus=same&&viewRegions[view]?keepControls(same):null;
+  const expanded=same&&view==='review'?expandedCandidates():[];
+  const structures=same&&view==='config'?$$('[data-structure][open]'):[];
+  renderedHash=location.hash;
   const pendingFallback=submissionFallback().pendingSubmission;
   if(view==='config'&&pendingFallback&&pendingFallback.id!==draft().pendingSubmission?.id){
     clearSubmissionFallback();
   }
   hideWarnings();
-  const panel=view==='config'&&$('.view-config')?.dataset.configMode===mode&&$('#params-panel');
-  let focusSelector='';
-  if(panel){
-    captureConfigScroll();
-    const focus=document.activeElement;
-    const attributes=panel.contains(focus)?[...focus.attributes].filter(a=>a.name==='id'||a.name.startsWith('data-')):[];
-    focusSelector=attributes.map(a=>`[${a.name}="${CSS.escape(a.value)}"]`).join('');
-  }
+  const sameConfig=view==='config'&&same?.dataset.configMode===mode;
+  if(sameConfig)captureConfigScroll();
+  const exportLists=same&&view==='export'?$$('#crop-receipt,#export-files'):[];
   if(view==='progress'||view==='review'&&filters.job){
     const activeJob=jobById(view==='review'?filters.job:currentJob);
     if(activeJob)switchMode(activeJob.mode);
   }
-  const builders={simulation:()=>lab.shell("simulation"),rule:()=>lab.shell("rule"),import:importPage,config,progress:progressPage,jobs:jobsPage,review:reviewShell,export:exportPage,settings:settingsPage};
+  const builders={simulation:lab.shell,rule:lab.shell,import:importPage,config,progress:progressPage,jobs:jobsPage,review:reviewShell,export:exportPage,settings:settingsPage};
   $('#workspace').innerHTML=`<div class="view view-${view}"${view==='config'&&stateCursor?` data-config-mode="${mode}"`:''}>${builders[view]()}</div>`;
   if(view==="simulation"||view==="rule")lab.mount(view);
   if(view==="jobs")refreshTasks();
@@ -1128,17 +1206,26 @@ function render() {
     if(active)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');
   }
   $('#reset-task').hidden=!['config','progress','review','export'].includes(view)&&!(view==='import'&&draft().sourceIds.size);
-  if(view==='export')paintExportPreview();
-  if(view==='import')paintImportButton();
-  if(view==='review')updateReview();else if(view==='config'){updateSummary();if(mode==='D')watchThumbs();else{if(preflight)paintPreflight();else if($('#plan-summary'))requestEstimates();paintSource();}}else if(['import','export'].includes(view))watchThumbs();else thumbObserver?.disconnect();
-  if(view==='config'){
-    const saved=configViews[mode], nextPanel=$('#params-panel'), list=$('.config-source-list'), presets=$('.preset-list');
-    if(focusSelector)nextPanel?.querySelector(focusSelector)?.focus({preventScroll:true});
-    if(nextPanel)nextPanel.scrollTop=saved?.paramsTop||0;
-    if(list)list.scrollTop=saved?.listTop||0;
-    if(presets)presets.scrollTop=saved?.presetTop||0;
-    if(saved||!panel)window.scrollTo(0,saved?.pageTop||0);
+  if(view==='export'){
+    for(const node of exportLists)$('#'+node.id)?.replaceWith(node);
+    paintExportPreview();
   }
+  if(view==='import')paintImportButton();
+  if(view==='review')updateReview(expanded);else if(view==='config'){updateSummary();if(mode==='D')watchThumbs();else{if(preflight)paintPreflight();else if($('#plan-summary'))requestEstimates();paintSource();}}else if(['import','export'].includes(view))watchThumbs();else thumbObserver?.disconnect();
+
+  if(view==='config'){
+    const saved=configViews[mode], nextPanel=$('#params-panel'), list=configList(), presets=$('.preset-list');
+    for(const details of structures){
+      $('[data-structure="'+CSS.escape(details.dataset.structure)+'"]')?.replaceWith(details);
+    }
+    if(nextPanel)nextPanel.scrollTop=saved?.paramsTop||0;
+    if(list){list.scrollTop=saved?.listTop||0;list.scrollLeft=saved?.listLeft||0;}
+    if(presets)presets.scrollTop=saved?.presetTop||0;
+    if(saved||!sameConfig)window.scrollTo(0,saved?.pageTop||0);
+  }
+  restoreRegions?.();
+  restoreFocus?.();
+  if(view==='export')restoreListOrigin();
 }
 function openCompletedResults(){
   if(view!=='progress'||history.state?.inspectCompleted||pendingRecreates.has(currentJob)||document.querySelector('dialog[open]'))return false;
@@ -1638,6 +1725,25 @@ async function paintSource(){
     const set=new Set(draft().locks[id]||[]);if(set.has(tile.index))set.delete(tile.index);else set.add(tile.index);draft().locks[id]=[...set];clearPreflight();
     $('#lock-count').textContent='已锁 '+set.size+' 张';paintSource();};
 }
+// Preserve the entry point even when an edit replaces the row's version.
+let listOrigin=null;
+function rememberListOrigin(id){
+  const button=$('#workspace [data-edit="'+CSS.escape(id)+'"]');
+  const row=button?.closest('tr,.candidate');
+  if(!row)return;
+  const table=row.closest('.outcomes');
+  listOrigin={hash:location.hash,id,slot:row.dataset.cropSlot,top:row.getBoundingClientRect().top,
+    left:table?.scrollLeft,scroll:window.scrollY};
+}
+function restoreListOrigin(){
+  if(!listOrigin||listOrigin.hash!==location.hash)return;
+  const {slot,id,top,left,scroll}=listOrigin;
+  const row=slot?$('.outcomes [data-crop-slot="'+CSS.escape(slot)+'"]'):
+    $('#workspace [data-edit="'+CSS.escape(id)+'"]')?.closest('tr,.candidate');
+  const table=$('.outcomes');
+  if(table&&left!=null)table.scrollLeft=left;
+  window.scrollTo(0,row?window.scrollY+row.getBoundingClientRect().top-top:scroll);
+}
 let boardDispose=null;
 function closeBoard() {
   hideWarnings();
@@ -1653,6 +1759,7 @@ async function openEditor(id,detailView=false,startEditing=false,fromSource=fals
   const c=items().find(row=>row.id===id);if(!c)return;
   if(waitingForCrop([id]))throw new Error('此结果正在批量处理，请等待刷新。');
   if(fromSource)await requireCurrentService();
+  if(!$('#board-dialog').open)rememberListOrigin(id);
   const {host,token}=openHost();let parentId=id;
   try {
     const [candidate,source]=await Promise.all([fromSource?null:loadBoard(id),c.sourceId?loadBoard(c.sourceId):null]);
@@ -1674,26 +1781,15 @@ async function openEditor(id,detailView=false,startEditing=false,fromSource=fals
       // A crop revision is reconciled by slot from state, which includes canCenter and both plans.
       if(c.mode!=='D')replaceCandidateSelection(parentId,{...saved,mode:c.mode});
       if(view!=='export'&&canExport(saved))picked.add(saved.id);
+      if(view==='export'&&listOrigin?.id===parentId&&!listOrigin.slot)listOrigin.id=saved.id;
+      const previousTable=$('.outcomes');
       parentId=saved.id;
       invalidateExport();
       const refreshed=await sync();
       if(view==='export')saveExportEntry();
-      if(view==='review'&&saved.reused){
-        const match=items().find(item=>item.id===saved.id);
-        if(match){
-          if(!filtered().some(item=>item.id===saved.id)){
-            navigate('review',match.jobId);
-            for(const key of Object.keys(filters))if(key!=='job')filters[key]='';
-            render();
-          }
-          reviewGroup=groupKey(match);
-          const index=groupInfo().rows.findIndex(item=>item.id===saved.id);
-          currentPage=Math.floor(Math.max(0,index)/pageSize)+1;
-          updateReview();
-        }
-      }
       if(view==='export'){
-        render();
+        // A state update may already have redrawn the delivery table.
+        if(previousTable?.isConnected)render();
         if(cropDeliveryId)await refreshExport();else scheduleExportPreview(0);
       }
       if(cropDeliveryId)saved.name=editorResultName(saved);
@@ -1981,7 +2077,7 @@ function cropDeliverySummary(ids){
 }
 function receiptList(title,lines,open=false){
   if(!lines.length)return '';
-  return `<details class="delivery-items" ${open?'open':''}><summary>${title}（${lines.length}）</summary>
+  return `<details class="delivery-items" data-section="${esc(title)}" ${open?'open':''}><summary>${title}（${lines.length}）</summary>
     <ul>${lines.map(line=>`<li>${esc(line)}</li>`).join('')}</ul></details>`;
 }
 function cropReceipt(result){
@@ -2014,11 +2110,36 @@ function paintExportPreview(){
   repositorySync.paint();
   const files=exportPlan?.files||[];
   const updating=waitingForCrop(ids);
-  output.innerHTML=exportError?`<p class="error-text">${esc(exportError)}</p>`:!ids.length?(selected.length?'所选模板暂无可导出的结果，请查看各行提示。':'请勾选需要导出的候选。'):updating?'所选结果正在批量处理，完成后会更新预览。':files.length?files.map((f,i)=>`<div class="version-row"><div class="break">${esc(f)}</div><button class="table-action" data-version-for="${esc(ids[i])}">版本管理</button></div>`).join(''):'正在更新预览…';
+  const pending=ids.length&&!exportError&&(updating||!exportPlan);
+  // Keep the list's footprint during preview refresh without exposing stale file actions.
+  if(pending&&output.pendingTop==null){
+    output.pendingTop=output.scrollTop;
+    if(output.offsetHeight)output.style.minHeight=output.offsetHeight+'px';
+  }
+  const previousTop=output.pendingTop??output.scrollTop;
+  if(!pending){
+    output.style.minHeight='';
+    delete output.pendingTop;
+  }
+  const preview=exportError?`<p class="error-text">${esc(exportError)}</p>`:!ids.length?(selected.length?'所选模板暂无可导出的结果，请查看各行提示。':'请勾选需要导出的候选。'):updating?'所选结果正在批量处理，完成后会更新预览。':files.length?files.map((f,i)=>`<div class="version-row"><div class="break">${esc(f)}</div><button class="table-action" data-version-for="${esc(ids[i])}">版本管理</button></div>`).join(''):'正在更新预览…';
+  if(output.preview!==preview){
+    output.preview=preview;
+    output.innerHTML=preview;
+    output.scrollTop=previousTop;
+  }
   const included=new Set(ids);
   if(cropDeliveryId){
     const receipt=$('#crop-receipt');
-    receipt.innerHTML=exported?cropReceipt(exported):receiptList('不参与导出',cropDeliverySummary(ids).skipped,!ids.length);
+    const sections=$$('details',receipt).map(n=>({open:n.open,top:$('ul',n).scrollTop,key:n.dataset.section}));
+    const markup=exported?cropReceipt(exported):receiptList('不参与导出',cropDeliverySummary(ids).skipped,!ids.length);
+    if(receipt.markup!==markup){
+      receipt.markup=markup;
+      receipt.innerHTML=markup;
+    }
+    for(const section of $$('details',receipt)){
+      const saved=sections.find(s=>s.key===section.dataset.section);
+      if(saved){section.open=saved.open;$('ul',section).scrollTop=saved.top;}
+    }
   }
   const write=$('[data-action="write-levels"]');
   if(write){
@@ -2278,7 +2399,15 @@ async function action(button) {
   if(ds.sourceShift){sourceLayer=Math.max(0,Math.min(+$('#source-z').max,sourceLayer+Number(ds.sourceShift)));paintSource();return;}
   if(ds.removeTarget!=null){activePlan().layerTargets.splice(Number(ds.removeTarget),1);clearPreflight();render();return;}
   if(ds.exportPick){toggleExport(ds.exportPick);return;}
-  if(ds.comparePick){const id=ds.comparePick;if(compared.has(id))compared.delete(id);else if(comparisonIds().length<3)compared.add(id);else throw new Error('最多可并排对比 3 个候选。');if(view==='export')render();else updateReview();return;}
+  if(ds.comparePick){
+    const id=ds.comparePick;
+    if(compared.has(id))compared.delete(id);
+    else if(comparisonIds().length<3)compared.add(id);
+    else throw new Error('最多可并排对比 3 个候选。');
+    button.textContent=compared.has(id)?'移出对比':'加入对比';
+    $('[data-action="compare"]').outerHTML=compareButton();
+    return;
+  }
   if(ds.group){reviewGroup=ds.group;currentPage=1;updateReview();return;}
   if(ds.groupShift){const {keys}=groupInfo();reviewGroup=keys[keys.indexOf(reviewGroup)+Number(ds.groupShift)]||reviewGroup;currentPage=1;updateReview();return;}
   if(ds.download){await downloadFile('download',ds.download);return;}
@@ -2541,7 +2670,12 @@ $('#board-dialog').addEventListener('cancel',e=>{
   e.preventDefault();
   const back=$('#board-host .be-close');if(back)back.click();else closeBoard();
 });
-$('#board-dialog').addEventListener('close',()=>{if(!$('#board-dialog').open&&view==='review')updateReview();});
+$('#board-dialog').addEventListener('close',()=>{
+  if($('#board-dialog').open)return;
+  if(view==='review')updateReview();
+  else restoreListOrigin();
+  listOrigin=null;
+});
 document.addEventListener('toggle',e=>{if(e.target.isConnected&&e.target.matches('[data-advanced]')) draft().expanded=e.target.open;},true);
 document.addEventListener('toggle',e=>{
   if(e.target.isConnected&&e.target.id==='sync-panel')repositorySync.setExpanded(e.target.open);

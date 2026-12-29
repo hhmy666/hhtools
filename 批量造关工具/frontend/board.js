@@ -591,7 +591,7 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
   const viewButton=button('阵型对比',()=>{detailView=!detailView;selected=null;refresh();});
   if(source&&metrics)bar.append(viewButton);
   const playButton=button('试玩当前候选',()=>{
-    closePlay=openPlay(draft,candidateName,()=>{closePlay=null;playButton.focus();},mode,draftId);
+    closePlay=openPlay(draft,candidateName,()=>{closePlay=null;playButton.focus({preventScroll:true});},mode,draftId);
   });
 
   if(onExport)bar.append(pick);bar.append(editButton,saveButton);
@@ -787,9 +787,9 @@ export function mountBoard(container,{onAssess,board,source,mode,onSave,onClose,
     const waves=metrics.revealWaves||[],oldWaves=metrics.sourceRevealWaves||[];
     evidenceTable(['揭露轮次','原模板张数','新模板张数'],Array.from({length:Math.max(waves.length,oldWaves.length)},(_,i)=>[i+1,source?(oldWaves[i]??0):'—',waves[i]??0]));
   }
-  showEvidence();
   const geometry=element('div',null,'be-geometry');
   container.insertBefore(geometry,compare);geometry.append(compare,summary);
+  showEvidence();
   let issueStates=[],updateIssueSelection;
   function options(){return {mode,minPixelRatio:2,layer:Number(slider.value),onlyLayer:single.checked};}
   function paint(){

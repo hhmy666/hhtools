@@ -31,7 +31,7 @@ from repository_paths import SYNC_DIRECTORY_KEYS, discover_directories, reposito
 
 ROOT = Path(__file__).resolve().parents[1]
 # ProcessPoolExecutor lazily starts workers up to the number of runnable slots.
-API_VERSION = 44
+API_VERSION = 45
 MAX_WORKERS = max(1, (getattr(os, 'process_cpu_count', os.cpu_count)() or 1))
 if os.name == 'nt':
     MAX_WORKERS = min(MAX_WORKERS, 61)

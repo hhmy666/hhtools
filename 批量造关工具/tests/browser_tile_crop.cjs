@@ -377,7 +377,25 @@ print(json.dumps(dict(job=job,id=candidate['id'],manualJob=manual_job)))
     await page.waitForURL('**/#review/'+jobId);
     await table.locator('tbody tr').last().waitFor();
     await checkRowOrder();
-    await row(invalid.id).locator('[data-edit-now]').click();
+    const viewport=page.viewportSize();
+    await page.setViewportSize({width:930,height:710});
+    const editButton=id=>row(id).locator('[data-edit-now]');
+    await editButton(invalid.id).evaluate(el=>el.scrollIntoView({block:'center',inline:'end'}));
+    const listPosition=id=>editButton(id).evaluate(el=>[el.closest('.outcomes').scrollLeft,el.closest('tr').getBoundingClientRect().top]);
+    const beforeEdit=await listPosition(invalid.id);
+    assert.ok(beforeEdit[0]>0);
+    // A finish-only check would miss a one-frame jump followed by a late scroll correction.
+    await editButton(invalid.id).evaluate(el=>{
+      const name=el.closest('tr').querySelector('.wrap-cell strong').textContent;
+      window.editPositions=[];
+      function measure(){
+        const row=[...document.querySelectorAll('.outcomes tr')].find(tr=>tr.querySelector('.wrap-cell strong')?.textContent===name);
+        window.editPositions.push(row?[row.closest('.outcomes').scrollLeft,row.getBoundingClientRect().top]:[]);
+        window.editFrame=requestAnimationFrame(measure);
+      }
+      measure();
+    });
+    await editButton(invalid.id).click();
     await checkValidation(modal,invalid,'focus');
     await modal.getByRole('button',{name:/^B 笔刷/}).click();
     const canvas=modal.locator('.be-card canvas').last(),box=await canvas.boundingBox();
@@ -397,6 +415,16 @@ print(json.dumps(dict(job=job,id=candidate['id'],manualJob=manual_job)))
     snapshot=await state();
     assert.equal(jobs().candidates.length,4);
     const edited=item('trimOne');
+    const afterEdit=await listPosition(edited.id);
+    const samples=await page.evaluate(async()=>{
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      cancelAnimationFrame(window.editFrame);
+      return window.editPositions;
+    });
+    for(const frame of [...samples,afterEdit]){
+      assert.ok(frame.length===2&&frame.every((v,i)=>Math.abs(v-beforeEdit[i])<=1),JSON.stringify({beforeEdit,frame}));
+    }
+    await page.setViewportSize(viewport);
     assert.equal(edited.metrics.count,6);assert.equal(edited.metrics.deliveryErrors.length,0);
     assert.equal(edited.metrics.crop.targetColumns,null);
     await row(edited.id).getByRole('checkbox').check();

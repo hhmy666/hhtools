@@ -29,6 +29,18 @@ async function run(){
       await page.locator('#policy-'+key).selectOption('fixed');
       await page.locator('[data-rule-val="'+key+'"][data-side=value]').fill(String(value));
     }
+    await opt('count').waitFor();
+    assert.equal(await page.locator('.source-matrix,.new-board-info').count(),0);
+    for(const [width,height] of [[1910,970],[1280,800],[1366,900]]){
+      await page.setViewportSize({width,height});
+      const layout=await page.evaluate(()=>{
+        const rect=s=>document.querySelector(s).getBoundingClientRect();
+        return [document.documentElement.scrollHeight-innerHeight,rect('.preset-panel').height-62,
+          Math.abs(rect('.preset-panel h3').y+rect('.preset-panel h3').height/2-rect('#preset-name').y-rect('#preset-name').height/2),
+          rect('#params-panel').bottom-rect('.submit-strip').top];
+      });
+      assert.ok(layout.every(delta=>delta<=1),JSON.stringify({width,height,layout}));
+    }
     await opt('count').fill('1');
     await page.locator('[data-region=bottom]').click();
     await opt('symmetry').selectOption('center');

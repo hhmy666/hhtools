@@ -1,4 +1,8 @@
-.lab-import{max-width:860px;margin-inline:auto;display:grid;gap:18px}
+#lab-page .page-heading{justify-content:center;text-align:center;margin:0 auto 20px}
+#lab-page .lab-start .page-heading{margin:40px auto 26px}
+#lab-page .lab-import .method-row{margin:0}
+#lab-page :is(.sim-output,.copy-table){scroll-margin-top:calc(var(--top) + 60px)}
+.lab-import{max-width:840px;margin-inline:auto;display:grid;gap:18px}
 .lab-import textarea,.lab-paste textarea{resize:vertical;min-width:0;width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;font:inherit}
 .lab-import .method-row,.lab-tabs{display:flex;align-items:center;gap:4px;padding:4px;background:#f6f2f5;border-radius:10px;flex-wrap:wrap}
 .lab-import .method-row button,.lab-tabs button{flex:1;background:transparent;border:none;border-radius:7px;min-height:36px;color:var(--muted);padding:6px 12px;white-space:nowrap}
@@ -39,8 +43,17 @@
   .lab .original-picker button{justify-self:end}
 }
 .lab .table-wrap,#lab-jobs{max-width:100%;overflow:auto}
-#lab-jobs .panel{max-height:44vh;overflow:auto;margin-bottom:16px}
-#lab-jobs table{width:100%;white-space:nowrap}
+#lab-jobs .panel{margin-bottom:16px}
+#lab-jobs .table-wrap{max-height:44vh;overflow:auto}
+.view-jobs :is(.table-wrap,.job-layout){scrollbar-gutter:stable}
+.queue-table{table-layout:fixed;min-width:960px;font-variant-numeric:tabular-nums}
+.queue-table col:nth-child(1){width:16%}
+.queue-table col:nth-child(2){width:22%}
+.queue-table col:nth-child(3){width:20%}
+.queue-table col:nth-child(4),.queue-table col:nth-child(5){width:11%}
+.queue-table td{white-space:normal;overflow-wrap:anywhere}
+.queue-table .actions{flex-wrap:wrap}
+.queue-table button{white-space:nowrap}
 #board-dialog:has(.lab){width:min(1190px,96vw)}
 .candidate .details .card-actions:has([data-configure]){display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}
 .candidate .details .card-actions:has([data-configure]) button{padding-inline:2px}

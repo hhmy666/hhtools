@@ -98,21 +98,47 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
   const close='<button class="secondary" data-action="close-board">关闭</button>';
   const field=(label,attr,value,type='text')=>`<label>${label}<input type="${type}" ${attr} value="${esc(value)}"></label>`;
   const select=(label,attr,options,value)=>`<label>${label}<select ${attr}>${opts(options,value)}</select></label>`;
-  function shell(mode){
-    return `<header class="page-heading"><h1>${title(mode)}</h1></header><div id="lab-page"></div>`;
+  function shell(){
+    return '<div id="lab-page"></div>';
   }
-  function mount(mode){
+  function mount(entry){
     const dest=document.querySelector('#lab-page');
-    if(roots.has(mode)){dest.append(roots.get(mode));return;}
+    if(roots.has(entry)){dest.append(roots.get(entry));return;}
+    const page=document.createElement('div');
+    roots.set(entry,page);dest.append(page);
+    page.innerHTML=`<nav class="step-rail" aria-label="${title(entry)}流程">
+      ${['import','setup','result'].map(key=>`<button data-lab-step="${key}"><span></span></button>`).join('')}
+      </nav><header class="page-heading"><h1></h1></header><div class="lab-body"></div>`;
+    const body=page.querySelector('.lab-body'),steps=[...page.querySelectorAll('[data-lab-step]')];
     const root=document.createElement('div');
-    roots.set(mode,root);dest.append(root);
+    let form,kind=entry,ready=false,loading=false,stepIndex=0;
+    function stage(index){
+      stepIndex=index;
+      const simulation=(form?kind:entry)==='simulation';
+      const labels=['导入模板',simulation?'设置参数':'配置参数',simulation?'模拟结果':'配置结果'];
+      page.classList.toggle('lab-start',index===0);
+      page.querySelector('h1').textContent=title(index?kind:entry);
+      steps.forEach((step,i)=>{
+        step.className=i===index?'current':i<index?'done':'';
+        if(i===index)step.setAttribute('aria-current','step');
+        else step.removeAttribute('aria-current');
+        step.disabled=loading||(i===1&&!form)||(i===2&&!ready);
+        step.innerHTML=`<span>${i<index?'✓':i+1}</span>${labels[i]}`;
+      });
+    }
+    function visit(index){
+      const next=index?form:root;
+      if(next!==body.firstChild)body.replaceChildren(next);
+      stage(index);
+      if(!page.isConnected)return;
+      if(index===2){
+        const result=form.querySelector(kind==='rule'?'.copy-table':'.sim-output');
+        (result||form.querySelector('.lab-actions')).scrollIntoView({block:'start'});
+      }else window.scrollTo(0,0);
+    }
+    steps.forEach((step,i)=>step.onclick=()=>visit(i));
     function start(){
-      root.onclick=root.onchange=root.oninput=null;
-      delete root.dataset.liveLab;
-      root.className='';
-      root.removeAttribute('data-chapter');
-      if(root.isConnected)root.closest('.view').querySelector('.page-heading h1').textContent=title(mode);
-      root.innerHTML=`<section class="panel lab-import"><h3>导入模板</h3><div class="method-row">${['输入模板 ID','输入关卡 ID','上传模板文件'].map((t,i)=>`<button data-import-type="${i}">${t}</button>`).join('')}</div>
+      root.innerHTML=`<section class="panel lab-import"><div class="method-row">${['输入模板 ID','输入关卡 ID','上传模板文件'].map((t,i)=>`<button data-import-type="${i}">${t}</button>`).join('')}</div>
         <textarea rows="7"></textarea><label class="lab-drop" hidden>选择或拖入模板文件<input type="file" multiple accept=".bytes"></label>
         <div class="split-line"><span role="status" class="meta">支持批量导入</span>${button('load','解析模板','primary')}</div></section>`;
       const text=root.querySelector('textarea'),drop=root.querySelector('.lab-drop'),file=drop.querySelector('input'),status=root.querySelector('[role=status]');
@@ -131,7 +157,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
       drop.ondragover=e=>e.preventDefault();
       drop.ondrop=e=>{e.preventDefault();file.files=e.dataTransfer.files;};
       root.querySelector('[data-lab=load]').onclick=async e=>{
-        const el=e.currentTarget;el.disabled=true;
+        const el=e.currentTarget;el.disabled=true;loading=true;stage(0);
         try{
           const ids=text.value.split(/[,，、\s]+/).filter(Boolean);
           if(choice===2?!file.files.length:!ids.length)throw Error('请先填写 ID 或选择文件。');
@@ -139,12 +165,24 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
           const input=choice===2?{files:await readImportFiles([...file.files],[])}:choice?{levels:ids}:{ids};
           const info=await api('lab-inputs',input);
           if(!info.items.length)throw Error(info.errors.map(v=>v.name+' · '+v.error).join('，')||'没有可用模板');
-          await editor(root,info,mode,start);
+          const next=document.createElement('div');
+          await editor(next,info,entry,{
+            back:()=>visit(0),
+            current:()=>form===next,
+            update(mode,hasResults){
+              if(form!==next||(mode===kind&&hasResults===ready))return;
+              kind=mode;ready=hasResults;
+              stage(stepIndex===0?0:ready?2:1);
+            }
+          });
+          form=next;kind=entry;ready=false;
+          status.className='meta';status.textContent='支持批量导入';
+          loading=false;visit(1);
         }catch(error){status.textContent=error.message;status.className='problem';}
-        finally{el.disabled=false;}
+        finally{el.disabled=false;if(loading){loading=false;stage(0);}}
       };
     }
-    start();
+    start();body.append(root);stage(0);
   }
 
   async function show(list,mode='simulation',history=null){
@@ -155,10 +193,10 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
     const root=document.createElement('div');host.replaceChildren(root);
     await editor(root,info,mode,null,history);
   }
-  async function editor(root,info,mode,back,history){
+  async function editor(root,info,mode,flow,history){
     const strategy=await api('strategies',{}).catch(e=>({strategies:{},error:e.message}));
     const items=info.items.map(createItem);
-    const independent=!!back;
+    const independent=!!flow;
     const find=s=>root.querySelector(s);
     const state={level:300,strategy:1,trials:1000,workers:0,rule:'2',tolerance:10,direction:'both',adjust:'1',seeds:'0-31',time:'',win:'',
       first:'',last:'',gaps:'',curve:'linear',pasteType:'params',custom:[[3,2,1,4],[4,2,1,3]],ruleName:'',...history?.request?.settings};
@@ -209,7 +247,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
     }
     function fromLevel(){
       if(!current.levels.length)return '';
-      return `<details class="original-picker" ${current.source==='original'?'open':''}><summary>原关卡参数${current.origin?' · '+esc(current.origin):''}</summary>
+      return `<details data-section-key="original" class="original-picker" ${current.source==='original'?'open':''}><summary>原关卡参数${current.origin?' · '+esc(current.origin):''}</summary>
         <div class="run-row"><label>搜索关卡 ID<input type="search" aria-label="搜索原 LevelId" id="original-search"></label><label>原关卡 ID<select id="original"></select></label>${button('inherit','载入参数','secondary','id="inherit"')}</div></details>`;
     }
     function bindLevel(){
@@ -243,9 +281,9 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
       return `<div class="lab-grid">
         ${settings('level','关位','min="200" max="10000"')}${choice('strategy','幸运值策略',rules.map(n=>[n,'策略 '+n]))}
         ${settings('trials','每组模拟局数','id="trials" min="1" max="10000"')}${choice('workers','并行工作进程',[[0,`自动 · 最多 ${auto} 个`],...Array.from({length:info.limit},(_,i)=>[i+1,`${i+1} 个`])])}</div>
-        ${s?`<details><summary>策略详情 · ${strategy.builtin?'内置示例，仅供体验':'本地 CSV'} · ${strategy.enabled?'已启用':'未启用'}</summary>进度 ${esc(s.progress.join(' / '))} · 背包占格 ${esc(s.bag.join(' / '))}</details>`:esc(strategy.error||'')}
+        ${s?`<details data-section-key="strategy"><summary>策略详情 · ${strategy.builtin?'内置示例，仅供体验':'本地 CSV'} · ${strategy.enabled?'已启用':'未启用'}</summary>进度 ${esc(s.progress.join(' / '))} · 背包占格 ${esc(s.bag.join(' / '))}</details>`:esc(strategy.error||'')}
         ${isSim()?'':`<div class="lab-grid">${settings('tolerance','允许偏差（%）','min="0" max="100" step="any"')}${choice('direction','偏差方向',[['both','双向'],['up','仅偏高'],['down','仅偏低']])}${choice('adjust','允许调整 A/B',[['0','不允许调整'],['1','±1'],['2','±2'],['custom','自定义范围']])}${settings('seeds','随机种子','placeholder="0-31"','text')}</div>
-        <details class="lab-advanced"><summary>批量填写目标与附加条件</summary><div class="lab-grid">
+        <details data-section-key="advanced" class="lab-advanced"><summary>批量填写目标与附加条件</summary><div class="lab-grid">
           ${settings('first','副本1目标','min="1"')}${settings('last','副本10目标','min="1"')}${choice('curve','目标曲线',[['linear','均匀递减'],['slow','先慢后快'],['fast','先快后慢']])}${settings('gaps','相邻消耗差值','placeholder="100 或 200,100"','text')}
           ${settings('win','裸胜率（%）','placeholder="如 5-10"','text')}${settings('time','时长（分钟）','placeholder="如 3-5"','text')}${button('curve','填充目标')}${button('copyGoals','目标应用到勾选模板')}</div></details>`}`;
     }
@@ -333,6 +371,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
       if(busy)root.dataset.liveLab=job.id;
       else delete root.dataset.liveLab;
       find('fieldset').disabled=!!busy;
+      flow?.update(mode,!!job&&results.length>0&&(!isRule()||!busy));
       const buttons=find('.lab-actions .actions');
       if(!busy||!find('[data-lab=pause]')){
         buttons.innerHTML=busy?button('pause',job.status==='paused'?'继续':'暂停')+button('stop','停止'):`${independent?button('write','写入关卡配置'):''}${button('save','保存参数方案')}${button('start',isRule()?'生成参数':isSim()?'开始模拟':'开始搜索','primary','id="run-sim"')}`;
@@ -344,44 +383,68 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
       status.classList.toggle('problem',problem);
       status.innerHTML=`${busy?`<progress value="${job.done}" max="${job.target}"></progress> `:""}${esc(message||progress)}`;
     }
-    let shown;
+    let shown,shownSource;
+    function focusedControl(){
+      const el=document.activeElement;
+      if(!root.contains(el))return '';
+      if(el.id)return '#'+CSS.escape(el.id);
+      if(el.matches('summary'))return 'details[data-section-key="'+el.parentElement.dataset.sectionKey+'"]>summary';
+      return [...el.attributes].filter(a=>a.name.startsWith('data-'))
+        .map(a=>'['+a.name+'="'+CSS.escape(a.value)+'"]').join('');
+    }
     function draw(){
       const x=current,m=x.counts;
       const sameTemplate=shown===x;
-      shown=x;
-      const originalOpen=sameTemplate&&find('.original-picker')?.open;
-      const listOpen=find('.lab-items')?.open;
+      const sameSource=sameTemplate&&shownSource===x.source;
+      shown=x;shownSource=x.source;
+      const openSections=[...root.querySelectorAll('details')].map(el=>[el.dataset.sectionKey,el.open]);
       const listTop=find('.lab-items>div:last-child')?.scrollTop;
-      const offsets=[...root.querySelectorAll('.table-wrap')].map(el=>[el.scrollTop,el.scrollLeft]);
-      root.className='workshop lab'+(back?' panel':'');
+      const focus=focusedControl();
+      const scroll=root.closest('dialog')||document.scrollingElement;
+      const top=scroll.scrollTop;
+      const tableWrap=find('fieldset>.table-wrap');
+      const tableTop=tableWrap?.scrollTop,tableLeft=tableWrap?.scrollLeft;
+      const search=sameTemplate&&find('#original-search')?.value;
+      const original=sameTemplate&&find('#original')?.value;
+      root.className='workshop lab'+(independent?' panel':'');
       const tabs=Object.entries(names).map(([k,t])=>button(k,t,'lab-tab',`aria-pressed="${k===mode}"`)).join('');
-      root.innerHTML=`<div class="dialog-heading">${back?`<strong>${items.length} 个模板</strong>`:`<h2>${title(mode)}</h2>`}<div class="actions">${back?button('back','返回导入'):close}</div></div>
-        ${info.errors.length||info.merged.length||info.warning?`<details><summary>合并重复 ${info.merged.length} 份 · 失败 ${info.errors.length} 份${info.warning?' · 关卡配置读取提示':''}</summary>${esc([...info.merged,...info.errors.map(v=>v.name+' · '+v.error),info.warning].join('，'))}</details>`:''}
+      const fields=document.createElement("template");
+      fields.innerHTML=`<div class="dialog-heading">${independent?`<strong>${items.length} 个模板</strong>`:`<h2>${title(mode)}</h2>`}<div class="actions">${independent?button('back','返回导入'):close}</div></div>
+        ${info.errors.length||info.merged.length||info.warning?`<details data-section-key="imports"><summary>合并重复 ${info.merged.length} 份 · 失败 ${info.errors.length} 份${info.warning?' · 关卡配置读取提示':''}</summary>${esc([...info.merged,...info.errors.map(v=>v.name+' · '+v.error),info.warning].join('，'))}</details>`:''}
         <fieldset>
         <div class="lab-tabs">${tabs}</div>
-        ${items.length>1?`<details class="lab-items"><summary>已勾选 ${checked().length} / ${items.length} 个模板</summary>
+        ${items.length>1?`<details data-section-key="items" class="lab-items"><summary>已勾选 ${checked().length} / ${items.length} 个模板</summary>
           <div class="actions">${button('selectAll','全选','inline-action')}${button('incomplete','勾选未配置和部分配置','inline-action')}${button('selectNone','清除选择','inline-action')}</div>
           <div>${items.map((v,i)=>`<label><input data-item="${i}" type="checkbox" ${v.selected?'checked':''}>${esc(label(v))} · ${count(v)===10?'已配置':count(v)?'部分配置':'未配置'} ${count(v)}/10</label>`).join('')}</div></details>`:''}
         <div class="run-row">${select('当前模板','id="sim-board"',items.map((v,i)=>[i,label(v)+(v.selected?'':'（未勾选）')]),items.indexOf(x))}${select('参数来源','id="lab-source"',sourceOptions(x),x.source)}${items.length>1?button('sourceAll','来源应用到勾选模板'):''}</div>
         <small>A ${m.a} 张 / B ${m.b} 张 · ${m.towers} 座塔 · ${m.structures&&Object.keys(m.structures).length?'结构块 '+Object.entries(m.structures).map(([k,n])=>k+' '+n).join(' / ')+' · ':''}其他 ${m.other-Object.values(m.structures||{}).reduce((a,b)=>a+b,0)} 张 · 已保存 ${count(x)}/10${x.original?.some(c=>effectiveCode(c,m)!==c)&&x.source==='original'?' · 已按实际牌量调整种类数':''}</small>
         ${fromLevel()}${controls()}${table()}</fieldset>
         <div class="lab-actions"><div role="status"></div><div class="actions"></div></div>`;
-      root.append(output);
+      // Replace the form only. The results keep their own scroll position.
+      for(const node of [...root.childNodes])if(node!==output)node.remove();
+      if(output.parentNode!==root)root.append(output);
+      root.insertBefore(fields.content,output);
       updateActions();
-      if(listOpen){
-        find('.lab-items').open=true;
-        find('.lab-items>div:last-child').scrollTop=listTop;
+      for(const [key,open] of openSections){
+        const section=find('[data-section-key="'+key+'"]');
+        if(section&&(key!=='original'||sameSource))section.open=open;
       }
-      if(originalOpen&&find('.original-picker'))find('.original-picker').open=true;
       bindLevel();
-      root.querySelectorAll('.table-wrap').forEach((el,i)=>{
-        if(offsets[i]){el.scrollTop=offsets[i][0];el.scrollLeft=offsets[i][1];}
-      });
+      if(sameTemplate&&find('#original-search')&&search!=null){
+        const next=find('#original-search');
+        next.value=search;next.oninput();
+        find('#original').value=original;find('#original').onchange();
+      }
+      if(listTop)find('.lab-items>div:last-child').scrollTop=listTop;
+      const nextTable=find('fieldset>.table-wrap');
+      if(tableWrap&&nextTable){
+        nextTable.scrollTop=tableTop;
+        nextTable.scrollLeft=tableLeft;
+      }
+      if(focus)find(focus)?.focus({preventScroll:true});
+      if(root.isConnected&&scroll.scrollTop!==top)scroll.scrollTop=top;
       const source=find('#lab-source');
       root.dataset.chapter=isSim()?"predict":isRule()?"expand":"search";
-      if(back&&root.isConnected){
-        root.closest('.view').querySelector('.page-heading h1').textContent=title(mode);
-      }
       source.onchange=()=>{
         if(source.value==='original'&&!current.original){find('.original-picker').open=true;source.value=current.source;find('#original-search').focus();return;}
         loadSource(current,source.value);draw();
@@ -462,7 +525,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
         else draw();
       }else{
         message='';problem=false;updateActions();
-        if(root.isConnected||independent)timer=setTimeout(()=>poll().catch(e=>feedback(e.message,true)),750);
+        if(root.isConnected||flow?.current())timer=setTimeout(()=>poll().catch(e=>feedback(e.message,true)),750);
       }
     }
     async function run(only){
@@ -548,7 +611,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
         if(['level','strategy','trials'].includes(d.state)){
           for(const x of items)for(const r of x.rows){delete r.result;delete r.suggestion;delete r.failure;}
           root.querySelectorAll('[data-cost]').forEach(v=>v.textContent='—');
-          results=[];find('.sim-output').replaceChildren();feedback('');
+          results=[];find('.sim-output').replaceChildren();feedback('');flow?.update(mode,false);
         }
       }
       if(d.rule){const [k,j]=d.rule.split(',');state.custom[k][j]=el.value;}
@@ -588,7 +651,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles}){
 
     async function act(key,i){
       switch(key){
-        case 'back':clearTimeout(timer);return back();
+        case 'back':return flow.back();
         case 'simulation':case 'rule':case 'target':
           if(key==='simulation'&&mode!=='simulation'){
             const has=seq.filter(j=>current.rows[j].ready);

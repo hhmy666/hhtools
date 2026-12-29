@@ -31,7 +31,7 @@ async function run(){
         if(hold){heldRequests.delete(endpoint);hold.received(body);await hold.wait;}
       }
       const jobs=[job],submissions=[],sources=[source];
-      let failImportRefresh=false;
+      let failImportRefresh=false,queueDone=1;
       await page.route('http://batch.test/**',async route=>{
         const url=new URL(route.request().url()),resource=url.pathname;
         if(resource==='/api/state'&&failImportRefresh){
@@ -39,7 +39,7 @@ async function run(){
           return route.fulfill({status:503,json:{error:'刷新失败'}});
         }
         if(resource==='/api/state')return route.fulfill({json:{
-          apiVersion:44,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
+          apiVersion:45,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
         }});
         if(resource==='/api/import'){
           const {files,ids}=route.request().postDataJSON();
@@ -62,6 +62,9 @@ async function run(){
           await waitIfHeld('jobs',body);
           return route.fulfill({json:{id}});
         }
+        if(resource==='/api/lab-tasks')return route.fulfill({json:{jobs:Array.from({length:25},(_,i)=>({
+          id:'sim'+i,kind:'simulation',name:'sample'+i,created:123456,status:'running',done:queueDone,target:99
+        }))}});
         if(resource==='/api/assess')return route.fulfill({json:{}});
         if(resource==='/api/board')return route.fulfill({json:{tiles:[],towers:[]}});
         if(resource==='/api/job-receipt')return route.fulfill({json:{receipt:null}});
@@ -573,6 +576,30 @@ async function run(){
         assert.equal(await page.locator('[data-filter=name]').inputValue(),'position');
         assert.match(await page.locator('.pager').innerText(),/2 \/ 2/);
       }
+      // Let both queue polling loops update while the user is looking at a scrolled table.
+      await page.goto('http://batch.test/#jobs');
+      await page.locator('[data-lab-job=sim0]').first().waitFor();
+      const columns=await page.locator('.queue-table').evaluateAll(tables=>tables.map(t=>
+        [...t.rows[0].cells].map(cell=>[cell.getBoundingClientRect().x,cell.getBoundingClientRect().width])));
+      assert.equal(columns.length,2);
+      assert.equal(columns[0].length,6);
+      assert.deepEqual(columns[0],columns[1]);
+      const queuePosition=init=>page.evaluate(init=>{
+        const lab=document.querySelector('#lab-jobs .table-wrap'),list=document.querySelector('.job-layout');
+        if(init){
+          list.querySelector('[data-progress]').focus({preventScroll:true});
+          lab.scrollTo(110,220);list.scrollLeft=140;window.scrollTo(0,200);
+        }
+        return [lab.scrollLeft,lab.scrollTop,list.scrollLeft,scrollY,document.activeElement.dataset.progress];
+      },init);
+      const beforePoll=await queuePosition(true);
+      assert.ok(beforePoll[1]>0&&beforePoll[3]>0&&beforePoll[4]);
+      if(viewport.width<700)assert.ok(beforePoll[0]>0);
+      queueDone=2;
+      jobs.push({...job,id:'poll_update',candidates:[]});
+      await page.locator('[data-progress="poll_update"]').waitFor();
+      await page.waitForFunction(()=>document.querySelector('#lab-jobs')?.innerText.includes('2 / 99'));
+      assert.deepEqual(await queuePosition(false),beforePoll);
       assert.deepEqual(errors,[]);
       console.log(viewport.width+'px · 参数恢复、候选保留与跨轮导出、重建、建批回执防重和本地预检提示清除通过');
       await page.close();
