@@ -229,6 +229,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
     const strategy=await api('strategies',{}).catch(e=>({strategies:{},error:e.message}));
     const items=info.items.map(createItem);
     const independent=!!flow;
+    const simulation=mode==='simulation';
     const find=s=>root.querySelector(s);
     const state={level:300,strategy:1,trials:1000,workers:0,rule:'2',tolerance:10,direction:'both',adjust:'1',seeds:'0-31',time:'',win:'',
       first:'',last:'',gaps:'',curve:'linear',pasteType:'params',custom:[[3,2,1,4],[4,2,1,3]],ruleName:'',...history?.request?.settings};
@@ -242,6 +243,10 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       }
     }
     current=items.find(x=>x.selected)||current;
+    if(simulation&&!independent&&!history&&memory.has(identity(current))){
+      const ready=seq.filter(j=>current.rows[j].ready);
+      if(ready.length)selected=new Set(ready);
+    }
     const checked=()=>items.filter(x=>x.selected);
     const indices=()=>seq.filter(i=>selected.has(i));
     const isSim=()=>mode==='simulation',isRule=()=>mode==='rule';
@@ -279,8 +284,8 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
     }
     function fromLevel(){
       if(!current.levels.length)return '';
-      return `<details data-section-key="original" class="original-picker" ${current.source==='original'?'open':''}><summary>原关卡参数${current.origin?' · '+esc(current.origin):''}</summary>
-        <div class="run-row"><label>搜索关卡 ID<input type="search" aria-label="搜索原 LevelId" id="original-search"></label><label>原关卡 ID<select id="original"></select></label>${button('inherit','载入参数','secondary','id="inherit"')}</div></details>`;
+      return `<section class="original-picker"><strong>原关卡参数${current.origin?' · '+esc(current.origin):''}</strong>
+        <div class="run-row source-choice"><label>搜索关卡 ID<input type="search" aria-label="搜索原 LevelId" id="original-search"></label><label>原关卡 ID<select id="original"></select></label>${button('inherit','载入参数','secondary','id="inherit"')}</div></section>`;
     }
     function bindLevel(){
       const input=find('#original-search'),el=find('#original');
@@ -313,7 +318,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       return `<div class="lab-grid">
         ${settings('level','关位','min="200" max="10000"')}${choice('strategy','幸运值策略',rules.map(n=>[n,'策略 '+n]))}
         ${settings('trials','每组模拟局数','id="trials" min="1" max="10000"')}${choice('workers','并行工作进程',[[0,`自动 · 最多 ${auto} 个`],...Array.from({length:info.limit},(_,i)=>[i+1,`${i+1} 个`])])}</div>
-        ${s?`<details data-section-key="strategy"><summary>策略详情 · ${strategy.builtin?'内置示例，仅供体验':'本地 CSV'} · ${strategy.enabled?'已启用':'未启用'}</summary>进度 ${esc(s.progress.join(' / '))} · 背包占格 ${esc(s.bag.join(' / '))}</details>`:esc(strategy.error||'')}
+        ${s?`<div class="strategy-detail"><strong>策略详情 · ${strategy.builtin?'内置示例，仅供体验':'本地 CSV'} · ${strategy.enabled?'已启用':'未启用'}</strong>进度 ${esc(s.progress.join(' / '))} · 背包占格 ${esc(s.bag.join(' / '))}</div>`:esc(strategy.error||'')}
         ${isSim()?'':`<div class="lab-grid">${settings('tolerance','允许偏差（%）','min="0" max="100" step="any"')}${choice('direction','偏差方向',[['both','双向'],['up','仅偏高'],['down','仅偏低']])}${choice('adjust','允许调整 A/B',[['0','不允许调整'],['1','±1'],['2','±2'],['custom','自定义范围']])}${settings('seeds','随机种子','placeholder="0-31"','text')}</div>
         <details data-section-key="advanced" class="lab-advanced"><summary>批量填写目标与附加条件</summary><div class="lab-grid">
           ${settings('first','副本1目标','min="1"')}${settings('last','副本10目标','min="1"')}${choice('curve','目标曲线',[['linear','均匀递减'],['slow','先慢后快'],['fast','先快后慢']])}${settings('gaps','相邻消耗差值','placeholder="100 或 200,100"','text')}
@@ -415,7 +420,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       status.classList.toggle('problem',problem);
       status.innerHTML=`${busy?`<progress value="${job.done}" max="${job.target}"></progress> `:""}${esc(message||progress)}`;
     }
-    let shown,shownSource;
+    let shown;
     function focusedControl(){
       const el=document.activeElement;
       if(!root.contains(el))return '';
@@ -427,8 +432,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
     function draw(){
       const x=current,m=x.counts;
       const sameTemplate=shown===x;
-      const sameSource=sameTemplate&&shownSource===x.source;
-      shown=x;shownSource=x.source;
+      shown=x;
       const openSections=[...root.querySelectorAll('details')].map(el=>[el.dataset.sectionKey,el.open]);
       const listTop=find('.lab-items>div:last-child')?.scrollTop;
       const focus=focusedControl();
@@ -439,16 +443,16 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       const search=sameTemplate&&find('#original-search')?.value;
       const original=sameTemplate&&find('#original')?.value;
       root.className='workshop lab'+(independent?' panel':'');
-      const tabs=Object.entries(names).map(([k,t])=>button(k,t,'lab-tab',`aria-pressed="${k===mode}"`)).join('');
+      const tabs=simulation?'':['rule','target'].map(k=>button(k,names[k],'lab-tab',`aria-pressed="${k===mode}"`)).join('');
       const fields=document.createElement("template");
       fields.innerHTML=`<div class="dialog-heading">${independent?`<strong>${items.length} 个模板</strong>`:`<h2>${title(mode)}</h2>`}<div class="actions">${independent?button('back','返回导入'):close}</div></div>
         ${info.errors.length||info.merged.length||info.warning?`<details data-section-key="imports"><summary>合并重复 ${info.merged.length} 份 · 失败 ${info.errors.length} 份${info.warning?' · 关卡配置读取提示':''}</summary>${esc([...info.merged,...info.errors.map(v=>v.name+' · '+v.error),info.warning].join('，'))}</details>`:''}
         <fieldset>
-        <div class="lab-tabs">${tabs}</div>
-        ${items.length>1?`<details data-section-key="items" class="lab-items"><summary>已勾选 ${checked().length} / ${items.length} 个模板</summary>
-          <div class="actions">${button('selectAll','全选','inline-action')}${button('incomplete','勾选未配置和部分配置','inline-action')}${button('selectNone','清除选择','inline-action')}</div>
-          <div>${items.map((v,i)=>`<label><input data-item="${i}" type="checkbox" ${v.selected?'checked':''}>${esc(label(v))} · ${count(v)===10?'已配置':count(v)?'部分配置':'未配置'} ${count(v)}/10</label>`).join('')}</div></details>`:''}
-        <div class="run-row">${select('当前模板','id="sim-board"',items.map((v,i)=>[i,label(v)+(v.selected?'':'（未勾选）')]),items.indexOf(x))}${select('参数来源','id="lab-source"',sourceOptions(x),x.source)}${items.length>1?button('sourceAll','来源应用到勾选模板'):''}</div>
+        ${tabs?`<div class="lab-tabs">${tabs}</div>`:''}
+        ${items.length>1?`<section class="lab-items"><div class="split-line"><strong>已勾选 ${checked().length} / ${items.length} 个模板</strong>
+          <div class="actions">${button('selectAll','全选','inline-action')}${button('invertItems','反选','inline-action')}${button('incomplete','勾选未配置和部分配置','inline-action')}${button('selectNone','清除选择','inline-action')}</div></div>
+          <div>${items.map((v,i)=>`<label><input data-item="${i}" type="checkbox" ${v.selected?'checked':''}>${esc(label(v))} · ${count(v)===10?'已配置':count(v)?'部分配置':'未配置'} ${count(v)}/10</label>`).join('')}</div></section>`:''}
+        <div class="run-row source-choice">${select('当前模板','id="sim-board"',items.map((v,i)=>[i,label(v)+(v.selected?'':'（未勾选）')]),items.indexOf(x))}${select('参数来源','id="lab-source"',sourceOptions(x),x.source)}${items.length>1?button('sourceAll','来源应用到勾选模板'):''}</div>
         <small>A ${m.a} 张 / B ${m.b} 张 · ${m.towers} 座塔 · ${m.structures&&Object.keys(m.structures).length?'结构块 '+Object.entries(m.structures).map(([k,n])=>k+' '+n).join(' / ')+' · ':''}其他 ${m.other-Object.values(m.structures||{}).reduce((a,b)=>a+b,0)} 张 · 已保存 ${count(x)}/10${x.original?.some(c=>effectiveCode(c,m)!==c)&&x.source==='original'?' · 已按实际牌量调整种类数':''}</small>
         ${fromLevel()}${controls()}${table()}</fieldset>
         <div class="lab-actions"><div role="status"></div><div class="actions"></div></div>`;
@@ -459,7 +463,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       updateActions();
       for(const [key,open] of openSections){
         const section=find('[data-section-key="'+key+'"]');
-        if(section&&(key!=='original'||sameSource))section.open=open;
+        if(section)section.open=open;
       }
       bindLevel();
       if(sameTemplate&&find('#original-search')&&search!=null){
@@ -478,7 +482,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       const source=find('#lab-source');
       root.dataset.chapter=isSim()?"predict":isRule()?"expand":"search";
       source.onchange=()=>{
-        if(source.value==='original'&&!current.original){find('.original-picker').open=true;source.value=current.source;find('#original-search').focus();return;}
+        if(source.value==='original'&&!current.original){source.value=current.source;find('#original-search').focus();return;}
         loadSource(current,source.value);draw();
       };
       find('#sim-board').onchange=e=>{current=items[+e.target.value];draw();};
@@ -684,13 +688,10 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
     async function act(key,i){
       switch(key){
         case 'back':return flow.back();
-        case 'simulation':case 'rule':case 'target':
-          if(key==='simulation'&&mode!=='simulation'){
-            const has=seq.filter(j=>current.rows[j].ready);
-            if(has.length)selected=new Set(has);
-          }
-          if(isSim()&&key==='rule')for(const v of checked())for(const j of indices())v.rows[j].locked=true;
+        case 'rule':case 'target':
+          if(simulation||key===mode)return;
           mode=key;job=null;feedback('');break;
+        case 'invertItems':items.forEach(x=>x.selected=!x.selected);break;
         case 'selectAll':case 'incomplete':case 'selectNone':
           items.forEach(x=>x.selected=key==='selectAll'||key==='incomplete'&&count(x)<10);break;
         case 'all':selected=new Set(seq);break;

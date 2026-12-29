@@ -1,10 +1,10 @@
 // The same fields drive editing, request serialization and the saved-plan readout.
 export const entries={
-  reduce:['塔占比修改','减少塔牌、加层或新建塔'],
+  reduce:['塔占比修改','降低或提高塔占比，可保持总牌量'],
   append:['增加 A/B Tile','在原阵型上追加普通牌'],
   global:['全局重排','重新设计非塔区域和塔']
 };
-export const operations={reduce:'减少塔牌',increase:'增加塔牌',transfer:'固定总量增塔'};
+export const operations={reduce:'降低塔占比',increase:'提高塔占比',transfer:'固定总量增塔占比'};
 export const entryOf=r=>operations[r?.kind]?'reduce':r?.kind;
 export const titleOf=r=>operations[r?.kind]||entries[r?.kind]?.[0];
 
@@ -13,8 +13,8 @@ function fields(r){
   let list=basic;
   const field=(key,label,value,values=null,step=1)=>list.push({key,label,value:r[key]??value,values,step});
   const ratio=()=>{
-    field('low','塔占比下限（含）% ',0,null,'any');
-    field('high','塔占比上限（不含）%',25,null,'any');
+    field('low','塔占比下限',0,null,'any');
+    field('high','塔占比上限',25,null,'any');
   };
   const total=global=>{
     const values=global?{keep:'保持原总量',fixed:'指定总量',range:'总量区间',plus:'增加张数',minus:'减少张数',ab:'按 A/B 分别调整'}:{fixed:'指定总量',range:'总量区间'};
@@ -72,15 +72,14 @@ function fields(r){
       }
     }
   }else{
-    field('kind','调整方式',kind,operations);
     if(kind==='reduce'){
-      field('fill','移出塔牌后','all',{all:'全部补回',none:'不补牌',count:'指定补回张数',percent:'按比例补回',total:'指定最终总量'});
-      const refill=r.fill!=='none';
-      if(refill){mix(true);position(false);}
       ratio();
-      if(refill){bounds(2);field('perLayer','单层非塔 Tile 上限',20);}
+      field('fill','移出塔牌后','all',{all:'全部补回',none:'不补牌',count:'指定补回张数',percent:'按比例补回',total:'指定最终总量'});
       const manual=(r.retention??(r.heights?'manual':'auto'))==='manual';
       field('retention','塔保留方式',manual?'manual':'auto',{auto:'按占比自动分配',manual:'逐塔指定张数'});
+      const refill=r.fill!=='none';
+      if(refill){mix(true);position(false);}
+      if(refill){bounds(2);field('perLayer','单层非塔 Tile 上限',20);}
       if(manual)field('heights','逐塔保留张数','');
       if(['count','percent','total'].includes(r.fill)){
         field('value',{count:'补回张数',percent:'补回比例（%）',total:'最终总量（张）'}[r.fill],{count:6,percent:50,total:90}[r.fill]);
@@ -94,7 +93,7 @@ function fields(r){
       else field('amount','增加塔牌（张）',12,null,kind==='transfer'?1:3);
       if(kind==='increase')mix(false);
       if(r.quantity!=='manual'){
-        field('placement','塔位','auto',{auto:'自动选择',existing:'原塔加层',new:'新建塔',mixed:'加层和新建'});
+        field('placement','增加塔的位置','auto',{auto:'自动选择',existing:'原塔加层',new:'新建塔',mixed:'加层和新建'});
         list=advanced;
         if(['new','mixed'].includes(r.placement)){
           field('newCount','新增塔数',null);
@@ -105,21 +104,33 @@ function fields(r){
     }
   }
   if(kind==='global')basic.splice(1,0,basic.pop());
-  if(kind==='reduce')basic.sort((a,b)=>Number(['fillA','shareA'].includes(a.key))-Number(['fillA','shareA'].includes(b.key)));
+  if(kind==='reduce'||kind==='increase')basic.sort((a,b)=>Number(['fillA','shareA'].includes(a.key))-Number(['fillA','shareA'].includes(b.key)));
   return {basic,advanced};
 }
 
+const isRatioBound=key=>key==='low'||key==='high';
+
 export function controls(r,esc,opts){
-  const render=list=>'<div class="remodel-fields">'+list.map(({key,label,value,values,step})=>{
-    const attr='data-remodel="'+key+'"';
-    let html;
-    if(values)html='<select '+attr+'>'+opts(Object.entries(values),value)+'</select>';
-    else if(key==='heights')html='<input '+attr+' type="text" value="'+esc(value??'')+'" placeholder="按原塔顺序，如 6, 9, 9, 6">';
-    else html='<input type="number" min="0" step="'+step+'" '+attr+' value="'+esc(value??'')+'" placeholder="自动">';
-    return '<label class="field remodel-'+key+'">'+label+html+'</label>';
-  }).join('')+'</div>';
+  const modes=operations[r.kind]?`<div class="segments tower-actions" role="group" aria-label="调整方式">${Object.entries(operations).map(([k,name])=>
+    `<button data-tower-kind="${k}" aria-pressed="${r.kind===k}" class="${r.kind===k?'selected':''}">${name}</button>`).join('')}</div>`:'';
+  const render=list=>{
+    const byKey=new Map(list.map(f=>[f.key,f]));
+    const number=({key,label,value,step})=>`<input type="number" min="0" step="${step}" data-remodel="${key}" aria-label="${label}${isRatioBound(key)?'（%）':''}" value="${esc(value??'')}" placeholder="自动">`;
+    return '<div class="remodel-fields">'+list.map(f=>{
+      const {key,label,value,values}=f;
+      if(r.kind==='reduce'&&key==='maxLayers')return `<div class="field">新增层数<div class="layer-range">${number(byKey.get('minLayers'))}–${number(f)}</div></div>`;
+      if(r.kind==='reduce'&&key==='minLayers')return '';
+      const attr='data-remodel="'+key+'"';
+      let html;
+      if(values)html='<select '+attr+'>'+opts(Object.entries(values),value)+'</select>';
+      else if(key==='heights')html='<input '+attr+' type="text" value="'+esc(value??'')+'" placeholder="按原塔顺序，如 6, 9, 9, 6">';
+      else if(isRatioBound(key))html=`<span class="ratio-input">${number(f)}<span aria-hidden="true">%</span></span>`;
+      else html=number(f);
+      return '<label class="field remodel-'+key+'">'+label+html+'</label>';
+    }).join('')+'</div>';
+  };
   const {basic,advanced}=fields(r);
-  return {basic:render(basic),advanced:advanced.length?render(advanced):''};
+  return {basic:modes+render(basic),advanced:advanced.length?render(advanced):''};
 }
 
 export function packRemodel(r){
@@ -147,6 +158,6 @@ export function packRemodel(r){
 
 export function readout(r){
   const {basic,advanced}=fields(r);
-  return [['生成方式',titleOf(r)],...[...basic,...advanced].filter(f=>f.key!=='kind'&&f.value!=null&&f.value!=='').map(
-    ({label,value,values})=>[label,values?.[value]??String(value)])];
+  return [['生成方式',titleOf(r)],...[...basic,...advanced].filter(f=>f.value!=null&&f.value!=='').map(
+    ({key,label,value,values})=>[label,isRatioBound(key)?value+'%':values?.[value]??String(value)])];
 }

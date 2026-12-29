@@ -1,4 +1,4 @@
-"""Typed, read-only decoder for Tile Family level templates.
+"""Typed, read-only decoder for level templates.
 
 Only the small part of the protobuf schema required by puzzle generation is
 interpreted.  All wire fields remain available so a later rewrite can preserve

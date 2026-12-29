@@ -36,7 +36,7 @@
     "scripts/sim_core/legacy_materialization.py": "e9379f7d7230ade8a4fc862c43101eb54df4a3509ba8fbe698acae8d34feec2d",
     "scripts/sim_core/online_player_simulation.py": "0491120d22705f4ee7d3f8fe16b6d1e7c152bf01664c17c6447e6c8de7b572a1",
     "scripts/sim_core/protobuf_wire.py": "30dce5b2ded35d37eae0a6756050a54bec36a222697f2583a97df563605558e9",
-    "scripts/sim_core/template_reader.py": "0a2d0b09dfc9adb70674447ee365528cfa188667dd638b650246f2f32b35ce0b",
+    "scripts/sim_core/template_reader.py": "67ceba87e8ea09c9f2e0f2f5d4acad8cc8699fbe5e9d04b0319fc5eed436159d",
     "scripts/simulation.py": "7d4e60503db819a8d26be53a5f75f41a4bb1126175e190cac9fd4fb5f2dcec55",
     "scripts/sources.py": "e60d1402cc0d3b6658a1c9c1945885d2e5bef4ab3d5ce9ed61f016eced31fe3b",
     "scripts/statistics_trace.py": "027dfba05d25f9185e97b8616f77bfdd3b0637e1ecc6cdd9a41d3d0070dbaadc",

@@ -160,7 +160,7 @@ async function run() {
     await page.waitForURL('**/#review/' + crop.id);
     await page.locator('.crop-results [data-export-check]').check();
     await page.locator('.crop-results [data-sim]').first().click();
-    await page.locator('.original-picker summary').click();
+    await page.locator('#original-search').waitFor();
     const levelSelect=page.locator('#original');
     await page.waitForFunction(()=>document.querySelector('#original')?.options.length===4);
     assert.equal(await levelSelect.inputValue(),'');
@@ -211,6 +211,29 @@ async function run() {
     await page.waitForResponse(r => r.url().startsWith(base + 'api/state?since='));
     await panel.locator('[data-sync-status=created]').first().waitFor();
     assert.deepEqual(await fs.readdir(template).then(names => names.sort()), names);
+    await page.goto(base+'#settings');
+    await page.locator('#history-paths').fill(template);
+    await page.locator('[name=namingC]').fill('pending');
+    const panelBounds=()=>page.locator('.settings-grid').boundingBox();
+    const before=await panelBounds();
+    const scan=page.locator('#history-form button[type=submit]');
+    const dialog=page.getByRole('dialog',{name:'扫描完成'});
+    const report=await clickRequest(scan,'history');
+    await dialog.waitFor();
+    assert.ok(report.scanned>0);
+    assert.equal(await dialog.locator('.history-summary strong').first().innerText(),String(report.scanned));
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    assert.deepEqual(await panelBounds(),before);
+    assert.equal(await page.locator('[name=namingC]').inputValue(),'pending');
+    await page.locator('[data-action=show-history]').click();
+    await dialog.getByRole('button',{name:'关闭'}).click();
+    await fs.writeFile(path.join(template,'broken_m.bytes'),'invalid');
+    await clickRequest(scan,'history');
+    await dialog.getByText('无法读取 · 1 项').click();
+    await dialog.getByText(/broken_m/).waitFor();
+    await page.keyboard.press('Escape');
+    assert.deepEqual(await panelBounds(),before);
     assert.deepEqual(errors, []);
     console.log('仓库设置、候选选取、双目标预览、跳过与备份替换、裁剪模式回执均已验证。');
   } finally {

@@ -61,6 +61,12 @@ async function run(){
       assert.equal(await page.locator('[data-action=help]').count(),1);
       assert.equal(await page.locator('.top-actions [data-action=help]').count(),1);
     }
+    await find('#trials').waitFor();
+    assert.equal(await page.locator('.lab-tabs').count(),0);
+    await click('[data-item="0"]');
+    await click('[data-lab=invertItems]');
+    assert.deepEqual(await page.locator('[data-item]').evaluateAll(nodes=>nodes.map(el=>el.checked)),[true,false]);
+    await click('[data-lab=selectAll]');
     await find('#trials').fill('3');
     await checkHelp();
     assert.equal(await find('#trials').inputValue(),'3');
@@ -104,13 +110,13 @@ async function run(){
     await page.route('**/api/lab-tasks',stage);
     await click('#run-sim');
     await find('[data-lab=pause]').waitFor();
-    await click('.lab-items summary');
+    assert.equal(await page.locator('.lab-items summary').count(),0);
     await find('.sim-output [data-pressure="0"]').waitFor();
     await click('[data-pressure="0"]');
     const first=await find('.sim-output [data-pressure]').elementHandle();
     await click('[data-lab=pause]');
     await page.locator('[data-lab=pause]').filter({hasText:'继续'}).waitFor();
-    assert.equal(await find('.lab-items').evaluate(el=>el.open),true);
+    assert.ok(await find('[data-item]').isVisible());
     assert.ok(await first.evaluate(el=>el.isConnected));
     assert.ok(await find('.pressure table').isVisible());
     assert.equal(await page.locator('.sim-output [data-pressure]').count(),1);
@@ -121,7 +127,7 @@ async function run(){
     await page.unroute('**/api/lab-tasks',stage);
     assert.deepEqual(offsets.slice(-2),[1,1]);
     assert.ok(await first.evaluate(el=>el.isConnected));
-    assert.equal(await find('.lab-items').evaluate(el=>el.open),true);
+    assert.ok(await find('[data-item]').isVisible());
     assert.ok(await find('.pressure table').isVisible());
     await page.waitForFunction(()=>document.querySelectorAll('.sim-output tbody button').length===2);
     assert.deepEqual(tasks.map(t=>t.slot),[3,3]);
@@ -135,7 +141,10 @@ async function run(){
     await click('[data-lab=save]');
     await page.locator('.lab [role=status]').filter({hasText:'已保存'}).waitFor();
     await snap('tune');
-    await click('[data-lab=simulation]');
+    assert.deepEqual(await page.locator('.lab-tabs button').allTextContents(),['按规则配置','按目标消耗配置']);
+    await click('.workshop [data-action=close-board]');
+    await click('.card-actions [data-sim]');
+    await find('#trials').waitFor();
     assert.equal(await page.locator('.copy-table tbody tr').count(),10);
     await find('#trials').fill('5');
     await click('#run-sim');
@@ -143,7 +152,10 @@ async function run(){
     await click('[data-pressure="0"]');
     await page.locator('.pressure table').waitFor();
     await snap('workshop');
+    await click('.workshop [data-action=close-board]');
+    await click('.card-actions [data-configure]');
     await click('[data-lab=target]');
+    await find('#trials').fill('5');
     await checkHelp();
     await click('[data-lab=openPaste]');
     await find('.lab-paste select').selectOption('goal');
@@ -250,12 +262,18 @@ await click('.workshop [data-action=close-board]');
     await click('.top-actions [data-action=help]');
     await page.locator('#help-dialog[open] [data-section=predict][aria-current=location]').waitFor();
     await click('#guide-close');
-    await click('.original-picker summary');
+    assert.ok(await find('#original-search').isVisible());
+    assert.ok(await find('.strategy-detail').isVisible());
+    assert.equal(await page.locator('.lab-tabs,details.original-picker,details.lab-items').count(),0);
     for(const width of [1440,920,540]){
       await page.setViewportSize({width,height:960});
       const boxes=await page.locator('#original-search,#original').evaluateAll(els=>els.map(el=>el.getBoundingClientRect()));
       assert.ok(Math.abs(boxes[0].width-boxes[1].width)<1,JSON.stringify(boxes));
       if(width>600)assert.equal(boxes[0].top,boxes[1].top);
+      const positions=await page.locator('#sim-board,#lab-source,#original-search,#original').evaluateAll(els=>els.map(el=>{
+        const {x,width,height}=el.getBoundingClientRect();return [x,width,height];
+      }));
+      assert.deepEqual(positions.slice(0,2),positions.slice(2));
     }
     await page.setViewportSize({width:1440,height:960});
     await click('#inherit');

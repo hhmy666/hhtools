@@ -30,9 +30,38 @@ async function run(){
       await page.locator('[data-rule-val="'+key+'"][data-side=value]').fill(String(value));
     }
     await opt('count').waitFor();
+    assert.equal(await page.locator('#workers-hint,#tower-outside-hint').count(),0);
+    const shape=id=>page.locator('.shape-picker input[value='+id+']');
+    assert.equal(await page.locator('.shape-picker svg').count(),5);
+    for(const id of ['wide','waist','step','wings','auto']){
+      await shape(id).check();
+      assert.equal((await checkParams()).shape,id);
+    }
+    assert.equal(await page.locator('.base-area-rule .hint').count(),0);
+    for(const policy of ['fixed','random']){
+      await page.selectOption('#policy-baseArea',policy);
+      const controls=await page.locator('.base-area-rule :is(input,select)').evaluateAll(els=>els.map(e=>e.getBoundingClientRect().toJSON()));
+      assert.equal(controls.length,policy==='fixed'?2:3);
+      assert.ok(controls.slice(1).every(c=>c.x>controls[0].right&&c.y===controls[0].y&&c.height===controls[0].height));
+    }
+    await page.selectOption('#policy-baseArea','auto');
+    const layers=page.locator('.layer-stack span');
+    for(const trend of ['decrease','increase','column','hourglass']){
+      await opt('layerTrend').selectOption(trend);
+      const widths=await layers.evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().width));
+      assert.ok(widths.length>2);
+      if(trend==='decrease')assert.ok(widths[0]<widths.at(-1));
+      if(trend==='increase')assert.ok(widths[0]>widths.at(-1));
+      if(trend==='column')assert.ok(widths.every(w=>w===widths[0]));
+      if(trend==='hourglass')assert.ok(widths[1]<widths[0]&&widths[1]<widths.at(-1));
+    }
+    await opt('layerTrend').selectOption('auto');
     assert.equal(await page.locator('.source-matrix,.new-board-info').count(),0);
     for(const [width,height] of [[1910,970],[1280,800],[1366,900]]){
       await page.setViewportSize({width,height});
+      const aligned=await page.locator('.formation .shape-picker>div,.formation .region-grid,.formation select,.formation #tower-outside-normal')
+        .evaluateAll(els=>els.map(e=>e.getBoundingClientRect().left));
+      assert.ok(Math.max(...aligned)-Math.min(...aligned)<1,JSON.stringify(aligned));
       const layout=await page.evaluate(()=>{
         const rect=s=>document.querySelector(s).getBoundingClientRect();
         return [document.documentElement.scrollHeight-innerHeight,rect('.preset-panel').height-62,
@@ -73,6 +102,9 @@ async function run(){
     await opt('symmetry').selectOption('x');
     for(const [k,v] of Object.entries({a:36,b:0,layers:6,towerCount:0,towerTiles:0}))await fixed(k,v);
     await opt('normalStyle').selectOption('groups');
+    assert.equal(await page.locator('.shape-picker').count(),0);
+    const [symmetry,trend]=await Promise.all([opt('symmetry').boundingBox(),opt('layerTrend').boundingBox()]);
+    assert.ok(symmetry.y<trend.y&&symmetry.x===trend.x&&symmetry.height===trend.height&&symmetry.width===trend.width);
     await opt('groupBudget').selectOption('fixed');
     await page.locator('[data-group-tiles="0,2"]').fill('8');
     await page.locator('[data-group-tiles="1"]').fill('20');

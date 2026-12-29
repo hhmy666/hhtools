@@ -196,7 +196,7 @@ async function run(){
       const file=await wait;await file.saveAs(path.join(temp,output));return file.suggestedFilename();
     }
     const selectedFilename=await download(page.locator('[data-download="'+edited.id+'"]'),'selected.bytes');
-    await download(page.locator('[data-action="zip"]'),'delivery.zip');
+    assert.equal(await download(page.locator('[data-action="zip"]'),'delivery.zip'),'BatchLevels.zip');
     await page.locator('[data-action="confirm-export"]').click();
     const receipt=page.getByRole('dialog',{name:'导出成功'});
     await receipt.getByText('已导出 1 个模板。',{exact:true}).waitFor();

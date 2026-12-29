@@ -486,7 +486,7 @@ def existing_port(info):
             time.sleep(0.15)
 
 def main():
-    parser = argparse.ArgumentParser(description='Tile Family 批量造关工具')
+    parser = argparse.ArgumentParser(description='批量造关工具')
     parser.add_argument('--port',type=int,default=0)
     parser.add_argument('--data',type=Path,help='保存批次、历史记录和设置的数据目录')
     parser.add_argument('--desktop',action='store_true',help='跟随网页退出，不主动打开浏览器')

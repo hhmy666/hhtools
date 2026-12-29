@@ -7,6 +7,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent / 'scripts'))
 import board_codec
 import engine
+import remodel
 from batch_store import verified_bytes
 
 
@@ -24,6 +25,16 @@ class RemodelTests(unittest.TestCase):
     def setUp(self):
         self.raw = fixture('hr0029_m.bytes')
         self.source = board_codec.decode(self.raw)
+
+    def test_ratio_bounds(self):
+        bounds = dict(low=20, high=25)
+        self.assertTrue(remodel.within(bounds, 20, 100))
+        self.assertFalse(remodel.within(bounds, 25, 100))
+        self.assertFalse(remodel.within(bounds, 19, 100))
+        self.assertTrue(remodel.within(dict(low=0, high=0), 0, 100))
+        self.assertFalse(remodel.within(dict(low=0, high=0), 1, 100))
+        with self.assertRaises(ValueError):
+            remodel.interval(dict(low=25, high=25))
 
     def build(self, kind, **settings):
         mode = 'B' if kind == 'global' else 'A'

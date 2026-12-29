@@ -1,5 +1,5 @@
 import {workshop} from './workshop.js';
-import {layoutFields,layoutWords,regionText,countFields,directionNames,centerOnly} from './layout-fields.js';
+import {layoutFields,shapePicker,layoutWords,regionText,countFields,directionNames,centerOnly} from './layout-fields.js';
 import {createPresetPanel} from './presets.js';
 import {createRepositorySync,syncDestinations} from './repository-sync.js';
 import { showGuide } from './help.js';
@@ -12,6 +12,7 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const iconPaths = {
+  eye:'<path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>',
   crop:'<path d="M5 3v14a2 2 0 0 0 2 2h14M3 5h14a2 2 0 0 1 2 2v14"/>',
   move:'<path d="M12 2v20M2 12h20m-20 0 3-3m-3 3 3 3m17-3-3-3m3 3-3 3M12 2 9 5m3-3 3 3m-3 17-3-3m3 3 3-3"/>',layers:'<path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/>',
   plus:'<path d="M12 5v14M5 12h14"/>', queue:'<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
@@ -41,7 +42,7 @@ const params = {
   baseArea:{name:'底座面积',unit:'格',step:4,min:4,max:360,default:96},
   towerRatio:{name:'塔牌占比',unit:'%',step:1,min:0,max:100,default:20}
 };
-const policyNames = {auto:'自动',keep:'保持',fixed:'指定值',increase:'增加',decrease:'减少',random:'随机区间'};
+const policyNames = {auto:'自动',keep:'保持原值',fixed:'指定值',increase:'增加',decrease:'减少',random:'随机区间'};
 const data = {sources:[],jobs:[],settings:{}};
 const sessionWarnings=new Set();
 function warnSession(action,error){
@@ -134,10 +135,12 @@ function rememberModePage(){
   if(view==='export'&&!deliveryScope)return;
   modePages[mode]={hash:location.hash,state:history.state};
 }
-function captureConfigScroll(){
+function captureConfigView(){
   const panel=$('#params-panel'),list=configList(),presets=$('.preset-list');
   if($('.view-config')?.dataset.configMode!==mode)return;
   const state=configViews[mode]??={};
+  const advanced=panel?.querySelector('[data-advanced]');
+  if(advanced)state.advancedOpen=advanced.open;
   if(panel)state.paramsTop=panel.scrollTop;
   if(list){state.listTop=list.scrollTop;state.listLeft=list.scrollLeft;}
   if(presets)state.presetTop=presets.scrollTop;
@@ -151,7 +154,7 @@ function resetConfigPreview(sourceId=''){
 }
 function switchMode(next){
   if(mode===next)return;
-  captureConfigScroll();
+  captureConfigView();
   importDrafts[mode]={importTab,uploadFiles,idInput,importIssue};
   Object.assign(configViews[mode]??={}, {shownSource,scope,sourceLayer,sourceOnly,preflight,returnContext});
   const saved=importDrafts[next]||{}, configView=configViews[next]||{};
@@ -189,7 +192,7 @@ function note(message,error=false,source='') {
   box.dataset.source=source;box.textContent=message; box.classList.toggle('error',error);
   notificationTimer=setTimeout(()=>{box.textContent='';},error?11000:5000);
 }
-const minimumApiVersion=45;
+const minimumApiVersion=46;
 async function requireCurrentService(){
   if(!stateCursor)await syncTail;
   if(Number(data.apiVersion||0)<minimumApiVersion)throw new Error('请重新启动批量造关工具并刷新页面，以使用新版后台。');
@@ -473,33 +476,26 @@ function showEstimates(rows){
     const status=row?.skip?'已满足':message?'参数冲突':row?'可处理':'';
     tr.dataset.status=status;
     const cell=$('[data-preflight-status]',tr);
-    cell.textContent=message&&tr.querySelector('[data-structure]')?message:status||'计算中…';
+    cell.textContent=status||'计算中…';
     cell.classList.toggle('error-text',status==='参数冲突');
     cell.title=message;
     const old=sourceById(tr.dataset.sourceRow)?.metrics;
-    $('[data-estimate]',tr).textContent=v?`${old?.count} → ${v.total} 张`:'—';
-    $('[data-ratio]',tr).textContent=v?`${old?.towerRatio}% → ${(v.tower*100/v.total).toFixed(1)}%`:'';
+    const ratio=n=>Number(n).toFixed(1)+'%';
+    $('[data-estimate]',tr).textContent=v?`${old.count} → ${v.total}`:old.count;
+    $('[data-ratio]',tr).textContent=v?`${ratio(old.towerRatio)} → ${ratio(v.tower*100/v.total)}`:ratio(old.towerRatio);
     if(tr.dataset.sourceRow===shownSource){
       const summary=$('#plan-summary');
-      summary.textContent=message||(v?`预计 ${v.total} 张 · A ${v.a} / B ${v.b}${v.structureCount!=null?` · 结构块 ${v.structureCount} 张`:""} · 塔牌 ${v.tower} 张（${(100*v.tower/v.total).toFixed(1)}%）`:'');
+      summary.textContent=srcName(shownSource)+' · '+(message||(v?`预计 ${v.total} 张 · A ${v.a} / B ${v.b}${v.structureCount!=null?` · 结构块 ${v.structureCount} 张`:""} · 塔牌 ${v.tower} 张（${(100*v.tower/v.total).toFixed(1)}%）`:''));
       summary.classList.toggle('error-text',status==='参数冲突');
     }
   }
   updateEstimateSummary(rows);
   filterSources();
 }
-function showWorkers(target){
-  const hint=$('#workers-hint');
-  if(!hint)return;
-  const auto=draft().workers==='auto',limit=auto?data.settings.maxWorkers:Number(draft().workers);
-  const workers=Math.min(limit||1,Math.max(0,Number(target)||0));
-  hint.textContent=workers?(auto?'自动':'本批')+'预计最多并行 '+workers+' 个进程':'暂无可生成的候选';
-}
 function updateEstimateSummary(rows){
   const usable=rows.filter(row=>!row.skip&&!row.errors?.length);
   const target=usable.reduce((n,row)=>n+Number((draft().plans[row.sourceId]||draft()).count),0);
   $('#target-count').textContent=target+' 个';
-  showWorkers(target);
   $('#plan-counts').textContent=(draft().planFilter?'按整批生成 · ':'')+'可处理 '+usable.length+' · 已满足 '+rows.filter(row=>row.skip).length+' · 参数冲突 '+rows.filter(row=>row.errors?.length).length;
   if(rows.length&&!submittingDrafts.has(draft())&&generatingRoute!==routeRevision)$('#generate').disabled=!usable.length||!canGenerate();
 }
@@ -562,8 +558,9 @@ function ruleRow(k,p) {
     if(['random','range'].includes(r.mode))policies.push([r.mode,'按整数目标抽取（旧方案）']);
   }
   const relative=['increase','decrease'].includes(r.mode);
-  let input=`<span class="hint">${k==='baseArea'||k==='towerTiles'?'按已选参数计算':mode==='C'?`默认约 ${p.default} ${p.unit}`:'按源模板计算'}</span>`;
-  if(r.mode==='keep')input='<span class="hint">保留来源数值</span>';
+  const derived=k==='baseArea'||k==='towerTiles';
+  if(mode==='C'&&!derived)policies.find(([id])=>id==='auto')[1]=`自动（约 ${p.default} ${p.unit}）`;
+  let input='';
   if(['random','range'].includes(r.mode)||relative) input=`<div class="range">${numberInput(k,'min',r.min,p,relative?0:p.min)} 至 ${numberInput(k,'max',r.max,p,relative?0:p.min)}</div>`;
   else if(r.mode!=='auto'&&r.mode!=='keep') input=`<div class="range">${numberInput(k,'value',r.value,p,relative?0:p.min)}<small>${p.unit}</small></div>`;
   if(k==='towerRatio'){
@@ -658,6 +655,16 @@ function importSummary(receipt){
     ${receipt.errors.length?`<details><summary>查看失败项（${receipt.errors.length}）</summary>
       <ul>${receipt.errors.map(item=>`<li><strong>${esc(item.name)}</strong> · ${esc(item.error)}</li>`).join('')}</ul></details>`:''}</section>`;
 }
+function scopeHeader(d,sources,src){
+  const name=esc(src.name);
+  const badge=scope?name:`${sources.filter(s=>!d.plans[s.id]).length} 个模板`;
+  return `<header class="scope-heading">
+    <h3>${icon(scope?'file':'layers')}${scope?'单独方案':'统一方案'}</h3>
+    <span class="scope-badge" title="${badge}">${badge}</span>
+    <button class="inline-action" data-action="${scope?'batch-scope':'single-scope'}" title="${scope?'返回统一方案':'仅改 '+name}">
+      <span>${scope?'返回统一方案':'仅改 '+name}</span>${icon('arrow')}</button>
+  </header>`;
+}
 function config(){
   const d=draft(),p=activePlan(),sources=selectedSources();
   const imported=importSummary(d.importReceipt);
@@ -672,69 +679,69 @@ function config(){
       </section><div class="submit-strip panel"><div><strong>已选 <span id="process-count">${expected()}</span> 个模板</strong><small id="pure-crop-hint">纯削先裁掉虚线框外的牌，再局部对齐和修补。一键处理会尝试旋转阵型、调整塔的位置和朝向，尽量少删牌。</small></div><div class="actions"><button class="secondary" data-action="pure-crop" id="pure-crop" aria-describedby="pure-crop-hint" ${canGenerate()?'':'disabled'}>去纯削</button><button class="primary" data-action="generate" id="generate" aria-describedby="pure-crop-hint" ${canGenerate()?'':'disabled'}>一键处理 ${icon('arrow')}</button></div></div>`;
   }
   if(stateCursor&&!sources.some(s=>s.id===shownSource))shownSource=sources[0]?.id||'';
-  const src=sourceById(shownSource),m=src?.metrics||{},locks=d.locks[shownSource]||[];
+  const src=sourceById(shownSource);
   const sel=(k,name,values)=>`<label class="field"><span id="option-label-${k}">${name}</span><select data-option="${k}" aria-labelledby="option-label-${k}">${opts(values,p[k])}</select></label>`;
   const num=(k,name,placeholder='自动',bounds='step="1"')=>`<label class="field">${name}<input type="number" ${bounds} data-option="${k}" value="${esc(p[k])}" placeholder="${esc(placeholder)}"></label>`;
   const r=p.remodel,global=r?.kind==='global',preserving=r&&!global;
   const form=r&&controls(r,esc,opts),fixedTowers=global&&['locked','remove'].includes(r.towers);
+  const runFields=`<div class="fields"><label class="field">${mode==='C'?'候选数量':'每模板候选数量'}<input type="number" min="1" max="500" step="1" required data-option="count" value="${esc(p.count)}"></label>
+  <label class="field">并行工作进程<select id="batch-workers">${opts([['auto','自动'],...Array.from({length:data.settings.maxWorkers||1},(_,i)=>[i+1,(i+1)+' 个'])],d.workers)}</select></label></div>`;
   const showAdvanced=global||Boolean(form?.advanced);
   const displayRow=s=>{
     const custom=d.plans[s.id],id=esc(s.id),m=s.metrics;
-    if(preserving)return `<tr data-source-row="${id}" class="${shownSource===s.id?'chosen-row':''}">
+    if(r)return `<tr data-source-row="${id}" class="${shownSource===s.id?'chosen-row':''}">
       <td><button class="inline-action" data-config-source="${id}" aria-pressed="${shownSource===s.id}">${esc(s.name)}</button>
-        <small>${m.count} 张 · A ${m.a} / B ${m.b}${structureLine(m)} · ${m.towerCount} 座塔 · 非塔 ${m.layers} 层</small>
-        <details data-structure="${id}"><summary>结构明细</summary><p class="hint">读取中…</p></details></td>
-      <td>${Number(m.towerRatio).toFixed(1)}%</td>
-      <td><span data-plan-owner>${custom?'单独方案':'使用批次默认'}</span> · <span data-source-count="${id}">${esc((custom||d).count)}</span> 个候选
-        <small><span data-estimate></span> <span data-ratio></span></small>
-        <small data-preflight-status="${id}">计算中…</small></td>
-      <td><button class="table-action" data-preview="${id}">查看原模板</button><button class="table-action" data-individual>单独设置</button></td></tr>`;
+        <details data-structure="${id}"><summary>${m.towerCount} 塔 · 非塔 ${m.layers} 层</summary>
+          <small>A ${m.a} / B ${m.b}${structureLine(m)}</small><p class="hint">读取中…</p></details></td>
+      <td data-ratio>${Number(m.towerRatio).toFixed(1)}%</td><td data-estimate>${m.count}</td>
+      <td><span data-plan-owner>${custom?'单独方案':'统一方案'}</span><small><span data-source-count="${id}">${esc((custom||d).count)}</span> 个候选</small></td>
+      <td data-preflight-status="${id}">计算中…</td>
+      <td><div class="source-actions"><button title="${global?'查看原模板与锁定位置':'查看原模板'}" aria-label="查看原模板 ${esc(s.name)}" data-preview="${id}">${icon('eye')}</button>
+      <button title="单独设置" aria-label="单独设置 ${esc(s.name)}" data-individual>${icon('settings')}</button></div></td></tr>`;
     return `<tr data-source-row="${esc(s.id)}" class="${shownSource===s.id?'chosen-row':''}">
-    <td><button class="inline-action" data-config-source="${esc(s.id)}" aria-pressed="${shownSource===s.id}">${esc(s.name)}</button><small data-plan-owner>${r?(custom?'单独方案':'统一方案'):esc(metricLine(s.metrics))}</small></td>
-    <td>${r?'<span data-estimate>—</span><small data-ratio></small>':custom?'单独方案':'统一方案'}</td>
-    <td data-source-count="${esc(s.id)}">${esc((custom||d).count)}</td><td data-preflight-status="${esc(s.id)}">${r?'计算中…':'已配置'}</td></tr>`;};
+    <td><button class="inline-action" data-config-source="${esc(s.id)}" aria-pressed="${shownSource===s.id}">${esc(s.name)}</button><small data-plan-owner>${esc(metricLine(s.metrics))}</small></td>
+    <td>${custom?'单独方案':'统一方案'}</td>
+    <td data-source-count="${esc(s.id)}">${esc((custom||d).count)}</td><td data-preflight-status="${esc(s.id)}">已配置</td></tr>`;};
   const seedField=`<label class="field">批次随机种子<input type="text" maxlength="120" data-option="seed" placeholder="自动生成" value="${esc(d.seed)}"></label>`;
-  return rail('config')+heading(r?entries[entryOf(d.remodel)][0]:'配置成品方案',r||mode==='C'?'':modes[mode].name+' · 先设置批次统一方案，再按需调整单个模板。',returnContext?`<button class="secondary" data-action="return-candidates">返回${returnContext.view==='export'?'验证导出':'候选列表'}</button>`:`<button class="secondary" data-action="back-entry">${mode==='C'?'重新配置':'返回导入'}</button>`)+
+  const back=returnContext?`<button class="secondary" data-action="return-candidates">返回${returnContext.view==='export'?'验证导出':'候选列表'}</button>`:`<button class="secondary" data-action="back-entry">${mode==='C'?'重新配置':'返回导入'}</button>`;
+  return rail('config')+heading(r?entries[entryOf(d.remodel)][0]:'配置成品方案',r||mode==='C'?'':modes[mode].name+' · 先设置批次统一方案，再按需调整单个模板。',back)+
   `${r?`<div class="remodel-tools">${imported}
     <details class="saved-plans" ${$('.saved-plans')?.open?'open':''}><summary>自定义配置</summary>${presetPanel.html()}</details></div>`:mode==='C'?presetPanel.html():`${imported}<section class="panel batch-line"><small>批次统一方案</small><strong>${esc(compactPlan(d))}</strong><button class="inline-action" data-action="batch-scope">${icon('settings')} 编辑统一方案</button></section>
   ${presetPanel.html()}`}
-  <div class="config-work ${mode==='C'?'scratch-work':preserving?'remodel-work preserve-work':r?'remodel-work':''}">${mode==='C'?'':`<div class="panel source-matrix"><div class="panel-title plan-filter"><h3>${preserving?'模板清单':'生成清单'} <small>${sources.length} 个模板</small></h3>${r?`<select id="plan-filter" aria-label="按处理状态筛选">${opts([['','全部状态'],...['可处理','已满足','参数冲突'].map(k=>[k,k])],d.planFilter||'')}</select>`:''}</div>
-  <div class="table-wrap config-source-list"><table><thead><tr><th>模板</th>${preserving?'<th>原塔占比</th><th>当前方案</th><th>操作</th>':`<th>${r?'预计总量 / 塔占比':'成品方案'}</th><th>目标候选</th><th>状态</th>`}</tr></thead><tbody>${sources.map(displayRow).join('')}</tbody></table></div>
+  <div class="config-work ${mode==='C'?'scratch-work':r?'remodel-work preserve-work':''}">${mode==='C'?'':`<div class="panel source-matrix"><div class="panel-title plan-filter"><h3>${r?'模板清单':'生成清单'} <small>${sources.length} 个模板</small></h3>${r?`<select id="plan-filter" aria-label="按处理状态筛选">${opts([['','全部状态'],...['可处理','已满足','参数冲突'].map(k=>[k,k])],d.planFilter||'')}</select>`:''}</div>
+  <div class="table-wrap config-source-list"><table><thead><tr><th>模板</th>${r?'<th>塔占比</th><th>总牌量</th><th>方案</th><th>状态</th><th>操作</th>':`<th>成品方案</th><th>目标候选</th><th>状态</th>`}</tr></thead><tbody>${sources.map(displayRow).join('')}</tbody></table></div>
   ${r?'<div id="plan-empty" hidden>没有符合条件的模板</div>':''}
-  ${preserving?'<p id="plan-summary" role="status"></p>':src?`<div class="source-preview">${r?'<p id="plan-summary" role="status"></p>':''}<h3>原模板 <span class="break">${esc(src.name)}</span></h3><p class="hint">${esc(metricLine(m))}</p>
-  <p class="hint" id="source-composition"></p><div class="board-controls"><label>显示方式<select id="source-display">${opts([['all','显示至当前层'],['only','仅看当前层']],sourceOnly?'only':'all')}</select></label><div><span class="hint">当前层</span><div class="actions"><button class="secondary" data-source-shift="-1">上一层</button><input id="source-z" type="range" min="0" max="${Math.max((m.layers||1)-1,0)}" value="${sourceLayer<0?Math.max((m.layers||1)-1,0):sourceLayer}" aria-label="源模板显示层"><small id="source-z-label"></small><button class="secondary" data-source-shift="1">下一层</button></div></div></div>
-  ${mode==='B'?`<p class="hint">点击棋盘上的普通牌锁定位置，再次点击解锁。 <b id="lock-count">已锁 ${locks.length} 张</b> <button class="inline-action" data-action="clear-locks">清除锁定</button></p>`:''}
-  <div class="config-canvas"><canvas id="source-canvas" tabindex="0" aria-label="原模板 ${esc(src.name)}，可按层查看"></canvas></div></div>`:
+  ${r?'<p id="plan-summary" role="status"></p>':src?sourcePreview(src):
   ''}</div>`}
   <section class="panel plan-editor" id="params-panel">
-  ${mode==='C'?'<div class="scratch-column">':r&&src?`<div class="segments scope-tabs" role="group" aria-label="编辑范围">
-    <button data-action="batch-scope" aria-pressed="${!scope}" class="${!scope?'selected':''}">统一方案（${sources.filter(s=>!d.plans[s.id]).length}）</button>
-    <button data-action="single-scope" aria-pressed="${!!scope}" class="${scope?'selected':''}" title="仅 ${esc(src.name)}">仅 ${esc(src.name)}</button></div>
-    <button class="inline-action" data-action="inherit" ${scope&&d.plans[scope]?'':'hidden'}>恢复使用统一方案</button>`:`
+  ${mode==='C'?'<div class="plan-column">':r&&src?scopeHeader(d,sources,src):`
   <div class="panel-title"><small>${scope?'当前模板方案':'批次统一方案'}</small><h3>${scope?esc(srcName(scope)):'默认成品方案'}</h3></div>
   ${src?`<label class="field">编辑范围<select id="scope-select">${opts([['','批次统一方案'],[shownSource,'仅 '+src.name]],scope)}</select></label>${scope?'<button class="inline-action" data-action="inherit">恢复使用统一方案</button>':''}`:''}`}
-  <div class="fields"><label class="field">${mode==='C'?'候选数量':'每模板候选数量'}<input type="number" min="1" max="500" step="1" required data-option="count" value="${esc(p.count)}"></label>
-  <label class="field">并行工作进程<select id="batch-workers" aria-describedby="workers-hint">${opts([['auto','自动'],...Array.from({length:data.settings.maxWorkers||1},(_,i)=>[i+1,(i+1)+' 个'])],d.workers)}</select></label></div>
-  <small id="workers-hint"></small>
+  ${mode==='C'||r?'':runFields}
   ${r?form.basic+(global&&r.totalMode==='ab'?'<div class="rules">'+['a','b'].map(k=>ruleRow(k,params[k])).join('')+'</div>':'')+
     `<div class="remodel-fields">${sel('structureMode','结构块',[['keep','保留原位'],['shuffle','随阵型重排'],['custom','指定组数并重排']])}${seedField}</div>
-    <div data-structure-groups ${p.structureMode==='custom'?'':'hidden'}><label class="field">C 到 N 各自组数（每组 3 张）<input data-option="structureGroups" value="${esc(p.structureGroups)}" placeholder="1,1,1,0,0,0,0,0,0,0,0,0"></label><small>填 1 个数统一设置全部 12 种，或依次填 12 个组数。保持预计总量，先扣 A 再扣 B，减少的结构块补回 A。</small></div>`+
-    (showAdvanced?`<details class="remodel-advanced" data-advanced ${d.expanded?'open':''}><summary>高级配置</summary>${form.advanced}`:''):''}
-  ${preserving?'':`<h4>数量与塔</h4>${mode!=='C'&&!global?sel('quantityMode','数量模式',[['combined','塔与普通牌同时调'],['ordinaryOnly','只增删普通 A/B'],['preserveTotal','总量守恒改塔']]):''}
+    <div data-structure-groups ${p.structureMode==='custom'?'':'hidden'}><label class="field">C 到 N 各自组数（每组 3 张）<input data-option="structureGroups" value="${esc(p.structureGroups)}" placeholder="1,1,1,0,0,0,0,0,0,0,0,0"></label><small>填 1 个数统一设置全部 12 种，或依次填 12 个组数。保持预计总量，先扣 A 再扣 B，减少的结构块补回 A。</small></div>${runFields}`+
+    (scope?`<button class="inline-action" data-action="inherit" ${d.plans[scope]?'':'hidden'}>清除单独设置</button>`:'')+
+    (showAdvanced?`<details class="remodel-advanced" data-advanced ${configViews[mode]?.advancedOpen?'open':''}><summary>高级配置</summary>${form.advanced}`:''):''}
+  ${preserving?'':`${global?'<div class="plan-column">':''}<h4>数量与塔</h4>${mode!=='C'&&!global?sel('quantityMode','数量模式',[['combined','塔与普通牌同时调'],['ordinaryOnly','只增删普通 A/B'],['preserveTotal','总量守恒改塔']]):''}
   <div class="rules">${(global?['layers',...(fixedTowers?[]:[...(r.towers==='count'?[]:['towerCount']),'towerTiles','towerRatio'])]:['a','b','layers','towerCount','towerTiles','towerRatio']).map(k=>ruleRow(k,params[k])).join('')}</div>
-  ${mode==='C'?`${seedField}</div><div class="scratch-column">`:''}
-  <h4>阵型与逐层面积</h4><div class="fields three-fields">
+  ${mode==='C'?`<h4>生成设置</h4>${runFields}${seedField}`:''}
+  ${mode==='C'||global?'</div>':''}
+  <div class="plan-column formation">
+  <h4>阵型与逐层面积</h4>
+  ${!p.normalStyle||p.normalStyle==='auto'?shapePicker(p.shape):''}
+  <div class="fields">
   ${sel('symmetry','非塔对称方式',[['auto','自动选择'],['x','左右对称'],['y','上下对称'],['center','中心对称'],['both','双轴对称']])}
-  ${(!p.normalStyle||p.normalStyle==='auto')?sel('shape','外轮廓风格',[['auto','自动选择'],['wide','宽底'],['waist','收腰'],['step','阶梯'],['wings','分翼']]):''}
   ${sel('layerTrend','逐层牌量分布',Object.entries(profiles))}
   </div><div id="layer-chart"></div><div id="layer-inputs"></div>${layoutFields(p,sel,num,esc,ruleRow('baseArea',params.baseArea),mode==='C'||global?'':`<label class="check"><input type="checkbox" id="lock-towers" ${p.lockTowers?'checked':''}>锁定源塔坐标、层高与方向</label>`,fixedTowers)}
-  ${mode!=='C'?`<div class="fields">${num('widthDelta','整体宽度增减（半格）','0 表示保持')}${num('heightDelta','整体高度增减（半格）','0 表示保持')}</div>
+  ${mode!=='C'?`<div class="fields">${num('widthDelta','宽度增减 (半格)','0 表示保持')}${num('heightDelta','高度增减 (半格)','0 表示保持')}</div>
     <h4>指定非塔层变化</h4><p class="hint">相对源模板填写增减，0 为保持，留空为不限。</p>
     ${p.layerTargets.map((r,i)=>`<div class="layer-target"><div class="fields">${[['layer','层号'],['visibleDelta','可见面积增减'],['widthDelta','宽度增减'],['heightDelta','高度增减']].map(([key,title])=>`<label class="field">${title}<input type="number" data-target-key="${key}" data-target-row="${i}" step="1" ${key==='layer'?'min="1" required':''} value="${esc(r[key]??'')}"></label>`).join('')}</div><button class="inline-action" data-remove-target="${i}">移除此层</button></div>`).join('')}
     <button class="secondary" data-action="add-target">${icon('plus')} 添加层目标</button>`:''}
+  </div>
   ${mode==='A'?`<h4>局部搬牌验收</h4><div class="fields three-fields">${num('aMinOutline','最低轮廓变化（%）','默认 15','min="0" max="100" step="any"')}${num('aMinHighlight','最少高亮变化（张）','默认 4','min="0" step="1"')}${num('aMinReveal','后续揭露变化（%）','默认 5','min="0" max="100" step="any"')}</div>`:''}
   `}
-  ${mode==='C'?'</div>':r?'':seedField}${showAdvanced?'</details>':''}</section></div>
+  ${mode==='C'||r?'':seedField}${showAdvanced?'</details>':''}</section></div>
   <div class="submit-strip panel"><div><strong>${mode==='C'?'从零构造':sources.length+' 个模板'} · <span id="target-count">${expected()} 个</span>候选</strong>${r?'<small id="plan-counts">正在检查清单…</small>':mode==='C'?'<small data-preflight-status="" role="status">已配置</small>':'<small>提交前检查各模板的参数冲突</small>'}</div><div class="actions"><button class="secondary" data-action="preflight">检查参数</button><button class="primary" data-action="generate" id="generate" ${canGenerate()?'':'disabled'}>确认清单并生成 ${icon('arrow')}</button></div></div>`;
 }
 function expected() {const d=draft();if(mode==='D')return cropSourceIds().length;return mode==='C'?Number(d.count)||0:[...d.sourceIds].reduce((n,id)=>n+Number(d.plans[id]?.count??d.count),0);}
@@ -755,7 +762,6 @@ function updateSummary() {
   if($('#selected-source-count')) $('#selected-source-count').textContent=draft().sourceIds.size+' 个';
   if($('#target-count')){
     $('#target-count').textContent=expected()+' 个';
-    showWorkers(expected());
     if($('.batch-line strong'))$('.batch-line strong').textContent=compactPlan(draft());
     for(const cell of $$('[data-source-count]'))cell.textContent=(draft().plans[cell.dataset.sourceCount]||draft()).count;
   }
@@ -846,28 +852,39 @@ function pack(d=activePlan()) {
   return result;
 }
 function historyResult(){
-  if(historyBusy)return '正在读取目录和子目录中的模板…';
-  if(!historyReport)return '';
   if(historyReport.error)return `<p class="error-text">${esc(historyReport.error)}</p>`;
   const r=historyReport,matches=(r.matches||[]).slice(0,50),errors=(r.errors||[]).slice(0,50);
   const failed=r.errorCount??errors.length;
-  return `<div class="history-summary"><strong>扫描完成</strong><span>读取 ${esc(r.scanned)} 项 · 新增 ${esc(r.added)} 项 · 重复 ${esc(r.duplicate)} 项${failed?' · 失败 '+esc(failed)+' 项':''}</span></div>
+  return `<div class="history-summary">${[['读取',r.scanned],['新增',r.added],['重复',r.duplicate],['失败',failed]].map(([label,count])=>`<div>${label}<strong>${esc(count)}</strong></div>`).join('')}</div>
     ${r.matches?.length?`<details class="history-details"><summary>相同阵型 · ${esc(r.matchCount??r.matches.length)} 项</summary><dl>${matches.map(m=>`<dt>${esc(m.path)}</dt><dd>${esc(m.matchedPath)}</dd>`).join('')}</dl>${r.matchCount>matches.length?`<small>显示前 ${matches.length} 项</small>`:''}</details>`:''}
     ${failed?`<details class="history-details"><summary>无法读取 · ${esc(failed)} 项</summary>${errors.map(e=>`<p>${esc(e.name)} · ${esc(e.error)}</p>`).join('')}${failed>errors.length?`<small>显示前 ${errors.length} 项</small>`:''}</details>`:''}
     ${r.matchCount>matches.length||failed>errors.length?'<button class="inline-action" data-action="download-history">下载完整扫描结果</button>':''}`;
+}
+function showHistory(){
+  if(!historyReport||historyBusy||$('dialog[open]'))return;
+  const title=historyReport.error?'扫描失败':'扫描完成';
+  const {host}=openHost(title);
+  host.classList.add('compact-dialog');
+  host.innerHTML=`<div class="dialog-heading"><h2>${title}</h2><button class="icon-button" aria-label="关闭" data-action="close-board">${icon('close')}</button></div>
+    <div id="history-result">${historyResult()}</div>`;
+  host.querySelector('button').focus();
+}
+function historyActions(){
+  return `<button type="submit" class="secondary" ${historyBusy?'disabled':''}>${historyBusy?'扫描中…':'扫描并登记'}</button>
+    <button type="button" class="inline-action" data-action="show-history" ${!historyReport||historyBusy?'hidden':''}>查看上次结果</button>`;
 }
 function settingsPage(){
   const s=data.settings;
   const path=(name,label,value,kind,required=false)=>`<label class="field">${label}<span class="path-control"><input name="${name}" form="settings-form" ${required?'required':''} value="${esc(value)}" placeholder="输入本机绝对路径"><button type="button" class="secondary" data-pick-dir="${kind}" data-field="${name}">选择目录</button></span></label>`;
   const paths=historyDraft??(s.historyPaths||[]).join('\n');
-  return heading('设置','配置模板来源、仓库同步目录与导出规则。')+`<div class="settings-grid"><div class="settings-source"><section class="panel stack"><h3>本地仓库</h3>${path('repo','模板仓库目录',s.repo,'repo')}<small>按 ID 导入和同步成品都使用此目录。</small>
+  return heading('设置','')+`<div class="settings-grid"><div class="settings-source"><section class="panel stack"><h3>本地仓库</h3>${path('repo','模板仓库目录',s.repo,'repo')}
     ${path('csv','CSV 配置目录',s.csv||'','csv')}<small>留空使用示例配置，仅供体验。正式模拟和写表请选本机项目 CSV 目录。</small>
     ${path('tileRepo','Tile 关卡编辑器模板目录',s.tileRepo,'tileRepo')}<small>选择 Tile/Assets/Resources/TileMatchLevelData 或包含它的仓库根目录。</small>
     <fieldset class="sync-defaults"><legend>默认勾选的同步目标</legend>
     ${syncDestinations.map(t=>`<label class="check"><input type="checkbox" name="defaultSyncTargets" form="settings-form" value="${t.id}" ${s.defaultSyncTargets?.includes(t.id)?'checked':''}>${t.label}</label>`).join('')}</fieldset></section>
     <section class="panel stack"><h3>历史模板登记</h3><p class="hint">可添加模板仓库或历史输出目录，连同子目录一起查重。已登记 <b id="history-count">${esc(data.historyCount??0)}</b> 个指纹。</p>
     <form class="stack" id="history-form"><label class="field">扫描目录<textarea id="history-paths" name="paths" rows="3" required placeholder="每行一个目录的绝对路径">${esc(paths)}</textarea></label>
-    <div class="actions"><button type="button" class="secondary" data-action="pick-history">添加目录</button><button type="submit" class="secondary" ${historyBusy?'disabled':''}>扫描并登记</button></div></form><div id="history-result" role="status">${historyResult()}</div></section></div>
+    <div class="actions"><button type="button" class="secondary" data-action="pick-history">添加目录</button><span class="history-actions">${historyActions()}</span></div></form></section></div>
     <form id="settings-form" class="panel stack"><h3>命名与导出</h3>${Object.entries(modes).map(([k,m])=>`<label class="field">${k==='A'?'塔占比修改与增加 A/B Tile':k==='B'?'全局重排':m.name}默认命名规则<input name="naming${k}" value="${esc(s.namingRules?.[k]||'')}" placeholder="使用候选名"></label>`).join('')}
     <small>${namingHint}</small>${path('output','默认导出目录',s.output,'output',true)}</form></div>
     <div class="end-actions"><button class="primary" type="submit" form="settings-form">保存设置</button></div>`;
@@ -1195,7 +1212,7 @@ function render() {
   }
   hideWarnings();
   const sameConfig=view==='config'&&same?.dataset.configMode===mode;
-  if(sameConfig)captureConfigScroll();
+  if(sameConfig)captureConfigView();
   const exportLists=same&&view==='export'?$$('#crop-receipt,#export-files'):[];
   if(view==='progress'||view==='review'&&filters.job){
     const activeJob=jobById(view==='review'?filters.job:currentJob);
@@ -1261,7 +1278,7 @@ function navigate(next,k,inspectCompleted=false,resumeState=null) {
 function route(restored=null,initialExportChecks=null) {
   routeRevision++;
   if($('#board-host [data-preset-detail]'))closeBoard();
-  if(view==='config')captureConfigScroll();
+  if(view==='config')captureConfigView();
   const [v,encoded]=location.hash.slice(1).split('/');
   let k=decodeURIComponent(encoded||'');
   const saved=history.state?.exportDraft;
@@ -1716,10 +1733,17 @@ document.addEventListener('toggle',async event=>{
     if(details.isConnected)describeSource(node,id,board);
   }catch(error){node.textContent=error.message;}
 },true);
+function sourcePreview(src){
+  const m=src.metrics,locks=draft().locks[src.id]||[];
+  return `<div class="source-preview"><h3>原模板 <span class="break">${esc(src.name)}</span></h3><p class="hint">${esc(metricLine(m))}</p>
+  <p class="hint" id="source-composition"></p><div class="board-controls"><label>显示方式<select id="source-display">${opts([['all','显示至当前层'],['only','仅看当前层']],sourceOnly?'only':'all')}</select></label><div><span class="hint">当前层</span><div class="actions"><button class="secondary" data-source-shift="-1">上一层</button><input id="source-z" type="range" min="0" max="${Math.max((m.layers||1)-1,0)}" value="${sourceLayer<0?Math.max((m.layers||1)-1,0):sourceLayer}" aria-label="源模板显示层"><small id="source-z-label"></small><button class="secondary" data-source-shift="1">下一层</button></div></div></div>
+  ${mode==='B'?`<p class="hint">点击棋盘上的普通牌锁定位置，再次点击解锁。 <b id="lock-count">已锁 ${locks.length} 张</b> <button class="inline-action" data-action="clear-locks">清除锁定</button></p>`:''}
+  <div class="config-canvas"><canvas id="source-canvas" data-source-id="${esc(src.id)}" tabindex="0" aria-label="原模板 ${esc(src.name)}，可按层查看"></canvas></div></div>`;
+}
 async function paintSource(){
   const canvas=$('#source-canvas');if(!canvas)return;
-  const id=shownSource,board=await loadBoard(id).catch(err=>{if(canvas.isConnected)note(err.message,true);return null;});
-  if(!board||!canvas.isConnected||id!==shownSource)return;
+  const id=canvas.dataset.sourceId,board=await loadBoard(id).catch(err=>{if(canvas.isConnected)note(err.message,true);return null;});
+  if(!board||!canvas.isConnected)return;
   const max=Math.max(0,...board.tiles.map(t=>t.z)),slider=$('#source-z');
   if(sourceLayer<0||sourceLayer>max)sourceLayer=max;
   slider.max=max;slider.value=sourceLayer;$('#source-z-label').textContent=`第 ${sourceLayer+1} / ${max+1} 层`;
@@ -2332,9 +2356,7 @@ function ensureOverride(){
   const d=draft(),p=newPlan();
   for(const k of Object.keys(p))p[k]=structuredClone(d[k]);
   d.plans[scope]=p;
-  const tab=$('[data-action=batch-scope]');
-  if(tab&&d.remodel){
-    tab.textContent='统一方案（'+[...d.sourceIds].filter(id=>!d.plans[id]).length+'）';
+  if(d.remodel){
     $('[data-action=inherit]').hidden=false;
     $('.chosen-row [data-plan-owner]').textContent='单独方案';
   }
@@ -2348,6 +2370,13 @@ function beginEditing(event){
 for(const type of ['input','change','click'])document.addEventListener(type,beginEditing,true);
 async function action(button) {
   const ds=button.dataset;
+  if(ds.towerKind){
+    if(ds.towerKind===activePlan().remodel.kind)return;
+    if(scope)ensureOverride();
+    activePlan().remodel={kind:ds.towerKind};
+    clearPreflight();render();
+    $('.tower-actions .selected').focus({preventScroll:true});return;
+  }
   if(ds.versionFor)return openVersion(ds.versionFor);
   if(['all-crop','recommend-crop','clear-crop'].includes(ds.action)){
     const rows=deliveryRows();
@@ -2454,10 +2483,14 @@ async function action(button) {
       returnContext=null;delete drafts[mode];resetConfigPreview();clearPreflight();currentJob='';uploadFiles=[];idInput='';importIssue='';navigate(mode==='C'?'config':'import',mode);break;
     }
     case 'back-entry':if(mode==='C'){delete drafts.C;resetConfigPreview();clearPreflight();route();}else navigate('import',mode);break;
-    case 'single-scope':editScope(shownSource);break;
-    case 'batch-scope':scope='';render();$('#params-panel').focus?.();break;
-    case 'inherit':delete draft().plans[scope];scope='';clearPreflight();render();break;
-    case 'clear-locks':draft().locks[shownSource]=[];clearPreflight();render();break;
+    case 'single-scope':
+    case 'batch-scope':
+      editScope(ds.action==='single-scope'?shownSource:'');
+      $('.scope-heading button')?.focus({preventScroll:true});break;
+    case 'inherit':
+      delete draft().plans[scope];scope='';clearPreflight();render();
+      $('.scope-heading button')?.focus();break;
+    case 'clear-locks':draft().locks[$('#source-canvas').dataset.sourceId]=[];clearPreflight();$('#lock-count').textContent='已锁 0 张';await paintSource();break;
     case 'add-target':activePlan().layerTargets.push({layer:(activePlan().layerTargets.at(-1)?.layer?Number(activePlan().layerTargets.at(-1).layer):0)+1,visibleDelta:'',widthDelta:'',heightDelta:''});clearPreflight();render();break;
     case 'preflight':await generate(true);break;
     case 'logs':await allLogs();break;
@@ -2469,6 +2502,7 @@ async function action(button) {
     case 'sync-preview':
     case 'sync-confirm':await repositorySync.submit(ds.action);break;
     case 'open-sync-directory':await api('open-sync-directory',{target:ds.target,token:ds.token});break;
+    case 'show-history':showHistory();break;
     case 'download-history':{
       const report=new Blob([JSON.stringify(historyReport,null,2)],{type:'application/json'});
       const url=URL.createObjectURL(report),link=document.createElement('a');
@@ -2518,6 +2552,12 @@ document.addEventListener('click',async e=>{
   if(row){
     if(e.target.closest('details'))return;
     if(e.target.closest('[data-preview]')){
+      if(mode==='B'){
+        sourceLayer=-1;
+        const {host}=openHost('原模板与位置锁定');
+        host.innerHTML=`<div class="dialog-heading"><h2>原模板与位置锁定</h2><button class="icon-button" data-action="close-board" aria-label="关闭">${icon('close')}</button></div>${sourcePreview(sourceById(row.dataset.sourceRow))}`;
+        await paintSource();return;
+      }
       try{await comparisons([row.dataset.sourceRow],true,mode);}catch(error){note(error.message,true);}
       return;
     }
@@ -2591,20 +2631,21 @@ document.addEventListener('change',e=>{
   else if(el.id==='tower-outside-normal'){activePlan().towerOutsideNormal=el.checked;clearPreflight();}
   else if(el.id==='plan-filter'){draft().planFilter=el.value;filterSources();updateSummary();}
   else if(ds.remodel&&el.tagName==='SELECT'){
-    const p=activePlan(),r=p.remodel,key=ds.remodel;
-    if(key==='kind')p.remodel={kind:el.value};
-    else{
-      if(key==='quantity'||key==='tileType'){delete r.addA;delete r.addB;delete r.totalMode;}
-      if(key==='layerMode'){delete r.minLayers;delete r.maxLayers;}
-      if(key==='retention')delete r.heights;
-      if(key==='fill')delete r.value;
-      r[key]=el.value;
-    }
+    const r=activePlan().remodel,key=ds.remodel;
+    if(key==='quantity'||key==='tileType'){delete r.addA;delete r.addB;delete r.totalMode;}
+    if(key==='layerMode'){delete r.minLayers;delete r.maxLayers;}
+    if(key==='retention')delete r.heights;
+    if(key==='fill')delete r.value;
+    r[key]=el.value;
     clearPreflight();render();
   }
   else if(el.id==='batch-workers'){draft().workers=el.value;clearPreflight();updateSummary();}
   else if(el.id==='source-display'){sourceOnly=el.value==='only';paintSource();}
-  else if(el.id==='scope-select')editScope(el.value);
+  else if(el.id==='scope-select'){
+    // Commit the previous field's pending change while its original plan is active.
+    el.focus({preventScroll:true});
+    editScope(el.value);
+  }
   else if(el.id==='source-files')newFiles(el.files);
   else if(el.id==='queue-status'){queueStatus=el.value;render();}
   else if(ds.option){
@@ -2650,15 +2691,16 @@ document.addEventListener('submit',async e=>{
     e.preventDefault();if(historyBusy)return;
     const paths=selectedHistoryPaths();
     if(!paths.length){note('请至少选择一个历史目录。',true);return;}
-    historyDraft=paths.join('\n');historyBusy=true;e.submitter.disabled=true;$('#history-result').textContent=historyResult();
+    historyDraft=paths.join('\n');historyBusy=true;
+    $('#history-form .history-actions').innerHTML=historyActions();
     try{historyReport=await api('history',{paths});await sync();}
     catch(err){historyReport={error:err.message};}
     finally{
       historyBusy=false;
       if(view==='settings'){
-        $('#history-result').innerHTML=historyResult();
+        $('#history-form .history-actions').innerHTML=historyActions();
         $('#history-count').textContent=String(data.historyCount??0);
-        $('#history-form button[type=submit]').disabled=false;
+        showHistory();
       }
     }return;
   }
@@ -2683,7 +2725,6 @@ $('#board-dialog').addEventListener('close',()=>{
   else restoreListOrigin();
   listOrigin=null;
 });
-document.addEventListener('toggle',e=>{if(e.target.isConnected&&e.target.matches('[data-advanced]')) draft().expanded=e.target.open;},true);
 document.addEventListener('toggle',e=>{
   if(e.target.isConnected&&e.target.id==='sync-panel')repositorySync.setExpanded(e.target.open);
   if(e.target.isConnected&&e.target.matches('[data-crop-progress]')){
@@ -2719,7 +2760,7 @@ function saveSubmissionFallback(){
   try{writeSubmissionFallback(record);return true;}catch(error){warnSession('暂存任务回执失败',error);return false;}
 }
 function rememberSession(){
-  captureConfigScroll();
+  captureConfigView();
   rememberReviewPage();
   rememberModePage();
   if(view==='config')Object.assign(configViews[mode]??={}, {shownSource,scope,sourceLayer,sourceOnly,returnContext});

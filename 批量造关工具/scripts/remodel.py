@@ -178,9 +178,9 @@ def reductions(source,r,stacks,counts):
     old = sum(t[2] for t in stacks)
     interval(r)
     if not stacks and interval(r)[0]>0:
-        raise ValueError('没有可减少的塔牌，目标下限大于零，请选择增加塔牌')
+        raise ValueError('没有可减少的塔牌，目标下限大于零，请选择「提高塔占比」')
     if not stacks or (within(r,old,size) and 'heights' not in r and r.get('fill','all') in ('all','none','percent')):
-        raise Satisfied('已满足 · 无需减少塔牌')
+        raise Satisfied('已满足 · 无需降低塔占比')
     minimum = [int(bool(t.get('protected'))) for t in source['towers']]
     stack_rows = [[] for _ in stacks]
     for t in source['tiles']:
@@ -278,7 +278,7 @@ def plans(source,r):
     elif how=='ratio':
         interval(r)
         if within(r,old,size):
-            raise Satisfied('已满足 · 无需增加塔牌')
+            raise Satisfied('已满足 · 无需提高塔占比')
         amounts = range(1,cap+1)
     elif how=='multiplier' and not transfer:
         scale = number(r,'multiple',None,100,decimal=True)
@@ -562,7 +562,7 @@ def validate(board,source,r,lineage):
         return ['成品的塔牌、总量或 A/B 与改造设置不一致']
     dirs = {s[:2]:s[3] for s in stacks}
     if kind=='transfer' and not normal<=old:
-        return ['固定总量增塔只能移入原普通牌，不能改动其他位置']
+        return ['固定总量增塔占比只能移入原普通牌，不能改动其他位置']
     if kind in ('transfer','increase'):
         new = [t for t in stacks if t[:2] not in before]
         grew = any(heights.get(k,0)>h for k,h in before.items())

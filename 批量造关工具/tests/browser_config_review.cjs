@@ -39,7 +39,7 @@ async function run(){
           return route.fulfill({status:503,json:{error:'刷新失败'}});
         }
         if(resource==='/api/state')return route.fulfill({json:{
-          apiVersion:45,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
+          apiVersion:46,cursor:jobs.length+':'+sources.length,...url.searchParams.get('since')===jobs.length+':'+sources.length?{unchanged:true}:{sources,jobs,settings:{maxWorkers:2}}
         }});
         if(resource==='/api/import'){
           const {files,ids}=route.request().postDataJSON();
@@ -277,7 +277,7 @@ async function run(){
       await guide.locator('#guide-prev').click();
       assert.match(await guide.locator('#guide-counter').innerText(),/^1 /);
       await term.press('Enter');await term.press('Shift+Enter');
-      for(const [query,expected] of [['失败fuuu','失败 FUUU'],['１２x１４','12 × 14'],['模板id','模板 ID'],['A种类','A 种类'],['0-15','0-15']]){
+      for(const [query,expected] of [['失败fuuu','失败 FUUU'],['１２x１４','12 × 14'],['模板id','模板 ID'],['A种类','A 种类'],['0-15','0-15'],['塔占比下限','塔占比下限'],['塔占比上限','塔占比上限']]){
         await term.fill(query);
         assert.equal(await currentHit().innerText(),expected);
         assert.ok(await currentHit().isVisible());
@@ -454,14 +454,18 @@ async function run(){
         await page.locator('.chosen-row').filter({hasText:'upload45'}).waitFor();
         assert.equal(await page.locator('.source-preview').count(),0);
         await row.locator('[data-individual]').click();
-        assert.equal(await page.locator('[data-action=single-scope]').getAttribute('aria-pressed'),'true');
+        const scopeHeader=page.locator('.scope-heading');
+        assert.equal(await scopeHeader.locator('.scope-badge').innerText(),'upload45');
         await page.locator('[data-action=batch-scope]').click();
+        assert.equal(await scopeHeader.locator('button').innerText(),'仅改 upload45');
+        assert.equal(await scopeHeader.locator('.scope-badge').innerText(),'87 个模板');
+        assert.ok(await scopeHeader.evaluate(el=>el.scrollWidth<=el.clientWidth));
         assert.equal(await list.evaluate(el=>el.scrollTop),before);
         if(viewport.width>=1280){
           assert.equal(await page.locator('.method-row').count(),0);
           const ends=await page.locator('.source-matrix,#params-panel').evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().bottom));
           assert.ok(Math.abs(ends[0]-ends[1])<=1,JSON.stringify(ends));
-          await page.locator('[data-remodel=kind]').waitFor();
+          await page.locator('[data-tower-kind=reduce]').waitFor();
         }
         await page.locator('[data-option=count]').fill('17');
         for(const entry of ['B','C','D']){
@@ -492,23 +496,38 @@ async function run(){
         await page.locator('[data-action=back-entry]').click();
         await page.locator('[data-method=global]').click();
         await page.locator('[data-action=reuse]').click();
-        await page.locator('[data-advanced] summary').click();
-        assert.equal(await page.locator('[data-option=symmetry] option[value=both]').count(),1);
-        const triplets=await page.locator('.three-fields').evaluateAll(groups=>groups.map(group=>
-          [...group.querySelectorAll(':scope > label select, :scope > label input, :scope > .base-area-rule select')].map(el=>el.offsetTop)));
-        assert.ok(triplets.length>=2&&triplets.every(group=>group.length===3&&Math.max(...group)-Math.min(...group)<=24));
-
-        const tower=await page.locator('.base-area-rule').evaluate(el=>{
-          const neighbor=el.previousElementSibling;
-          const style=(element)=>['color','fontSize','fontWeight','lineHeight'].map(key=>getComputedStyle(element)[key]);
-          const select=el.querySelector('select'), nextSelect=neighbor.querySelector('select');
-          return [style(el.querySelector('label')),style(neighbor.querySelector('span')),select.offsetHeight,nextSelect.offsetHeight];
+        // Rebuild before the browser delivers the asynchronous details toggle event.
+        await page.locator('[data-advanced]').evaluate(panel=>{
+          panel.querySelector('summary').click();
+          const style=panel.querySelector('[data-option=normalStyle]');
+          style.value='groups';
+          style.dispatchEvent(new Event('change',{bubbles:true}));
         });
-        assert.deepEqual(tower[0],tower[1]);assert.equal(tower[2],tower[3]);
-        if(viewport.width>=1280){
-          const checkboxes=await page.locator('.tower-checks input').evaluateAll(inputs=>inputs.map(input=>input.getBoundingClientRect().top));
-          assert.equal(checkboxes.length,1);
+        assert.ok(await page.locator('[data-advanced]').evaluate(panel=>panel.open));
+        await page.selectOption('[data-option=normalStyle]','auto');
+        assert.equal(await page.locator('[data-option=symmetry] option[value=both]').count(),1);
+        const formation=page.locator('.formation');
+        assert.equal(await formation.locator('.shape-picker svg').count(),5);
+        assert.equal(await formation.locator('#tower-outside-normal').count(),1);
+        await formation.locator('input[value=waist]').check();
+        const style=formation.locator('[data-option=normalStyle]');
+        await style.selectOption('groups');
+        assert.equal(await formation.locator('.shape-picker').count(),0);
+        const area=formation.locator('#policy-baseArea');
+        await area.selectOption('keep');
+        assert.equal(await formation.locator('.base-area-rule .rule-values').innerText(),'');
+        for(const [policy,n] of [['fixed',1],['random',2]]){
+          await area.selectOption(policy);
+          const controls=await formation.locator('.base-area-rule :is(select,input)').evaluateAll(els=>els.map(e=>e.getBoundingClientRect().toJSON()));
+          assert.equal(controls.length,n+1);
+          assert.ok(controls.every((b,i)=>b.top===controls[0].top&&b.height===controls[0].height&&(!i||b.left>controls[i-1].right)));
         }
+        await formation.locator('[data-option=groupBudget]').selectOption('fixed');
+        const rows=await formation.locator('.field :is(select,input),.region-grid').evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().toJSON()));
+        assert.ok(rows.length>=10&&rows.every((r,i)=>Math.abs(r.left-rows[0].left)<=1&&Math.abs(r.right-rows[0].right)<=1&&(!i||r.top>rows[i-1].bottom)),JSON.stringify(rows));
+        assert.ok(await formation.evaluate(el=>el.scrollWidth-el.clientWidth<=1));
+        await style.selectOption('auto');
+        assert.equal(await formation.locator('input[value=waist]').isChecked(),true);
         await page.locator('[data-action=back-entry]').click();
         await page.locator('[data-method=reduce]').click();
         await page.locator('[data-action=reuse]').click();

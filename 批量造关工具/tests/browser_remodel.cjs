@@ -32,15 +32,29 @@ async function run(){
     await page.locator('#source-files').setInputFiles(['hr0029','ntxkd021','hr0029'].map(id=>path.join(fixtures,id+'_m.bytes')));
     await page.locator('#import-button').click();
     await page.locator('[data-status="已满足"]').waitFor();
-    for(const [a,b] of [['kind','fill'],['mix','side'],['low','high'],['maxLayers','minLayers'],['perLayer','retention']]){
+    assert.equal(await page.title(),'批量造关工具');
+    assert.deepEqual(await page.locator('[data-tower-kind]').allTextContents(),['降低塔占比','提高塔占比','固定总量增塔占比']);
+    assert.equal(await page.locator('#workers-hint').count(),0);
+    for(const [a,b] of [['fill','retention'],['mix','side'],['low','high'],['minLayers','maxLayers']]){
       const left=await field(a).boundingBox(),right=await field(b).boundingBox();
       assert.ok(Math.abs(left.y-right.y)<2 && left.x<right.x,a+' / '+b);
     }
-    assert.ok(Math.abs((await field('fill').boundingBox()).width-(await field('kind').boundingBox()).width)<2);
-    assert.ok(await page.locator('#workers-hint').innerText().then(s=>/并行 [1-9]/.test(s)));
+    async function checkRatioFields(){
+      const [low,high]=await Promise.all([field('low').boundingBox(),field('high').boundingBox()]);
+      assert.deepEqual([low.y,low.width,low.height],[high.y,high.width,high.height]);
+      assert.ok(low.x+low.width<high.x);
+      for(const [key,name] of [['low','塔占比下限'],['high','塔占比上限']]){
+        const label=page.locator('.remodel-'+key);
+        assert.equal((await label.innerText()).replace(/\s/g,''),name+'%');
+        const unit=await label.locator('.ratio-input>span').boundingBox();
+        const input=await field(key).boundingBox();
+        assert.ok(unit.x>input.x && unit.x+unit.width<input.x+input.width && unit.y>input.y && unit.y+unit.height<input.y+input.height);
+      }
+    }
     for(const [width,height] of [[1910,970],[1280,800],[1440,820],[1366,900]]){
       await page.setViewportSize({width,height});
-      const [left,right]=await Promise.all([field('kind').boundingBox(),field('fill').boundingBox()]);
+      await checkRatioFields();
+      const [left,right]=await Promise.all([field('fill').boundingBox(),field('retention').boundingBox()]);
       assert.deepEqual([left.y,left.width,left.height],[right.y,right.width,right.height]);
       assert.equal(await page.locator('#params-panel [data-advanced]').count(),0);
       const structure=await page.locator('[data-option=structureMode]').boundingBox();
@@ -49,13 +63,20 @@ async function run(){
       assert.deepEqual([seed.x,seed.width,seed.height,seed.y],[right.x,right.width,right.height,structure.y]);
       const layout=await page.evaluate(()=>{
         const rect=s=>document.querySelector(s).getBoundingClientRect();
-        const header=rect('.plan-filter'),tabs=rect('.scope-tabs'),list=document.querySelector('.config-source-list');
+        const header=rect('.plan-filter'),heading=rect('.scope-heading'),list=document.querySelector('.config-source-list');
         const panel=document.querySelector('#params-panel');
-        return [panel.scrollHeight-panel.clientHeight,Math.abs(header.y+header.height/2-tabs.y-tabs.height/2),list.scrollWidth-list.clientWidth,
+        const summary=rect('[data-structure] summary');
+        const ratio=document.querySelector('[data-ratio]');
+        return [summary.height-24,ratio.scrollWidth-ratio.clientWidth,panel.scrollHeight-panel.clientHeight,Math.abs(header.y+header.height/2-heading.y-heading.height/2),list.scrollWidth-list.clientWidth,
           document.documentElement.scrollHeight-innerHeight,rect('.submit-strip').bottom-innerHeight];
       });
       assert.ok(layout.every(delta=>delta<=1),JSON.stringify({width,height,layout}));
     }
+    const layoutOfList=()=>page.locator('.source-matrix,.plan-editor,.config-source-list th').evaluateAll(nodes=>nodes.map(el=>{
+      const {x,y,width,height}=el.getBoundingClientRect();
+      return [x,y,width,height];
+    }));
+    const baseline=await layoutOfList();
     await shot('defaults');
     const seed=page.locator('[data-option=seed]');
     await seed.fill('42');
@@ -81,6 +102,11 @@ async function run(){
     assert.equal(await field('mix').count(),0);
     await click('preflight');
     assert.equal(await page.locator('#target-count').textContent(),'12 个');
+    const zeroRequest=page.waitForRequest(r=>r.url().endsWith('/api/preflight')&&r.postDataJSON().params.remodel.high===0);
+    await field('high').fill('0');
+    await click('preflight');
+    const zeros=(await zeroRequest).postDataJSON().params.remodel;
+    assert.deepEqual([zeros.low,zeros.high],[0,0]);
     await field('high').fill('40');
     await page.locator('#plan-counts').filter({hasText:'已满足 2'}).waitFor();
     await click('preflight');
@@ -94,10 +120,58 @@ async function run(){
     assert.equal(await page.locator('[data-source-row]:visible').count(),1);
     await page.selectOption('#plan-filter','');
     await page.locator('[data-config-source]').first().click();
-    await field('kind').selectOption('transfer');
+    await page.locator('[data-tower-kind=transfer]').click();
     await page.locator('[data-estimate]').filter({hasText:'99 → 99'}).waitFor();
-    await field('kind').selectOption('increase');
+    await field('quantity').selectOption('ratio');
+    await checkRatioFields();
+    await field('quantity').selectOption('count');
+    await page.locator('[data-tower-kind=increase]').click();
     await page.locator('[data-estimate]').filter({hasText:'99 → 111'}).waitFor();
+    await field('quantity').selectOption('ratio');
+    await checkRatioFields();
+    await field('quantity').selectOption('count');
+    for(const mix of ['ratio','exact','auto']){
+      await field('mix').selectOption(mix);
+      const placement=page.getByRole('combobox',{name:'增加塔的位置',exact:true});
+      const [a,b]=await Promise.all([field('mix').boundingBox(),placement.boundingBox()]);
+      assert.ok(a.x+a.width<b.x&&a.y===b.y&&a.width===b.width&&a.height===b.height);
+    }
+    const heading=page.locator('#params-panel .scope-heading');
+    const badge=heading.locator('.scope-badge');
+    assert.equal(await heading.locator('h3').innerText(),'统一方案');
+    assert.equal(await badge.innerText(),'2 个模板');
+    assert.equal(await heading.locator('button').innerText(),'仅改 hr0029');
+    assert.equal(await page.locator('.page-heading #scope-select').count(),0);
+    assert.equal(await page.locator('#params-panel .segments').count(),1);
+    const colors=await page.locator('.tower-actions [aria-pressed=true]').evaluate(button=>{
+      const style=getComputedStyle(button);
+      return [style.backgroundColor,style.color,getComputedStyle(document.querySelector('#generate')).backgroundColor];
+    });
+    assert.equal(colors[0],colors[2]);
+    assert.equal(colors[1],'rgb(255, 255, 255)');
+    assert.ok(await page.locator('#params-panel > .remodel-fields,#params-panel > .fields').evaluateAll(rows=>rows.every(r=>getComputedStyle(r).borderTopWidth==='0px')));
+    const order=await page.locator('.tower-actions,[data-remodel=quantity],[data-option=structureMode],[data-option=count]').evaluateAll(els=>els.map(e=>e.getBoundingClientRect().y));
+    assert.equal(order.length,4);
+    assert.ok(order.every((y,i)=>!i||y>order[i-1]));
+    await click('single-scope');
+    const selected=await page.locator('.chosen-row').getAttribute('data-source-row');
+    await page.locator('[data-tower-kind=transfer]').click();
+    assert.equal(await heading.locator('h3').innerText(),'单独方案');
+    assert.equal(await badge.innerText(),'hr0029');
+    assert.equal(await heading.locator('button').innerText(),'返回统一方案');
+    const mixed=page.waitForRequest(r=>r.url().endsWith('/api/preflight')&&r.postDataJSON().overrides[selected]?.params.remodel.kind==='transfer');
+    await click('preflight');
+    assert.equal((await mixed).postDataJSON().params.remodel.kind,'increase');
+    await click('batch-scope');
+    assert.equal(await badge.innerText(),'1 个模板');
+    assert.equal(await page.locator('.tower-actions .selected').innerText(),'提高塔占比');
+    await click('single-scope');
+    assert.equal(await page.locator('.tower-actions .selected').innerText(),'固定总量增塔占比');
+    const inherited=page.waitForRequest(r=>r.url().endsWith('/api/preflight')&&!r.postDataJSON().overrides[selected]);
+    await click('inherit');
+    await click('preflight');
+    assert.equal((await inherited).postDataJSON().params.remodel.kind,'increase');
+    assert.equal(await badge.innerText(),'2 个模板');
     await field('placement').selectOption('new');
     await page.locator('.remodel-advanced summary').click();
     await shot('increase');
@@ -105,12 +179,46 @@ async function run(){
     await page.locator('[data-method=global]').click();
     await click('reuse');
     await page.waitForURL('**/#config/B');
+    assert.equal(await badge.innerText(),'2 个模板');
+    assert.equal(await page.locator('.tower-actions').count(),0);
+    assert.deepEqual(await layoutOfList(),baseline);
+    await page.locator('[data-source-row] [data-preview]').last().click();
+    await page.locator('#source-z-label').filter({hasText:'层'}).waitFor();
+    await page.locator('#source-display').selectOption('only');
+    const id=await page.locator('#source-canvas').getAttribute('data-source-id');
+    const board=await (await page.request.get(base+'api/board?id='+encodeURIComponent(id))).json();
+    const tile=board.tiles.find(t=>t.z===Math.max(...board.tiles.map(v=>v.z))&&!t.protected&&[-10,-11].includes(t.tile_id));
+    const canvas=page.locator('#source-canvas'),box=await canvas.boundingBox();
+    const unit=Math.min(box.width/18,box.height/20);
+    const override=page.waitForRequest(r=>r.url().endsWith('/api/preflight')&&r.postDataJSON().overrides[id]?.params.lockedIndices?.length);
+    await canvas.click({position:{x:box.width/2+(tile.x-8)*unit,y:box.height/2+(tile.y-9)*unit}});
+    assert.deepEqual((await override).postDataJSON().overrides[id].params.lockedIndices,[tile.index]);
+    assert.equal(await page.locator('#lock-count').innerText(),'已锁 1 张');
+    await click('clear-locks');
+    assert.equal(await page.locator('#lock-count').innerText(),'已锁 0 张');
+    await click('close-board');
     assert.equal(await field('totalMode').inputValue(),'keep');
     assert.ok(await structure.isVisible());
     await structure.selectOption('custom');
     await page.locator('[data-option=structureGroups]').fill('1,0,0,0,0,0,0,0,0,0,0,0');
     await structure.selectOption('keep');
+    await page.locator('[data-advanced] summary').click();
+    const checkPlan=condition=>page.waitForRequest(r=>r.url().endsWith('/api/preflight')&&condition(r.postDataJSON().params));
+    const outline=checkPlan(p=>p.shape==='waist');
+    await page.locator('.shape-picker input[value=waist]').check();
+    await outline;
+    const groups=checkPlan(p=>p.normalStyle==='groups'&&p.baseArea===96);
+    await page.selectOption('#policy-baseArea','fixed');
+    await page.selectOption('[data-option=normalStyle]','groups');
+    const grouped=(await groups).postDataJSON().params;
+    assert.equal(grouped.shape,'auto');
+    assert.equal(grouped.groupCount,3);
+    await page.selectOption('[data-option=normalStyle]','auto');
+    await page.selectOption('#policy-baseArea','auto');
+    await page.locator('.shape-picker input[value=auto]').check();
     await field('towers').selectOption('remove');
+    assert.equal(await page.locator('.formation .region-grid').count(),0);
+    assert.ok(await page.locator('.formation [data-option=normalStyle]').isVisible());
     assert.equal(await page.locator('#policy-towerRatio').count(),0);
     await field('totalMode').selectOption('ab');
     await page.selectOption('#policy-b','increase');
@@ -118,6 +226,7 @@ async function run(){
     await click('back-entry');
     await page.locator('[data-method=append]').click();
     await click('reuse');
+    assert.deepEqual(await layoutOfList(),baseline);
     const receipt=page.locator('.import-summary');
     await receipt.getByText(/查看合并明细/).click();
     await receipt.getByText(/ID 和牌面内容均相同/).waitFor();
@@ -129,7 +238,7 @@ async function run(){
     await page.locator('[data-option=count]').fill('1');
     await click('single-scope');
     await click('batch-scope');
-    await page.locator('[data-action=batch-scope]').filter({hasText:'（2）'}).waitFor();
+    assert.equal(await badge.innerText(),'2 个模板');
     await click('single-scope');
     await field('addB').fill('18');
     await page.locator('[data-estimate]').filter({hasText:'99 → 123'}).waitFor();

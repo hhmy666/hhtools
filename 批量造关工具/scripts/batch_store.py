@@ -31,7 +31,7 @@ from repository_paths import SYNC_DIRECTORY_KEYS, discover_directories, reposito
 
 ROOT = Path(__file__).resolve().parents[1]
 # ProcessPoolExecutor lazily starts workers up to the number of runnable slots.
-API_VERSION = 45
+API_VERSION = 46
 MAX_WORKERS = max(1, (getattr(os, 'process_cpu_count', os.cpu_count)() or 1))
 if os.name == 'nt':
     MAX_WORKERS = min(MAX_WORKERS, 61)
@@ -2304,7 +2304,7 @@ class Store:
                         archive.close()
                 size = stream.tell()
                 stream.seek(0)
-                filename = 'TileFamilyBatch.zip' if as_zip else name+'_m.bytes'
+                filename = 'BatchLevels.zip' if as_zip else name+'_m.bytes'
                 if send is None:
                     self.record_downloads(issued)
                     return stream,filename,size

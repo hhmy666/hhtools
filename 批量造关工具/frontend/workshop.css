@@ -49,11 +49,40 @@
 .plan-filter select{width:auto;font-size:13px;padding-block:5px}
 .remodel-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .remodel-fields .field{margin:0;min-width:0}
-.remodel-fields .remodel-kind:not(:has(+.remodel-fill)),
-.remodel-fields :is(.remodel-heights,.remodel-placement,.remodel-value,.remodel-shareA,.remodel-fillA,.remodel-split){grid-column:1/-1}
+.scope-heading{display:flex;align-items:center;gap:10px;min-width:0;min-height:40px;white-space:nowrap}
+.scope-heading h3{display:flex;align-items:center;gap:8px;font-size:18px;flex:none}
+.scope-heading h3 .icon{color:var(--violet);width:21px;height:21px}
+.scope-badge{background:#f6f1f5;color:#705769;border-radius:20px;padding:3px 9px;font-size:13px;font-weight:550}
+.scope-heading button{margin-left:auto;min-width:0;gap:5px;font-weight:500;min-height:34px}
+.scope-heading button:hover span{text-decoration:underline;text-underline-offset:3px}
+.scope-heading button span,.scope-badge{overflow:hidden;text-overflow:ellipsis}
+.scope-heading button[data-action=batch-scope],.scope-heading:has([data-action=single-scope]) .scope-badge{flex:none}
+.tower-actions{display:grid;grid-template-columns:1fr 1fr 1.26fr;min-height:42px;margin:0;padding:4px;border:0;border-radius:10px;background:#f5f0f4}
+.tower-actions button{min-width:0;padding:5px 1px;white-space:nowrap;color:var(--ink);border-radius:7px}
+.tower-actions button:hover:not(.selected){background:#ebe1e8}
+.tower-actions button.selected{background:var(--violet);color:white;box-shadow:none}
+@media(max-width:1350px){
+ .tower-actions button{font-size:13px}
+ .scope-heading{gap:7px}
+ .scope-heading h3{font-size:16px;gap:6px}
+ .scope-badge{font-size:12px;padding-inline:7px}
+}
+@media(max-width:360px){
+ .tower-actions button{font-size:12px}
+ .scope-heading button{font-size:13px}
+}
+.layer-range{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.layer-range input{min-width:0;flex:1;text-align:center;padding-inline:5px}
+.ratio-input{position:relative;display:block;min-width:0}
+.ratio-input input{width:100%;padding-right:34px}
+.ratio-input>span{position:absolute;right:11px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--muted);font-weight:400}
+.remodel-fields .remodel-quantity:has(+.remodel-low){grid-column:1/-1}
+.remodel-fields .remodel-direction:last-child,
+.remodel-fields .remodel-placement:not(.remodel-mix + .remodel-placement),
+.remodel-fields :is(.remodel-heights,.remodel-value,.remodel-shareA,.remodel-fillA,.remodel-split){grid-column:1/-1}
 .remodel-fields :is(.remodel-addA,.remodel-addB):has(+.remodel-side):not(.remodel-addA + .remodel-addB),
-.remodel-fields .remodel-maxLayers:last-child,.remodel-fields .remodel-mix:has(+.remodel-side):not(.remodel-fill + .remodel-mix){grid-column:1/-1}
-.remodel-advanced{border-top:1px solid var(--line);padding-top:12px;margin-top:14px}
+.remodel-fields .remodel-maxLayers:last-child,.remodel-fields .remodel-mix:has(+.remodel-side):not(.remodel-retention + .remodel-mix){grid-column:1/-1}
+.remodel-advanced{min-width:0}
 .remodel-advanced>summary{cursor:pointer;color:var(--violet);font-weight:600}
 .remodel-advanced[open]>summary{margin-bottom:14px}
 #plan-summary{font-variant-numeric:tabular-nums;min-height:22px;font-size:13px;font-weight:600}
@@ -82,52 +111,56 @@
  .saved-plans .preset-name-label{font-size:13px}
  .saved-plans .preset-save input{min-width:0}
 }
-.remodel-work .config-source-list:has([data-source-row]) th:first-child{width:auto}
-.remodel-work .config-source-list th:nth-child(2){width:165px}
-.remodel-work .config-source-list th:nth-child(3){width:86px}
-.remodel-work .config-source-list:has([data-source-row]) th:last-child{width:100px}
-.remodel-work .config-source-list table{min-width:500px}
 .remodel-work .config-source-list{overflow-anchor:none}
 .remodel-work .config-source-list [data-source-row][hidden]{display:none}
-.remodel-work .scope-tabs{margin:0;display:grid;grid-template-columns:1fr 1fr}
-.scope-tabs button{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .remodel-work .plan-editor>.fields{grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}
-#workers-hint{margin-top:-6px;text-align:right;font-size:12px}
 .preserve-work [data-structure] summary{color:var(--violet);cursor:pointer;font-size:12px}
 .preserve-work [data-structure] p{margin:4px 0}
-.preserve-work [data-source-row] td{padding:12px 14px;vertical-align:top;line-height:1.75}
-.preserve-work [data-source-row] td:last-child button{display:block;white-space:nowrap}
-.preserve-work .config-source-list th:nth-child(2){width:94px}
-.preserve-work .config-source-list th:nth-child(3){width:220px}
-.preserve-work .config-source-list:has([data-source-row]) th:last-child{width:112px}
-.preserve-work #plan-summary{padding:10px 14px;border-top:1px solid var(--line);font-size:13px;margin:0}
-.preserve-work #plan-summary:empty{display:none}
+.preserve-work [data-source-row] td{padding:9px 10px;vertical-align:middle;line-height:1.55}
+.preserve-work [data-ratio]{font-weight:600}
+.source-actions{display:flex;gap:4px}
+.source-actions button{display:grid;place-items:center;width:30px;height:30px;border-radius:6px;color:var(--violet)}
+.source-actions button:hover{background:#eee3eb}
+.preserve-work .config-source-list:has([data-source-row]) th:first-child{width:auto}
+.preserve-work .config-source-list th:nth-child(2){width:clamp(135px,18cqi,174px)}
+.preserve-work .config-source-list th:nth-child(3){width:clamp(105px,15cqi,145px)}
+.preserve-work .config-source-list th:nth-child(4){width:clamp(84px,13cqi,125px)}
+.preserve-work .config-source-list th:nth-child(5){width:clamp(82px,12cqi,120px)}
+.preserve-work .config-source-list:has([data-source-row]) th:last-child{width:88px}
+.preserve-work #plan-summary{padding:10px 14px;border-top:1px solid var(--line);margin:0;min-height:42px;overflow-wrap:anywhere}
 @media(min-width:751px){
  .scratch-work #params-panel{max-height:none;overflow:visible;padding:18px 22px;gap:24px}
- .preserve-work{--plan-heading:52px;grid-template-columns:minmax(0,1fr) clamp(375px,33%,465px)}
- .preserve-work .source-matrix{display:flex;flex-direction:column;min-width:0}
- .preserve-work .config-source-list{max-height:none;flex:1 1 0;height:0}
+ .workspace:has(.preserve-work){display:flex;min-height:calc(100dvh - var(--top))}
+ .view-config:has(.preserve-work){display:flex;flex-direction:column;width:100%;margin-block:0;min-width:0}
+ .preserve-work{flex:1 0 400px;grid-template-rows:minmax(0,1fr);contain:size;--plan-heading:52px;grid-template-columns:minmax(0,1fr) clamp(375px,33%,465px)}
+ .preserve-work .source-matrix{container-type:inline-size;display:flex;flex-direction:column;min-width:0}
+ .preserve-work .config-source-list{max-height:none;flex:1 1 0;height:0;scrollbar-gutter:stable}
  .preserve-work .config-source-list table{min-width:565px}
+ @container (max-width:700px){
+  .preserve-work .config-source-list :is(td,th){padding-inline:6px;font-size:13px}
+  .preserve-work .config-source-list th:nth-child(2){width:128px}
+  .preserve-work .config-source-list th:nth-child(3){width:96px}
+  .preserve-work .config-source-list th:nth-child(4),.preserve-work .config-source-list th:nth-child(5){width:72px}
+  .preserve-work .config-source-list:has([data-source-row]) th:last-child{width:78px}
+ }
  .preserve-work .plan-filter{min-height:var(--plan-heading);padding-block:6px}
- .preserve-work #params-panel{min-height:0;max-height:max(540px,100dvh - 332px);padding:0 16px 12px;gap:8px}
- .preserve-work .scope-tabs{height:40px;margin-block:calc((var(--plan-heading) - 40px)/2)}
- .preserve-work .remodel-fields{gap:7px 14px;align-items:end}
- .preserve-work .field{gap:4px}
- .preserve-work #params-panel :is(input,select){height:37px}
- .preserve-work .remodel-advanced{margin-top:4px;padding-top:9px}
+ .preserve-work #params-panel{min-height:0;max-height:none;padding:0 16px 12px;gap:14px;grid-auto-rows:max-content}
+ .preserve-work .scope-heading{margin-top:calc((var(--plan-heading) - 40px)/2)}
+ .preserve-work .remodel-fields{gap:12px 14px;align-items:end}
+ .preserve-work #params-panel>.fields .field,.preserve-work .remodel-fields .field{gap:4px}
+ .preserve-work #params-panel :is(input:not([type=checkbox],[type=radio]),select){height:37px}
 }
 @media(min-width:751px) and (max-height:960px){
  .view-config:has(.preserve-work) .remodel-tools .import-summary{padding-block:7px}
  .view-config:has(.preserve-work) .step-rail{margin-bottom:4px}
- .preserve-work .remodel-fields{row-gap:6px}
- .preserve-work .field{gap:3px}
- .preserve-work #params-panel :is(input,select){height:34px;padding-block:5px}
- .preserve-work #params-panel{gap:6px;padding-bottom:8px}
+ .preserve-work .remodel-fields{row-gap:9px}
+ .preserve-work #params-panel>.fields .field,.preserve-work .remodel-fields .field{gap:3px}
+ .preserve-work #params-panel :is(input:not([type=checkbox],[type=radio]),select){height:34px;padding-block:5px}
+ .preserve-work #params-panel{gap:10px;padding-bottom:8px}
  .preserve-work+.submit-strip{margin-top:8px;padding-block:8px}
 }
 @media(min-width:751px){
  .remodel-work #params-panel{scroll-padding-bottom:16px}
- .remodel-work:not(.preserve-work) #params-panel{padding-bottom:20px}
 }
 @media(min-width:1050px){
  .view-config:has(.preserve-work) .import-summary:not(:has(details[open])){display:flex;align-items:center;gap:14px;flex-wrap:wrap}
@@ -140,27 +173,24 @@
  .view-config:has(.preserve-work,.scratch-work)>.page-heading{margin-bottom:5px}
  .preserve-work #params-panel{gap:5px}
  .preserve-work .remodel-fields{row-gap:5px}
- .preserve-work .field{gap:2px}
- .preserve-work #params-panel :is(input,select){height:32px}
+ .preserve-work #params-panel>.fields .field,.preserve-work .remodel-fields .field{gap:2px}
+ .preserve-work #params-panel :is(input:not([type=checkbox],[type=radio]),select){height:32px}
 }
 @media(min-width:1100px) and (max-height:950px){
  body:has(.view-config) .workspace:has(.scratch-work,.preserve-work){padding-bottom:4px}
  .scratch-work #params-panel{padding-block:12px}
- .scratch-column{gap:7px}
- .scratch-column .rules .rule{padding-block:6px}
+ .scratch-work .plan-column{gap:7px}
+ .scratch-work .plan-column:first-child{gap:10px}
  .scratch-work+.submit-strip{padding-block:8px}
 }
 @media(min-width:1100px) and (max-height:880px){
- .scratch-column{gap:5px}
- .scratch-column .rules .rule{padding-block:3px}
- .scratch-column .tower-region-picker legend{margin-bottom:4px}
- .scratch-column .bars{padding-top:2px}
- .scratch-column .region-grid button{min-height:28px}
- .scratch-column .three-fields select{height:34px;padding-block:5px}
+ .scratch-work .plan-column{gap:5px}
+ .scratch-work .plan-column:first-child{gap:8px}
+ .formation .region-grid button{min-height:28px}
+ .scratch-work .plan-column .field :is(select,input),.plan-editor .scratch-work .plan-column .rule :is(input,select){height:34px;padding-block:5px}
  .scratch-work #params-panel{padding-block:8px}
- .scratch-column h4{padding-top:5px}
- .scratch-column h4:first-child{padding-top:0}
- .scratch-column .field{gap:3px}
+ .scratch-work .plan-column h4{padding-top:5px}
+ .scratch-work .plan-column h4:first-child{padding-top:0}
  .scratch-work+.submit-strip{margin-top:7px}
  .preset-panel[data-preset-panel=C]{margin-block:6px;padding-block:6px}
  .view-config:has(.scratch-work) .step-rail{margin-bottom:4px}
@@ -168,14 +198,14 @@
 @media(max-width:750px){
  .preserve-work .config-source-list{max-height:65dvh}
  .preserve-work [data-source-row] td:first-child{grid-column:1/-1}
- .preserve-work [data-source-row] td:nth-child(2)::before{content:'原塔占比 '}
+ .preserve-work [data-ratio]::before{content:'塔占比';display:block}
+ .preserve-work [data-estimate]::before{content:'总牌量';display:block}
  .preserve-work [data-source-row] td:last-child{grid-column:1/-1;display:flex;gap:16px}
- .preserve-work span[data-source-count]::before{content:none}
 }
 .remodel-advanced[open]{display:grid;gap:12px}
 .remodel-advanced[open]>summary{margin-bottom:0}
 .remodel-work+.submit-strip{position:static}
-.remodel-work .source-preview .hint{overflow-wrap:anywhere}
+.source-preview .hint{overflow-wrap:anywhere}
 .remodel-work .plan-editor{min-width:0}
 @media(max-width:750px){
  .remodel-tools .import-summary{flex-basis:100%}
@@ -184,7 +214,6 @@
  .remodel-work [data-source-row]:not([hidden]){display:grid;grid-template-columns:1fr 1fr;align-items:center}
  .remodel-work [data-source-row] td{padding:6px 10px;border:none}
  .remodel-work [data-source-row]{border-bottom:1px solid var(--line)}
- .remodel-work [data-source-count]::before{content:'目标候选 '}
  .remodel-work .plan-editor{max-height:none;overflow:visible}
 }
 
@@ -206,7 +235,6 @@
  .method-row strong{font-size:14px}
  .workshop .write-options label:nth-child(2){grid-column:1/-1;grid-row:2}
 }
-.plan-editor .tower-region-picker{margin-block:5px 0}
 .plan-editor .tower-options{margin-top:0;gap:4px}
 .plan-editor #layer-inputs:empty,.plan-editor #layer-chart:empty{display:none}
 .plan-editor .layer-chart{margin:0}
@@ -225,6 +253,16 @@
 
 .method-row button,.workshop .tab{padding:8px 14px;border:1px solid var(--line);border-radius:8px;background:white}
 .method-row [aria-pressed=true],.workshop .tab[aria-pressed=true]{color:#542951;background:#f6edf4;border-color:#97618a;font-weight:600}
+.layer-section{display:flex;gap:12px;align-items:stretch;height:96px;font-size:12px;color:var(--muted)}
+.layer-section .section-axis{display:flex;flex-direction:column;justify-content:space-between}
+.layer-stack{display:grid;flex:1;align-items:stretch;justify-items:center;gap:1px}
+.layer-stack span{background:#96567d;border-radius:2px;display:grid;place-items:center;color:white;line-height:1.1;font-variant-numeric:tabular-nums}
+.layer-section .section-total{align-self:center}
+.formation .layer-section{gap:var(--gutter);height:clamp(60px,7.4vh,84px)}
+.formation .section-total{order:-1;flex:0 0 var(--label);font-size:13px}
+.formation .section-axis{order:1}
+.formation .layer-stack{min-width:0}
+.formation .layer-stack span{border-radius:3px}
 .layer-chart{margin:12px 0}
 .bars{align-items:flex-end;flex-wrap:nowrap;overflow-x:auto;gap:4px;padding-top:6px;color:var(--muted);font-size:12px}
 .bars span{flex:1;min-width:24px;text-align:center}

@@ -32,6 +32,22 @@ export function countFields(p){
   });
   return fields;
 }
+const shapes = [['auto','自动'],['wide','宽底'],['waist','收腰'],['step','阶梯'],['wings','分翼']];
+const outlines = {
+  wide:['..#####..','#########','#########','#########','..#####..'],
+  waist:['.#######.','..#####..','...###...','..#####..','.#######.'],
+  step:['...###...','..#####..','.#######.','..#####..','...###...'],
+  wings:['.##...##.','####.####','#########','####.####','.##...##.']
+};
+function shapeIcon(id){
+  if(id==='auto')return '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h3c6 0 7 14 13 14h4m-3-3 3 3-3 3M2 19h3q3 0 5-4m4-6q2-4 4-4h4m-3-3 3 3-3 3"/></svg>';
+  const cells=outlines[id].flatMap((row,y)=>[...row].map((cell,x)=>cell==='#'?`<rect x="${x*6}" y="${y*6}" width="5" height="5" rx="1"/>`:''));
+  return `<svg viewBox="0 0 53 29" aria-hidden="true" fill="currentColor">${cells.join('')}</svg>`;
+}
+export function shapePicker(value){
+  return `<div class="shape-picker" role="radiogroup" aria-labelledby="shape-label"><span id="shape-label">外轮廓风格</span><div>${shapes.map(([id,label])=>
+    `<label><input type="radio" name="shape" data-option="shape" value="${id}" ${id===value?'checked':''}>${shapeIcon(id)}${label}</label>`).join('')}</div></div>`;
+}
 export function layoutFields(p,sel,num,esc,baseArea,lockTowers,fixedTowers=false){
   const groups=p.normalStyle==='groups',fixed=['corners','sides'].includes(p.groupLayout);
   const regions=p.towerRegions||[],legacy=p.legacyTowerRegion;
@@ -41,24 +57,25 @@ export function layoutFields(p,sel,num,esc,baseArea,lockTowers,fixedTowers=false
   const directionSelect=(key,label,initial='自动选择')=>sel(key,label,[['',initial],...directions]);
   const centerChoices=[['','自动选择'],...directions];
   if(inherit)centerChoices.push(['inherit','沿用原配置（'+(directionNames[p.towerDirection]??'自动选择')+'）']);
-  return `${fixedTowers?'':`<fieldset class="tower-region-picker"><legend>塔生成区域</legend>
-    <div class="region-grid">${positions.map(([k,label])=>`<button type="button" data-region="${k}" aria-pressed="${regions.includes(k)}">${label}</button>`).join('')}</div>
-    <div class="region-caption"><small>${legacy?'历史方案 · 代表塔区域 '+regionText([legacy]):regionText(regions)}</small><button class="inline-action" type="button" data-region="auto">自动选择</button></div>
-    </fieldset>`}
-    <div class="fields three-fields">
+  const regionGrid=`<div class="region-grid">${positions.map(([k,label])=>`<button type="button" data-region="${k}" aria-pressed="${regions.includes(k)}">${label}</button>`).join('')}</div>`;
+  const reset=`<button class="inline-action" type="button" data-region="auto">自动选择</button>`;
+  const regionsField=fixedTowers?'':
+    `<div class="region-row" role="group" aria-labelledby="region-label"><div><span id="region-label">塔生成区域</span>${reset}</div>
+      <div>${regionGrid}${legacy?`<small>历史方案 · 代表塔区域 ${regionText([legacy])}</small>`:''}</div></div>`;
+  const towerFields=`<div class="fields">
     ${fixedTowers?'':onlyCenter&&!legacy?sel('centerTowerDirection','中心塔展开方向',centerChoices):
       center&&!legacy?directionSelect('towerDirection','外围塔展开方向','自动镜像'):
       directionSelect('towerDirection','塔展开方向')}
     ${sel('normalStyle','非塔区域风格',[['auto','自动选择'],['ring','外围一圈'],['groups','分散成 N 组']])}
-    ${baseArea}
     </div>
     ${!fixedTowers && !legacy && center && !onlyCenter?sel('centerTowerDirection','中心塔展开方向',centerChoices):''}
+    ${baseArea}
     ${!fixedTowers&&(!legacy&&!onlyCenter||lockTowers)?`<div class="tower-options">
       <div class="tower-checks">
-      ${!legacy&&!onlyCenter?`<label class="check"><input type="checkbox" id="tower-outside-normal" ${p.towerOutsideNormal?'checked':''} aria-describedby="tower-outside-hint">沿非塔外圈摆塔</label>`:''}
+      ${!legacy&&!onlyCenter?`<label class="check"><input type="checkbox" id="tower-outside-normal" ${p.towerOutsideNormal?'checked':''}>沿非塔外圈摆塔</label>`:''}
       ${lockTowers}</div>
-      ${!legacy&&!onlyCenter?`<small id="tower-outside-hint">外围塔的整叠展开牌面须在全部非塔牌的俯视外轮廓之外。${center?'选中的中心塔可在轮廓内。':''}</small>`:''}
-    </div>`:''}
+    </div>`:''}`;
+  return `${regionsField}${towerFields}
     ${groups?sel('groupLayout','摆放方式',Object.entries(layouts)):''}
     ${groups?`<div class="fields">${fixed?'<div class="field">组数<strong>4 组</strong></div>':num('groupCount','组数','3','min="2" max="7" step="1" required')}
     ${sel('groupBudget','各组牌量',[['auto','自动分配'],['fixed','指定每组张数']])}</div>

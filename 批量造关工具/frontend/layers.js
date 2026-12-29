@@ -6,7 +6,7 @@ export function bars(values,title,show=true){
 }
 export function chart(p){
   const fixed=k=>p.rules[k]?.mode==='fixed'?Number(p.rules[k].value):null;
-  const count=fixed('layers'),n=Math.min(50,Math.max(1,count||8));
+  const count=fixed('layers'),n=Math.min(50,Math.max(1,count||4));
   const custom=p.layerTrend==='custom';
   const base=fixed('baseArea');
   const tower=fixed('towerCount')===0?0:fixed('towerTiles');
@@ -23,5 +23,14 @@ export function chart(p){
   const values=sizes.map((v,i)=>v??1+Math.floor(raw[i]));
   const order=raw.map((_,i)=>i).filter(i=>weights[i]).sort((a,b)=>raw[b]%1-raw[a]%1);
   order.slice(0,Math.max(0,total-values.reduce((a,b)=>a+b,0))).forEach(i=>values[i]++);
-  return bars(values,known?'预计 '+total+' 张非塔牌':'分布示意',!!known);
+  const max=Math.max(...values,1);
+  const title=known?'预计 '+total+' 张非塔牌':'分布示意';
+  const levels=values.map((v,i)=>{
+    const label='第 '+(i+1)+' 层'+(known?' · 预计 '+v+' 张':'');
+    return `<span title="${label}" style="width:${Math.max(1,100*v/max)}%">${known&&n<=5&&v/max>=.2?v:''}</span>`;
+  });
+  return `<div class="layer-section" role="img" aria-label="${title}，底层至顶层${known?' '+values.join('、')+' 张':profiles[p.layerTrend]||profiles.auto}">
+    <div class="section-axis">${n>1?'<span>顶层</span>':''}<span>底层</span></div>
+    <div class="layer-stack" style="grid-template-rows:repeat(${n},1fr)">${levels.reverse().join('')}</div>
+    <span class="section-total">${title}</span></div>`;
 }
