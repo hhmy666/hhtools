@@ -39,6 +39,19 @@ async function run(){
       const left=await field(a).boundingBox(),right=await field(b).boundingBox();
       assert.ok(Math.abs(left.y-right.y)<2 && left.x<right.x,a+' / '+b);
     }
+    async function checkTowerActions(){
+      const boxes=await page.locator('[data-tower-kind]').evaluateAll(buttons=>buttons.map(button=>{
+        const {y,width,height}=button.getBoundingClientRect();
+        return {y,width,height,overflow:button.scrollWidth>button.clientWidth||button.scrollHeight>button.clientHeight};
+      }));
+      assert.equal(boxes.length,3);
+      assert.ok(boxes.every(b=>!b.overflow&&b.width>0&&Math.abs(b.width-boxes[0].width)<0.1&&b.height===boxes[0].height&&b.y===boxes[0].y),JSON.stringify(boxes));
+    }
+    assert.equal(await page.locator('.scope-heading h3 svg').count(),0);
+    for(const width of [320,390]){
+      await page.setViewportSize({width,height:844});
+      await checkTowerActions();
+    }
     async function checkRatioFields(){
       const [low,high]=await Promise.all([field('low').boundingBox(),field('high').boundingBox()]);
       assert.deepEqual([low.y,low.width,low.height],[high.y,high.width,high.height]);
@@ -53,6 +66,7 @@ async function run(){
     }
     for(const [width,height] of [[1910,970],[1280,800],[1440,820],[1366,900]]){
       await page.setViewportSize({width,height});
+      await checkTowerActions();
       await checkRatioFields();
       const [left,right]=await Promise.all([field('fill').boundingBox(),field('retention').boundingBox()]);
       assert.deepEqual([left.y,left.width,left.height],[right.y,right.width,right.height]);
@@ -122,11 +136,13 @@ async function run(){
     await page.locator('[data-config-source]').first().click();
     await page.locator('[data-tower-kind=transfer]').click();
     await page.locator('[data-estimate]').filter({hasText:'99 → 99'}).waitFor();
+    await checkTowerActions();
     await field('quantity').selectOption('ratio');
     await checkRatioFields();
     await field('quantity').selectOption('count');
     await page.locator('[data-tower-kind=increase]').click();
     await page.locator('[data-estimate]').filter({hasText:'99 → 111'}).waitFor();
+    await checkTowerActions();
     await field('quantity').selectOption('ratio');
     await checkRatioFields();
     await field('quantity').selectOption('count');

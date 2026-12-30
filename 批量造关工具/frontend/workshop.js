@@ -284,21 +284,28 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
     }
     function fromLevel(){
       if(!current.levels.length)return '';
-      return `<section class="original-picker"><strong>原关卡参数${current.origin?' · '+esc(current.origin):''}</strong>
-        <div class="run-row source-choice"><label>搜索关卡 ID<input type="search" aria-label="搜索原 LevelId" id="original-search"></label><label>原关卡 ID<select id="original"></select></label>${button('inherit','载入参数','secondary','id="inherit"')}</div></section>`;
+      return `<div class="lab-pair original-picker"><label>原关卡参数
+        <input type="search" id="original-search" list="original-levels" autocomplete="off" placeholder="搜索关卡 ID" aria-label="搜索原关卡 ID"></label>
+        <datalist id="original-levels">${current.levels.map(id=>`<option value="${esc(id)}"></option>`).join('')}</datalist>
+        ${button('inherit','载入参数','inline-action','id="inherit"')}</div>`;
     }
-    function bindLevel(){
-      const input=find('#original-search'),el=find('#original');
+    function matchLevel(){
+      const q=find('#original-search').value.trim().toLowerCase();
+      const matches=current.levels.filter(id=>id.toLowerCase().includes(q));
+      return matches.find(id=>id.toLowerCase()===q)||(matches.length===1?matches[0]:'');
+    }
+    function bindLevel(query){
+      const input=find('#original-search');
       if(!input)return;
-      el.onchange=()=>find('#inherit').disabled=!el.value;
-      input.oninput=()=>{
-        const q=input.value.trim().toLowerCase(),list=current.levels.filter(k=>k.toLowerCase().includes(q));
-        const value=list.find(k=>k.toLowerCase()===q)|| (list.length===1?list[0]:!q?(el.value||current.origin):'');
-        el.innerHTML=opts([...(list.length===1?[]:[['',list.length?'请选择':'没有匹配项']]),...list.map(k=>[k,k])],value);
-        el.disabled=!list.length;el.onchange();
+      input.value=query??(current.origin|| (current.levels.length===1?current.levels[0]:''));
+      const update=()=>{
+        const level=matchLevel();
+        find('#inherit').disabled=!level;
+        find('#inherit').title=level?'载入 '+level:'请选择原关卡';
       };
-      input.onkeydown=e=>{if(e.key==='Enter'||e.key==='ArrowDown'){e.preventDefault();el.focus();}};
-      input.oninput();
+      input.oninput=update;
+      input.onchange=()=>{const level=matchLevel();if(level)input.value=level;};
+      update();
     }
 
     const savedRules=()=>JSON.parse(localStorage.getItem(ruleKey)||'{}');
@@ -307,11 +314,26 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       if(![first,step,delta,floor].every(Number.isInteger)||first<2||first>10||step<1||delta<0||floor<1||floor>19)throw Error('请核对递减起点、间隔、递减量和最低值。');
       return {first,step,delta,floor};
     });
+    function toolbar(x){
+      const active=select('当前模板','id="sim-board"',items.map((v,i)=>[i,label(v)+(v.selected?'':'（未勾选）')]),items.indexOf(x));
+      const source=select('参数来源','id="lab-source"',sourceOptions(x),x.source);
+      const rule=isRule()?`<div class="lab-pair lab-rule">${choice('rule','推演规则',[['2','每两档递减'],['1','每档递减'],['3','每三档递减'],['early','从副本2开始递减'],['same','保持不变'],['original','沿用原副本梯度'],['custom','自定义'],...Object.keys(savedRules()).map(k=>['user:'+k,k])])}
+        ${button('unlock','重配全部副本','inline-action')}</div>`:'';
+      const m=x.counts;
+      const structures=Object.entries(m.structures||{});
+      const other=m.other-structures.reduce((sum,[,n])=>sum+n,0);
+      const adjusted=x.source==='original'&&x.original?.some(c=>effectiveCode(c,m)!==c);
+      const summary=`<small class="lab-summary"><span>A ${m.a} 张 / B ${m.b} 张 · ${m.towers} 座塔</span>
+        ${structures.length?'结构块 '+structures.map(([k,n])=>esc(k)+' '+n).join(' / ')+' · ':''}其他 ${other} 张 · 已保存 ${count(x)}/10${adjusted?' · 已按实际牌量调整种类数':''}</small>`;
+      const original=fromLevel();
+      const separate=rule&&original;
+      return `<div class="lab-toolbar">${active}
+        <div class="lab-pair">${source}${items.length>1?button('sourceAll','应用到已选','inline-action'):''}</div>
+        ${original}${separate?'':summary}${rule}</div>${separate?summary:''}`;
+    }
     function controls(){
-      if(isRule())return `<div class="run-row">${choice('rule','推演规则',[['2','每两档递减'],['1','每档递减'],['3','每三档递减'],['early','从副本2开始递减'],['same','保持不变'],['original','沿用原副本梯度'],['custom','自定义'],...Object.keys(savedRules()).map(k=>['user:'+k,k])])}
-        ${button('unlock','重新配置全部副本')}</div>`+
-        (state.rule==='custom'?`<div class="lab-advanced">${state.custom.map((v,k)=>`<div class="lab-grid">${v.map((n,j)=>field((k?'B ':'A ')+['开始递减副本','递减间隔','每次递减','最低值'][j],`data-rule="${k},${j}" min="${[2,1,0,1][j]}"`,n,'number')).join('')}</div>`).join('')}
-        <div class="run-row">${settings('ruleName','规则名称','maxlength="40"','text')}${button('store','保存规则')}</div></div>`:'');
+      if(isRule())return state.rule==='custom'?`<div class="lab-advanced">${state.custom.map((v,k)=>`<div class="lab-grid">${v.map((n,j)=>field((k?'B ':'A ')+['开始递减副本','递减间隔','每次递减','最低值'][j],`data-rule="${k},${j}" min="${[2,1,0,1][j]}"`,n,'number')).join('')}</div>`).join('')}
+        <div class="run-row">${settings('ruleName','规则名称','maxlength="40"','text')}${button('store','保存规则')}</div></div>`:'';
       const rules=Object.keys(strategy.strategies);
       const s=strategy.strategies[state.strategy];
       const auto=isSim()?Math.min(info.auto,Math.max(1,checked().length*indices().length)):info.auto;
@@ -383,31 +405,33 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       dialog.showModal();
       changeType();
     }
+    const anchorCount=()=>`基准 ${current.rows.filter(row=>row.locked).length} 个`;
     function table(){
       const target=mode==='target',custom=target&&state.adjust==='custom';
-      const list=isSim()?indices():seq;
-      const picker=isSim()?`<div class="slot-choices">${seq.map(i=>`<label><input type="checkbox" data-slot="${i}" ${selected.has(i)?'checked':''}>副本${i+1}</label>`).join('')}</div>`:'';
+      const summary=isSim()?`已选 ${selected.size} / 10`:isRule()?anchorCount():'仅搜索已填目标';
       const paste=button('openPaste','批量粘贴','inline-action','aria-haspopup="dialog"');
-      return `<div class="split-line"><strong>${isSim()?`已选 ${list.length} 个副本`:isRule()?'勾选基准，保留其参数':'只搜索已填目标的副本'}</strong>
-        <div class="actions">${isSim()?[['all','全选'],['invert','反选'],['none','清除选择']].map(([k,t])=>button(k,t,'inline-action')).join(''):''}${paste}</div></div>${picker}
-        ${!list.length?'':`<div class="table-wrap"><table class="copy-table"><thead><tr>${isRule()?'<th>基准</th>':''}<th>副本</th>${target?'<th>目标消耗</th>':''}<th>副本参数</th>${['A 种类','B 种类','随机种子','幸运值'].map(t=>`<th>${t}</th>`).join('')}${custom?'<th>A 范围</th><th>B 范围</th>':''}${target?'<th>搜索种子</th>':''}<th>人均消耗</th><th>操作</th></tr></thead><tbody>${list.map(i=>{
+      return `<div class="split-line"><h3>副本参数 <span class="lab-badge" data-copy-summary>${summary}</span></h3>
+        <div class="actions">${isSim()?[['all','全选'],['invert','反选'],['none','清除选择']].map(([k,t])=>button(k,t,'inline-action')).join(''):''}${paste}</div></div>
+        <div class="table-wrap"><table class="copy-table"><thead><tr>${target?'':`<th>${isRule()?'基准':'选择'}</th>`}<th>副本</th>${target?'<th>目标消耗</th>':''}<th>副本参数</th>${['A 种类','B 种类','随机种子','幸运值'].map(t=>`<th>${t}</th>`).join('')}${custom?'<th>A 范围</th><th>B 范围</th>':''}${target?'<th>搜索种子</th>':''}<th>人均消耗</th><th>操作</th></tr></thead><tbody>${seq.map(i=>{
         const r=current.rows[i],values=r.code.split('|');
-        const cell=(key,v,attr='')=>`<td><input aria-label="副本${i+1} ${esc(({code:'副本参数',0:'A 种类',1:'随机种子',2:'幸运值',3:'B 种类',a:'A 范围',b:'B 范围',goal:'目标消耗',seeds:'搜索种子'})[key])}" data-index="${i}" data-cell="${key}" value="${esc(v??'')}" ${attr}></td>`;
-        return `<tr>${isRule()?`<td><input aria-label="副本${i+1} 基准" data-anchor="${i}" type="checkbox" ${r.locked?'checked':''}></td>`:''}<td>副本${i+1}</td>
+        const cell=(key,v,attr='')=>`<td><input aria-label="副本${i+1} ${esc(({code:'副本参数',0:'A 种类',1:'随机种子',2:'幸运值',3:'B 种类',a:'A 范围',b:'B 范围',goal:'目标消耗',seeds:'搜索种子'})[key])}" data-index="${i}" data-cell="${key}" ${isSim()&&!selected.has(i)?'disabled':''} value="${esc(v??'')}" ${attr}></td>`;
+        const check=isRule()?`aria-label="副本${i+1} 基准" data-anchor="${i}" ${r.locked?'checked':''}`:
+          `aria-label="模拟副本${i+1}" data-slot="${i}" ${selected.has(i)?'checked':''}`;
+        return `<tr>${target?'':`<td><input type="checkbox" ${check}></td>`}<td>副本${i+1}</td>
           ${target?cell('goal',r.goal,'type="number" min="1"'):''}${cell('code',r.code)}
           ${[0,3,1,2].map(j=>cell(j,values[j],'inputmode="numeric"')).join('')}
           ${custom?cell('a',r.a,'placeholder="固定"')+cell('b',r.b,'placeholder="固定"'):''}
           ${target?cell('seeds',r.seeds,`placeholder="${esc(state.seeds)}"`):''}
           <td data-cost="${i}">${fmt(r.result?.mean_cost)}${r.result?.rise?' · 回升':''}</td><td>${button('play','试玩','inline-action',`data-row="${i}"`)}
           ${target&&r.goal?button('retry','单独重算','inline-action',`data-row="${i}"`):''}
-          ${r.suggestion?button('accept',`采用最接近的参数（${fmt(r.suggestion.mean_cost)}）`,'inline-action',`data-row="${i}"`):''}</td></tr>`;
-      }).join('')}</tbody></table></div>`}`;
+          ${r.suggestion?button('accept',`采用最接近值 ${fmt(r.suggestion.mean_cost)}`,'inline-action',`title="采用最接近目标消耗的参数" data-row="${i}"`):''}</td></tr>`;
+      }).join('')}</tbody></table></div>`;
     }
     function updateActions(){
       const busy=job&&active(job);
       if(busy)root.dataset.liveLab=job.id;
       else delete root.dataset.liveLab;
-      find('fieldset').disabled=!!busy;
+      for(const field of root.querySelectorAll('fieldset,.lab-tab'))field.disabled=!!busy;
       flow?.update(mode,!!job&&results.length>0&&(!isRule()||!busy));
       const buttons=find('.lab-actions .actions');
       if(!busy||!find('[data-lab=pause]')){
@@ -420,6 +444,44 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
       status.classList.toggle('problem',problem);
       status.innerHTML=`${busy?`<progress value="${job.done}" max="${job.target}"></progress> `:""}${esc(message||progress)}`;
     }
+    function templateList(){
+      if(items.length===1)return '';
+      const actions=[['selectAll','全选'],['invertItems','反选'],['incomplete','选未完成'],['selectNone','清空']];
+      return `<fieldset class="lab-items panel" aria-label="模板清单">
+        <h3>模板 <span class="lab-badge">已选 ${checked().length} / ${items.length}</span></h3>
+        <input type="search" id="lab-filter" placeholder="搜索模板或关卡" aria-label="搜索模板或关卡">
+        <div class="actions">${actions.map(([key,text])=>button(key,text,'inline-action')).join('')}</div>
+        <div class="lab-list-head"><span>模板 ID</span><span>已保存</span></div>
+        <div class="lab-list">${items.map((x,i)=>{
+          const name=esc(label(x)),saved=count(x);
+          return `<div class="lab-entry"><input data-item="${i}" type="checkbox" aria-label="勾选 ${name}" ${x.selected?'checked':''}>
+            <button data-lab="choose" data-row="${i}" aria-current="${x===current}" title="${name} · ${saved===10?'已配置':saved?'部分配置':'未配置'}">
+            <span>${name}</span><small>${saved}/10</small></button></div>`;
+        }).join('')}<p hidden>无匹配模板</p></div></fieldset>`;
+    }
+    function bindTemplates(query,changed){
+      const filter=find('#lab-filter');
+      if(!filter)return;
+      const rows=root.querySelectorAll('.lab-entry');
+      filter.value=query;
+      filter.oninput=()=>{
+        const q=filter.value.trim().toLowerCase();
+        let hits=0;
+        rows.forEach((row,i)=>{
+          row.hidden=!label(items[i]).toLowerCase().includes(q);
+          if(!row.hidden)hits++;
+        });
+        find('.lab-list p').hidden=!!hits;
+      };
+      filter.oninput();
+      if(changed){
+        const row=rows[items.indexOf(current)];
+        if(row.hidden){filter.value='';filter.oninput();}
+        const list=find('.lab-list');
+        const offset=row.getBoundingClientRect().top-list.getBoundingClientRect().top;
+        if(offset<0||offset+row.offsetHeight>list.clientHeight)list.scrollTop+=offset-(list.clientHeight-row.offsetHeight)/2;
+      }
+    }
     let shown;
     function focusedControl(){
       const el=document.activeElement;
@@ -430,32 +492,30 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
         .map(a=>'['+a.name+'="'+CSS.escape(a.value)+'"]').join('');
     }
     function draw(){
-      const x=current,m=x.counts;
+      const x=current;
       const sameTemplate=shown===x;
       shown=x;
       const openSections=[...root.querySelectorAll('details')].map(el=>[el.dataset.sectionKey,el.open]);
-      const listTop=find('.lab-items>div:last-child')?.scrollTop;
+      const listTop=find('.lab-list')?.scrollTop,query=find('#lab-filter')?.value||'';
       const focus=focusedControl();
       const scroll=root.closest('dialog')||document.scrollingElement;
       const top=scroll.scrollTop;
-      const tableWrap=find('fieldset>.table-wrap');
+      const tableWrap=find('.lab-fields>.table-wrap');
       const tableTop=tableWrap?.scrollTop,tableLeft=tableWrap?.scrollLeft;
-      const search=sameTemplate&&find('#original-search')?.value;
-      const original=sameTemplate&&find('#original')?.value;
-      root.className='workshop lab'+(independent?' panel':'');
+      const search=sameTemplate?find('#original-search')?.value:null;
+      root.className='workshop lab'+(independent?' lab-page-form':'');
       const tabs=simulation?'':['rule','target'].map(k=>button(k,names[k],'lab-tab',`aria-pressed="${k===mode}"`)).join('');
       const fields=document.createElement("template");
-      fields.innerHTML=`<div class="dialog-heading">${independent?`<strong>${items.length} 个模板</strong>`:`<h2>${title(mode)}</h2>`}<div class="actions">${independent?button('back','返回导入'):close}</div></div>
-        ${info.errors.length||info.merged.length||info.warning?`<details data-section-key="imports"><summary>合并重复 ${info.merged.length} 份 · 失败 ${info.errors.length} 份${info.warning?' · 关卡配置读取提示':''}</summary>${esc([...info.merged,...info.errors.map(v=>v.name+' · '+v.error),info.warning].join('，'))}</details>`:''}
-        <fieldset>
+      fields.innerHTML=`<div class="lab-heading">${independent?'':`<h2>${title(mode)}</h2>`}
         ${tabs?`<div class="lab-tabs">${tabs}</div>`:''}
-        ${items.length>1?`<section class="lab-items"><div class="split-line"><strong>已勾选 ${checked().length} / ${items.length} 个模板</strong>
-          <div class="actions">${button('selectAll','全选','inline-action')}${button('invertItems','反选','inline-action')}${button('incomplete','勾选未配置和部分配置','inline-action')}${button('selectNone','清除选择','inline-action')}</div></div>
-          <div>${items.map((v,i)=>`<label><input data-item="${i}" type="checkbox" ${v.selected?'checked':''}>${esc(label(v))} · ${count(v)===10?'已配置':count(v)?'部分配置':'未配置'} ${count(v)}/10</label>`).join('')}</div></section>`:''}
-        <div class="run-row source-choice">${select('当前模板','id="sim-board"',items.map((v,i)=>[i,label(v)+(v.selected?'':'（未勾选）')]),items.indexOf(x))}${select('参数来源','id="lab-source"',sourceOptions(x),x.source)}${items.length>1?button('sourceAll','来源应用到勾选模板'):''}</div>
-        <small>A ${m.a} 张 / B ${m.b} 张 · ${m.towers} 座塔 · ${m.structures&&Object.keys(m.structures).length?'结构块 '+Object.entries(m.structures).map(([k,n])=>k+' '+n).join(' / ')+' · ':''}其他 ${m.other-Object.values(m.structures||{}).reduce((a,b)=>a+b,0)} 张 · 已保存 ${count(x)}/10${x.original?.some(c=>effectiveCode(c,m)!==c)&&x.source==='original'?' · 已按实际牌量调整种类数':''}</small>
-        ${fromLevel()}${controls()}${table()}</fieldset>
-        <div class="lab-actions"><div role="status"></div><div class="actions"></div></div>`;
+        ${independent?button('back','返回导入'):close}</div>
+        ${info.errors.length||info.merged.length||info.warning?`<details data-section-key="imports"><summary>合并重复 ${info.merged.length} 份 · 失败 ${info.errors.length} 份${info.warning?' · 关卡配置读取提示':''}</summary>${esc([...info.merged,...info.errors.map(v=>v.name+' · '+v.error),info.warning].join('，'))}</details>`:''}
+        <div class="lab-layout">${templateList()}
+        <section class="lab-editor panel"><fieldset class="lab-fields">
+        ${toolbar(x)}
+        ${controls()}${table()}</fieldset>
+        <div class="lab-actions"><div role="status"></div><div class="actions"></div></div>
+        </section></div>`;
       // Replace the form only. The results keep their own scroll position.
       for(const node of [...root.childNodes])if(node!==output)node.remove();
       if(output.parentNode!==root)root.append(output);
@@ -465,14 +525,10 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
         const section=find('[data-section-key="'+key+'"]');
         if(section)section.open=open;
       }
-      bindLevel();
-      if(sameTemplate&&find('#original-search')&&search!=null){
-        const next=find('#original-search');
-        next.value=search;next.oninput();
-        find('#original').value=original;find('#original').onchange();
-      }
-      if(listTop)find('.lab-items>div:last-child').scrollTop=listTop;
-      const nextTable=find('fieldset>.table-wrap');
+      bindLevel(search);
+      if(listTop)find('.lab-list').scrollTop=listTop;
+      bindTemplates(query,!sameTemplate);
+      const nextTable=find('.lab-fields>.table-wrap');
       if(tableWrap&&nextTable){
         nextTable.scrollTop=tableTop;
         nextTable.scrollLeft=tableLeft;
@@ -666,7 +722,10 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
             values.forEach((v,j)=>v.value=r.code.split('|')[j]);
           }
           current.source="manual";find("#lab-source").value="manual";
-          if(isRule()){r.locked=true;tr.querySelector('[data-anchor]').checked=true;}
+          if(isRule()){
+            r.locked=true;tr.querySelector('[data-anchor]').checked=true;
+            find('[data-copy-summary]').textContent=anchorCount();
+          }
           tr.querySelector('[data-cost]').textContent='—';
         }
         remember();
@@ -688,6 +747,7 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
     async function act(key,i){
       switch(key){
         case 'back':return flow.back();
+        case 'choose':current=items[i];break;
         case 'rule':case 'target':
           if(simulation||key===mode)return;
           mode=key;job=null;feedback('');break;
@@ -698,10 +758,12 @@ function workshop({api,esc,openHost,loadBoard,readImportFiles,importUI}){
         case 'invert':selected=new Set(seq.filter(j=>!selected.has(j)));break;
         case 'none':selected.clear();break;
         case 'inherit':{
-          const level=find('#original').value;
+          const level=matchLevel(),item=current;
+          if(!level)throw Error('请选择原关卡 ID。');
           const {codes,template}=await api('level-read',{level});
+          if(item!==current)return;
           if(template.trim()!==current.sourceName)throw Error("原关卡关联的模板已更改，请重新载入。");
-          current.original=codes;current.origin=level;loadSource(current,'original');break;
+          current.original=codes;current.origin=level;find('#original-search').value=level;loadSource(current,'original');break;
         }
         case 'sourceAll':
           for(const x of checked()){

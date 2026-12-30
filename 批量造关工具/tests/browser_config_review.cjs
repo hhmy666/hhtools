@@ -600,27 +600,69 @@ async function run(){
       // Let both queue polling loops update while the user is looking at a scrolled table.
       await page.goto('http://batch.test/#jobs');
       await page.locator('[data-lab-job=sim0]').first().waitFor();
+      // Queue filters must stay in one row even when the editor uses two options.
+      const checkFilters=async()=>{
+        const filters=await page.locator('[data-queue-filter]').evaluateAll(nodes=>nodes.map(el=>{
+          const {x,y,width,height}=el.getBoundingClientRect();
+          return {x,y,width,height,clipped:el.scrollWidth>el.clientWidth+1};
+        }));
+        assert.equal(filters.length,5);
+        const first=filters[0];
+        assert.ok(filters.every((b,i)=>b.y===first.y&&b.height===first.height&&Math.abs(b.width-first.width)<1&&
+          !b.clipped&&(!i||b.x>=filters[i-1].x+filters[i-1].width)),JSON.stringify(filters));
+        const status=await page.locator('#queue-status').boundingBox();
+        const width=page.viewportSize().width;
+        if(width>=1024){
+          assert.ok(Math.abs(status.y+status.height/2-first.y-first.height/2)<1);
+          assert.ok(first.x>=0&&filters.at(-1).x+filters.at(-1).width<status.x);
+        }
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+      };
+      await checkFilters();
+      if(viewport.width>=1024){
+        for(const width of [1920,1440,1024]){
+          await page.setViewportSize({width,height:viewport.height});
+          await checkFilters();
+        }
+        await page.setViewportSize(viewport);
+      }
+      const filter=key=>page.locator(`[data-queue-filter="${key}"]`);
+      for(const key of ['target','rule','simulation','generate','']){
+        await filter(key).click();
+        assert.equal(await page.locator('[data-queue-filter][aria-pressed=true]').getAttribute('data-queue-filter'),key);
+        assert.equal(await page.locator('.job-layout').count(),Number(!key||key==='generate'));
+        assert.equal(await page.locator('#lab-jobs .queue-table').count(),Number(!key||key==='simulation'));
+        await checkFilters();
+      }
+      const status=page.locator('#queue-status');
+      await status.selectOption('completed');
+      assert.equal(await page.locator('#lab-jobs .queue-table').count(),0);
+      assert.ok(await page.locator('.job-layout [data-progress]').count());
+      await status.selectOption('');
+      await page.locator('[data-lab-job=sim0]').first().waitFor();
       const columns=await page.locator('.queue-table').evaluateAll(tables=>tables.map(t=>
         [...t.rows[0].cells].map(cell=>[cell.getBoundingClientRect().x,cell.getBoundingClientRect().width])));
       assert.equal(columns.length,2);
       assert.equal(columns[0].length,6);
       assert.deepEqual(columns[0],columns[1]);
       const queuePosition=init=>page.evaluate(init=>{
+        const filters=document.querySelector('.queue-filters');
         const lab=document.querySelector('#lab-jobs .table-wrap'),list=document.querySelector('.job-layout');
         if(init){
           list.querySelector('[data-progress]').focus({preventScroll:true});
-          lab.scrollTo(110,220);list.scrollLeft=140;window.scrollTo(0,200);
+          filters.scrollLeft=90;lab.scrollTo(110,220);list.scrollLeft=140;window.scrollTo(0,200);
         }
-        return [lab.scrollLeft,lab.scrollTop,list.scrollLeft,scrollY,document.activeElement.dataset.progress];
+        return [lab.scrollLeft,lab.scrollTop,list.scrollLeft,scrollY,document.activeElement.dataset.progress,filters.scrollLeft];
       },init);
       const beforePoll=await queuePosition(true);
       assert.ok(beforePoll[1]>0&&beforePoll[3]>0&&beforePoll[4]);
-      if(viewport.width<700)assert.ok(beforePoll[0]>0);
+      if(viewport.width<700)assert.ok(beforePoll[0]>0&&beforePoll[5]>0);
       queueDone=2;
       jobs.push({...job,id:'poll_update',candidates:[]});
       await page.locator('[data-progress="poll_update"]').waitFor();
       await page.waitForFunction(()=>document.querySelector('#lab-jobs')?.innerText.includes('2 / 99'));
       assert.deepEqual(await queuePosition(false),beforePoll);
+      await checkFilters();
       assert.deepEqual(errors,[]);
       console.log(viewport.width+'px · 参数恢复、候选保留与跨轮导出、重建、建批回执防重和本地预检提示清除通过');
       await page.close();

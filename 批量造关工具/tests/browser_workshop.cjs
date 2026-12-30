@@ -67,14 +67,27 @@ async function run(){
     await click('[data-lab=invertItems]');
     assert.deepEqual(await page.locator('[data-item]').evaluateAll(nodes=>nodes.map(el=>el.checked)),[true,false]);
     await click('[data-lab=selectAll]');
+    await find('#lab-filter').fill('does-not-exist');
+    assert.equal(await page.locator('.lab-entry:visible').count(),0);
+    assert.ok(await find('.lab-list p').isVisible());
+    await find('#lab-filter').fill('');
+    await click('[data-lab=choose][data-row="1"]');
+    assert.equal(await find('#sim-board').inputValue(),'1');
+    assert.equal(await page.locator('[data-item]:checked').count(),2);
+    await find('#sim-board').selectOption('0');
+    assert.equal(await find('[data-lab=choose][aria-current=true]').getAttribute('data-row'),'0');
+    assert.equal(await page.locator('[data-item]:checked').count(),2);
     await find('#trials').fill('3');
     await checkHelp();
     assert.equal(await find('#trials').inputValue(),'3');
     assert.equal(await page.locator('#original,#original-search').count(),0);
     await click('[data-lab=all]');
     await click('[data-lab=invert]');
-    assert.equal(await page.locator('.copy-table tr').count(),0);
+    assert.equal(await page.locator('.copy-table tbody tr').count(),10);
+    assert.equal(await page.locator('[data-slot]:checked,[data-cell]:enabled').count(),0);
     await click('[data-slot="2"]');
+    assert.equal(await page.locator('[data-cell]:enabled').count(),5);
+    assert.ok(await find('[data-index="2"][data-cell=code]').isEnabled());
     async function partialCsv(reason){
       await click('[data-lab=csv]');
       await page.locator('.lab-review').filter({hasText:reason}).waitFor();
@@ -141,7 +154,13 @@ async function run(){
     await click('[data-lab=save]');
     await page.locator('.lab [role=status]').filter({hasText:'已保存'}).waitFor();
     await snap('tune');
-    assert.deepEqual(await page.locator('.lab-tabs button').allTextContents(),['按规则配置','按目标消耗配置']);
+    const checkModeTabs=async()=>{
+      const buttons=page.locator('.lab-tabs button');
+      assert.deepEqual(await buttons.allTextContents(),['按规则配置','按目标消耗配置']);
+      const [a,b]=await buttons.evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect()));
+      assert.ok(a.y===b.y&&a.height===b.height&&Math.abs(a.width-b.width)<1&&a.right<=b.left);
+    };
+    await checkModeTabs();
     await click('.workshop [data-action=close-board]');
     await click('.card-actions [data-sim]');
     await find('#trials').waitFor();
@@ -240,7 +259,8 @@ await click('.workshop [data-action=close-board]');
       const centers=await page.locator('#lab-page :is(h1,.step-rail,.lab-import)').evaluateAll(els=>els.map(el=>{
         const {x,width}=el.getBoundingClientRect();return x+width/2;
       }));
-      assert.ok(Math.max(...centers)-Math.min(...centers)<1);
+      if(key==='import')assert.ok(Math.max(...centers)-Math.min(...centers)<1);
+      else assert.ok(await page.evaluate(()=>document.querySelector('#lab-page h1').getBoundingClientRect().right<=document.querySelector('#lab-page .step-rail').getBoundingClientRect().left));
     };
     await checkStep('import','通关模拟');
     assert.deepEqual(await importLayout(),reference);
@@ -265,15 +285,26 @@ await click('.workshop [data-action=close-board]');
     assert.ok(await find('#original-search').isVisible());
     assert.ok(await find('.strategy-detail').isVisible());
     assert.equal(await page.locator('.lab-tabs,details.original-picker,details.lab-items').count(),0);
+    const sharedGeometry=()=>page.locator('#sim-board,#lab-source,#original-search,.copy-table tbody tr:first-child [data-cell],.lab-actions button').evaluateAll(nodes=>nodes.map(el=>{
+      const {x,width,height}=el.getBoundingClientRect();return [x,width,height];
+    }));
+    const simGeometry=await sharedGeometry();
     for(const width of [1440,920,540]){
       await page.setViewportSize({width,height:960});
-      const boxes=await page.locator('#original-search,#original').evaluateAll(els=>els.map(el=>el.getBoundingClientRect()));
-      assert.ok(Math.abs(boxes[0].width-boxes[1].width)<1,JSON.stringify(boxes));
-      if(width>600)assert.equal(boxes[0].top,boxes[1].top);
-      const positions=await page.locator('#sim-board,#lab-source,#original-search,#original').evaluateAll(els=>els.map(el=>{
-        const {x,width,height}=el.getBoundingClientRect();return [x,width,height];
+      const dimensions=sel=>page.locator(sel).evaluateAll(els=>els.map(el=>{
+        const {x,y,width,height}=el.getBoundingClientRect();return {x,y,width,height};
       }));
-      assert.deepEqual(positions.slice(0,2),positions.slice(2));
+      const boxes=await dimensions('.lab-toolbar :is(input,select),.lab-fields>.lab-grid :is(input,select)');
+      assert.equal(boxes.length,7);
+      const cells=await dimensions('.copy-table tbody input[data-cell]');
+      assert.equal(cells.length,50);
+      for(const group of [boxes,cells,await dimensions('.lab-actions button')]){
+        assert.ok(group.every(b=>b.height===group[0].height&&Math.abs(b.width-group[0].width)<1),JSON.stringify(group));
+      }
+      assert.ok(cells.every((c,i)=>Math.abs(c.x-cells[i%5].x)<1&&c.y===cells[i-i%5].y));
+      assert.ok(boxes.slice(0,3).every(b=>boxes.slice(3).some(c=>Math.abs(c.x-b.x)<1)));
+      if(width>1060)assert.ok(boxes.slice(0,3).every(b=>b.y===boxes[0].y));
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     }
     await page.setViewportSize({width:1440,height:960});
     await click('#inherit');
@@ -309,7 +340,7 @@ await click('.workshop [data-action=close-board]');
     await checkStep('result','通关模拟');
     assert.equal(await page.locator('.sim-output [data-pressure]').count(),2);
     await snap('independent');
-    // Clearing all slots removes only the form table, not the independently scrolled results.
+    // Changing selected slots keeps the independently scrolled results in place.
     const resultWrap=await find('.sim-output>.table-wrap').elementHandle();
     const resultLeft=await resultWrap.evaluate(el=>el.scrollLeft=250);
     await click('[data-lab=none]');
@@ -343,6 +374,11 @@ await click('.workshop [data-action=close-board]');
     await find('#lab-page textarea').fill(id);
     await click('[data-lab=load]');
     await page.getByText(/已保存 2\/10/).waitFor();
+    await checkModeTabs();
+    assert.deepEqual(await sharedGeometry(),simGeometry);
+    const ruleFields=await page.locator('.lab-toolbar :is(input,select)').evaluateAll(els=>els.map(el=>el.getBoundingClientRect()));
+    assert.equal(ruleFields.length,4);
+    assert.ok(ruleFields.every(b=>b.y===ruleFields[0].y&&b.height===ruleFields[0].height&&Math.abs(b.width-ruleFields[0].width)<1));
     await click('#run-sim');
     await page.locator('.lab [role=status]').filter({hasText:'参数可继续编辑'}).waitFor();
     assert.equal(await find('[data-index="2"][data-cell=code]').inputValue(),'7|2|100|0');

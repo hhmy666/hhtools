@@ -362,8 +362,8 @@ function jobsPage(){
   const jobs=data.jobs.filter(j=>!queueStatus||j.status===queueStatus);
   const generate=!taskFilter||taskFilter==='generate';
   return heading('任务队列','')+
-    `<div class="section-heading"><div class="lab-tabs">${[['','全部'],['generate','造关'],['simulation','通关模拟'],['rule','按规则配置'],['target','按目标消耗配置']].map(([key,title])=>`<button data-queue-filter="${key}" aria-pressed="${key===taskFilter}">${title}</button>`).join('')}</div>
-    <select style="width:auto" id="queue-status" aria-label="按任务状态筛选">${opts([['','全部状态'],...Object.entries(statuses)],queueStatus)}</select></div>
+    `<div class="section-heading"><div class="queue-filters"><div role="group" aria-label="按任务类型筛选">${[['','全部'],['generate','造关'],['simulation','通关模拟'],['rule','按规则配置'],['target','按目标消耗配置']].map(([key,title])=>`<button data-queue-filter="${key}" aria-pressed="${key===taskFilter}">${title}</button>`).join('')}</div></div>
+    <select id="queue-status" aria-label="按任务状态筛选">${opts([['','全部状态'],...Object.entries(statuses)],queueStatus)}</select></div>
     ${taskFilter==='generate'?'':`<div id="lab-jobs">${taskTable(taskRows)}</div>`}
     ${generate?`<h3>生成批次 <span class="meta">${jobs.length} 项</span></h3><section class="panel">${jobs.length?jobTable(jobs):empty('没有匹配的任务',queueStatus?'可更换状态筛选。':'从左侧选择生成方式后可创建任务。','queue')}</section>`:''}`;
 }
@@ -659,7 +659,7 @@ function scopeHeader(d,sources,src){
   const name=esc(src.name);
   const badge=scope?name:`${sources.filter(s=>!d.plans[s.id]).length} 个模板`;
   return `<header class="scope-heading">
-    <h3>${icon(scope?'file':'layers')}${scope?'单独方案':'统一方案'}</h3>
+    <h3>${scope?icon('file')+'单独方案':'统一方案'}</h3>
     <span class="scope-badge" title="${badge}">${badge}</span>
     <button class="inline-action" data-action="${scope?'batch-scope':'single-scope'}" title="${scope?'返回统一方案':'仅改 '+name}">
       <span>${scope?'返回统一方案':'仅改 '+name}</span>${icon('arrow')}</button>
@@ -1191,7 +1191,7 @@ function keepControls(root){
   };
 }
 const viewRegions={
-  jobs:['.view-jobs .lab-tabs','.job-layout','#lab-jobs .table-wrap'],
+  jobs:['.queue-filters','.job-layout','#lab-jobs .table-wrap'],
   progress:['.progress-grid .log-list'],
   export:['.outcomes','.view-export .advanced','#export-files'],
   config:['.view-config .import-summary details:first-of-type','.view-config .import-summary details:nth-of-type(2)',

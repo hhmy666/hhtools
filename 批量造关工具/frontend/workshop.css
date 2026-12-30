@@ -57,18 +57,16 @@
 .scope-heading button:hover span{text-decoration:underline;text-underline-offset:3px}
 .scope-heading button span,.scope-badge{overflow:hidden;text-overflow:ellipsis}
 .scope-heading button[data-action=batch-scope],.scope-heading:has([data-action=single-scope]) .scope-badge{flex:none}
-.tower-actions{display:grid;grid-template-columns:1fr 1fr 1.26fr;min-height:42px;margin:0;padding:4px;border:0;border-radius:10px;background:#f5f0f4}
-.tower-actions button{min-width:0;padding:5px 1px;white-space:nowrap;color:var(--ink);border-radius:7px}
+.tower-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));container-type:inline-size;min-height:42px;margin:0;padding:4px;border:0;border-radius:10px;background:#f5f0f4}
+.tower-actions button{min-width:0;padding:5px 1px;font-size:clamp(12px,3.8cqi,14px);text-wrap:balance;color:var(--ink);border-radius:7px}
 .tower-actions button:hover:not(.selected){background:#ebe1e8}
 .tower-actions button.selected{background:var(--violet);color:white;box-shadow:none}
 @media(max-width:1350px){
- .tower-actions button{font-size:13px}
  .scope-heading{gap:7px}
  .scope-heading h3{font-size:16px;gap:6px}
  .scope-badge{font-size:12px;padding-inline:7px}
 }
 @media(max-width:360px){
- .tower-actions button{font-size:12px}
  .scope-heading button{font-size:13px}
 }
 .layer-range{display:flex;align-items:center;gap:6px;white-space:nowrap}
